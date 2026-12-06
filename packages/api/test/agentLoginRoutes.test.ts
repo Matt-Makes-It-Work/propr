@@ -54,6 +54,14 @@ describe('agent login session manager', () => {
     assert.equal(args.some(value => value.includes('ANTHROPIC_API_KEY')), false);
   });
 
+  test('launches Grok device login with the selected account mounted writable', () => {
+    const config = agent({ type: 'grok', configPath: '/tmp/grok-account' });
+    const args = buildAgentLoginCreateArgs(config, AGENT_LOGIN_DESCRIPTORS.grok, resolveAgentLoginConfigPath(config), 'grok-login');
+    assert.deepEqual(args.slice(-3), ['grok', 'login', '--device-auth']);
+    assert.ok(args.includes('/tmp/grok-account:/home/node/.grok:rw'));
+    assert.ok(args.includes('PROPR_AGENT_TYPE=grok'));
+  });
+
   test('maps a ProPR-managed account to the managed host root and marks its container ownership as safe to normalize', () => {
     const previousRoot = process.env.PROPR_MANAGED_CREDENTIALS_DIR;
     try {

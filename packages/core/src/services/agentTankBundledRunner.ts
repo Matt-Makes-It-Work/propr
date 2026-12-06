@@ -79,12 +79,8 @@ const CONFIG_BOOTSTRAP = [
     'exec node /home/node/agent-tank-runtime.mjs "$1" --run',
 ].join('; ');
 
-/**
- * Agent Tank only knows these three providers (`SUPPORTED_PROVIDERS` upstream).
- * OpenCode and Vibe have no usage endpoint to read, so including them would
- * make the whole run exit non-zero on an "Unsupported agent provider" error.
- */
-const BUNDLED_SUPPORTED_TANK_AGENTS = new Set(['claude', 'codex', 'agy']);
+/** Providers installed in the patched Agent Tank bundle. */
+const BUNDLED_SUPPORTED_TANK_AGENTS = new Set(['claude', 'codex', 'agy', 'grok']);
 
 /**
  * One Agent Tank run: the per-provider snapshots plus which configured account

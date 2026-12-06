@@ -124,6 +124,33 @@ describe('AgentTankSidebar Claude metrics', () => {
   });
 });
 
+describe('AgentTankSidebar Grok rows', () => {
+  it('renders Grok with Weekly, and Monthly quota bars', async () => {
+    mockGetAgentTankUsage.mockResolvedValue({
+      enabled: true,
+      agents: {
+        grok: {
+          name: 'grok',
+          usage: {
+            weekly: { percentUsed: 11, resetsIn: '3d 6h' },
+            monthly: { percentUsed: 55, resetsIn: '12d 4h' },
+          },
+        },
+      },
+    } satisfies AgentTankUsageResponse);
+
+    await renderSidebar();
+
+    expect(providerRow('Grok')).toBeInTheDocument();
+    const weekly = screen.getByText('Weekly');
+    const monthly = screen.getByText('Monthly');
+    expect(weekly).toHaveAttribute('title', 'Resets in 3d 6h');
+    expect(monthly).toHaveAttribute('title', 'Resets in 12d 4h');
+    expect(weekly.parentElement).toHaveTextContent('11%');
+    expect(monthly.parentElement).toHaveTextContent('55%');
+  });
+});
+
 // Agent Tank names Antigravity quotas after the window they cover, e.g.
 // "Gemini · Weekly Limit Remaining", and reports a countdown for the windows it
 // has started tracking (null for the rest).

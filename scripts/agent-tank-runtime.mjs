@@ -13,6 +13,7 @@ export function prepareAgentTankRuntime(configFile) {
       const filenames = {
         claude: ['.credentials.json'],
         codex: ['auth.json'],
+        grok: ['auth.json'],
         agy: ['antigravity-cli/antigravity-oauth-token', 'antigravity-cli/cache/onboarding.json'],
       }[entry.provider];
       if (!filenames) return entry;
