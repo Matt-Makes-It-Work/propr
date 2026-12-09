@@ -66,14 +66,10 @@ const usageResponse = (): AgentTankUsageResponse => ({
 });
 
 // The widget holds its place with a placeholder until the first fetch resolves.
-async function renderSidebarWith(element: React.ReactElement): Promise<HTMLElement> {
+async function renderSidebar(element = <AgentTankSidebar />): Promise<void> {
   render(element);
   await waitFor(() => expect(screen.queryByTestId('usage-loading')).not.toBeInTheDocument());
-  return (await screen.findByText('Usage')).closest('div')!.parentElement!;
-}
-
-async function renderSidebar(): Promise<HTMLElement> {
-  return renderSidebarWith(<AgentTankSidebar />);
+  await screen.findByText('Usage');
 }
 
 function providerRow(name: string): HTMLElement {
@@ -126,31 +122,22 @@ describe('AgentTankSidebar Claude metrics', () => {
   });
 });
 
-describe('AgentTankSidebar Grok rows', () => {
-  it('renders Grok with Weekly, and Monthly quota bars', async () => {
-    mockGetAgentTankUsage.mockResolvedValue({
-      enabled: true,
-      agents: {
-        grok: {
-          name: 'grok',
-          usage: {
-            weekly: { percentUsed: 11, resetsIn: '3d 6h' },
-            monthly: { percentUsed: 55, resetsIn: '12d 4h' },
-          },
-        },
-      },
-    } satisfies AgentTankUsageResponse);
+it('renders Grok with weekly and monthly quota bars', async () => {
+  const usage = {
+    weekly: { percentUsed: 11, resetsIn: '3d 6h' },
+    monthly: { percentUsed: 55, resetsIn: '12d 4h' },
+  };
+  mockGetAgentTankUsage.mockResolvedValue({ enabled: true, agents: { grok: { name: 'grok', usage } } });
 
-    await renderSidebar();
+  await renderSidebar();
 
-    expect(providerRow('Grok')).toBeInTheDocument();
-    const weekly = screen.getByText('Weekly');
-    const monthly = screen.getByText('Monthly');
-    expect(weekly).toHaveAttribute('title', 'Resets in 3d 6h');
-    expect(monthly).toHaveAttribute('title', 'Resets in 12d 4h');
-    expect(weekly.parentElement).toHaveTextContent('11%');
-    expect(monthly.parentElement).toHaveTextContent('55%');
-  });
+  expect(providerRow('Grok')).toBeInTheDocument();
+  const weekly = screen.getByText('Weekly');
+  const monthly = screen.getByText('Monthly');
+  expect(weekly).toHaveAttribute('title', 'Resets in 3d 6h');
+  expect(monthly).toHaveAttribute('title', 'Resets in 12d 4h');
+  expect(weekly.parentElement).toHaveTextContent('11%');
+  expect(monthly.parentElement).toHaveTextContent('55%');
 });
 
 // Agent Tank names Antigravity quotas after the window they cover, e.g.
@@ -214,22 +201,14 @@ describe('AgentTankSidebar Antigravity rows', () => {
       .toBe('claude-sonnet-9-1-20990101');
   });
 
-  it('keeps the full window name and reset countdown in the tooltip', async () => {
+  it.each([
+    [0, 'Gemini · Weekly Limit · Resets in 136h 1m', 'Gemini · Five Hour Limit · Resets in 4h 37m'],
+    [1, 'Claude and GPT · Weekly Limit', 'Claude and GPT · Five Hour Limit'],
+  ] as const)('shows window names and available countdowns for pool %i', async (index, weekly, fiveHour) => {
     await renderSidebar();
 
-    expect(screen.getAllByText('Weekly')[0])
-      .toHaveAttribute('title', 'Gemini · Weekly Limit · Resets in 136h 1m');
-    expect(screen.getAllByText('5h')[0])
-      .toHaveAttribute('title', 'Gemini · Five Hour Limit · Resets in 4h 37m');
-  });
-
-  it('keeps the full window name alone when Agent Tank reports no reset window', async () => {
-    await renderSidebar();
-
-    expect(screen.getAllByText('Weekly')[1])
-      .toHaveAttribute('title', 'Claude and GPT · Weekly Limit');
-    expect(screen.getAllByText('5h')[1])
-      .toHaveAttribute('title', 'Claude and GPT · Five Hour Limit');
+    expect(screen.getAllByText('Weekly')[index]).toHaveAttribute('title', weekly);
+    expect(screen.getAllByText('5h')[index]).toHaveAttribute('title', fiveHour);
   });
 });
 
@@ -312,7 +291,7 @@ describe('AgentTankSidebar expansion persistence', () => {
   });
 
   it('opens every provider with expandAll until a preference is saved', async () => {
-    await renderSidebarWith(<AgentTankSidebar expandAll />);
+    await renderSidebar(<AgentTankSidebar expandAll />);
 
     expect(providerRow('Claude')).toHaveAttribute('aria-expanded', 'true');
     expect(providerRow('Codex')).toHaveAttribute('aria-expanded', 'true');
@@ -324,7 +303,7 @@ describe('AgentTankSidebar expansion persistence', () => {
   it('follows the saved sidebar preference with expandAll', async () => {
     window.localStorage.setItem(EXPANDED_AGENTS_STORAGE_KEY, JSON.stringify(['codex']));
 
-    await renderSidebarWith(<AgentTankSidebar expandAll />);
+    await renderSidebar(<AgentTankSidebar expandAll />);
 
     expect(providerRow('Claude')).toHaveAttribute('aria-expanded', 'false');
     expect(providerRow('Codex')).toHaveAttribute('aria-expanded', 'true');
