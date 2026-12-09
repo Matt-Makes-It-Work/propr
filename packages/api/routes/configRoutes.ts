@@ -290,6 +290,11 @@ export function createConfigRoutes(deps: ConfigRoutesDeps) {
           ultrafix_escalation_patience: escalation.patience,
           ultrafix_escalation_max_reasoning_levels: escalation.maxReasoningLevels,
         })),
+        ...await configStore.loadUltrafixReviewPanelSettings().then(panel => ({
+          ultrafix_review_panel_size: panel.panelSize,
+          ultrafix_review_models: panel.models,
+          ultrafix_review_exclude_author: panel.excludeAuthor,
+        })),
         ultrafix_rating_goal: ultrafixGoal.value,
         ultrafix_max_cycles: ultrafixCycles.value,
         ultrafix_pause_seconds: ultrafixPause.value,

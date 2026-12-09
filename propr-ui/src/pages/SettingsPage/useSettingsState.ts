@@ -59,6 +59,9 @@ export function useSettingsState() {
     ultrafix_escalation_models: [],
     ultrafix_escalation_patience: 3,
     ultrafix_escalation_max_reasoning_levels: 2,
+    ultrafix_review_panel_size: 1,
+    ultrafix_review_models: [],
+    ultrafix_review_exclude_author: true,
     ultrafix_rating_goal: 7,
     ultrafix_max_cycles: 5,
     ultrafix_pause_seconds: 60,
@@ -168,6 +171,9 @@ export function useSettingsState() {
         ultrafix_escalation_models: settingsToSave.ultrafix_escalation_models.filter(Boolean),
         ultrafix_escalation_patience: settingsToSave.ultrafix_escalation_patience,
         ultrafix_escalation_max_reasoning_levels: settingsToSave.ultrafix_escalation_max_reasoning_levels,
+        ultrafix_review_panel_size: settingsToSave.ultrafix_review_panel_size,
+        ultrafix_review_models: settingsToSave.ultrafix_review_models.filter(Boolean),
+        ultrafix_review_exclude_author: settingsToSave.ultrafix_review_exclude_author,
         ultrafix_rating_goal: settingsToSave.ultrafix_rating_goal,
         ultrafix_max_cycles: settingsToSave.ultrafix_max_cycles,
         ultrafix_pause_seconds: settingsToSave.ultrafix_pause_seconds,
@@ -320,6 +326,12 @@ export function useSettingsState() {
     saveSettingsOnly(newSettings);
   }, [settings, saveSettingsOnly]);
 
+  const handleReviewPanelModelsChange = useCallback((models: string[]) => {
+    const newSettings = { ...settings, ultrafix_review_models: models };
+    setSettings(newSettings);
+    saveSettingsOnly(newSettings);
+  }, [settings, saveSettingsOnly]);
+
   // Saves one agent run override (watchdog or network) immediately.
   const handleAgentRunSettingChange = useCallback((name: AgentWatchdogSettingName | AgentNetworkSettingName, value: number | null | AgentNetworkValues[AgentNetworkSettingName]) => {
     const newSettings = { ...settings, [name]: value };
@@ -435,7 +447,7 @@ export function useSettingsState() {
     summarizationSettings, isReindexing, agentTankSettings,
     agentTankAvailable, agentTankUnavailableReason, agentTankCheckingStatus,
     setSettings, setPrLabel,
-    triggerSettingsSave, handleModelSelectionChange, handleEscalationModelsChange, handleAgentRunSettingChange, handleReviewContextEnabledChange,
+    triggerSettingsSave, handleModelSelectionChange, handleEscalationModelsChange, handleReviewPanelModelsChange, handleAgentRunSettingChange, handleReviewContextEnabledChange,
     handleReviewContextBudgetPercentCommit, handleRemoveLegacyReviewCap,
     handleSummarizationChange, handleSummarizationModelChange,
     handleSummarizationFallbackModelChange,

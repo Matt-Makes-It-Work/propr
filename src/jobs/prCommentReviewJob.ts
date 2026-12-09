@@ -232,7 +232,10 @@ export async function executeReviewProcessing(params: ExecuteReviewParams): Prom
         historyMetadata: { commandMode: 'review' }
     });
 
-    const assignments = await resolveReviewAssignments(job.data.requestedModels, llm, correlatedLogger);
+    const panelOpts = job.data.ultrafixMeta
+        ? { ultrafixPanel: { panelSizeOverride: job.data.ultrafixMeta.reviewPanelSize, repoOwner, repoName, pullRequestNumber } }
+        : undefined;
+    const assignments = await resolveReviewAssignments(job.data.requestedModels, llm, correlatedLogger, panelOpts);
     correlatedLogger.info({ pullRequestNumber, assignmentCount: assignments.length, models: assignments.map(a => a.model) }, 'Resolved review assignments');
 
     const {
