@@ -328,6 +328,11 @@ async function extractEscalationSettingSaves(fields: SettingFields, result: Sett
     normalized.ultrafix_escalation_models = [...new Set(models.map(m => m.trim()))];
     saves.push({ name: 'ultrafix_escalation_models' });
   }
+  return extractReviewPanelSettingSaves(fields, { saves, normalized });
+}
+
+async function extractReviewPanelSettingSaves(fields: SettingFields, result: SettingSavesResult): Promise<SettingSavesResult> {
+  const { saves, normalized } = result;
   if (fields.ultrafix_review_panel_size !== undefined) {
     const size = validateStrictInt(fields.ultrafix_review_panel_size, ULTRAFIX_REVIEW_PANEL_SIZE_MIN, ULTRAFIX_REVIEW_PANEL_SIZE_MAX);
     if (size === null) return { error: ultrafixReviewPanelSizeError('ultrafix_review_panel_size', fields.ultrafix_review_panel_size), saves: [], normalized };
@@ -343,13 +348,12 @@ async function extractEscalationSettingSaves(fields: SettingFields, result: Sett
     const models = fields.ultrafix_review_models;
     if (!Array.isArray(models) || models.some(m => typeof m !== 'string' || !m.trim())) return { error: 'ultrafix_review_models must be an ordered array of nonempty model names', saves: [], normalized };
     for (const model of models) {
-      const result = await validatePrReviewModel(model);
-      if (result.error) return { error: result.error.replaceAll('pr_review_model', 'ultrafix_review_models'), saves: [], normalized };
+      const validated = await validatePrReviewModel(model);
+      if (validated.error) return { error: validated.error.replaceAll('pr_review_model', 'ultrafix_review_models'), saves: [], normalized };
     }
     normalized.ultrafix_review_models = [...new Set(models.map(m => m.trim()))];
     saves.push({ name: 'ultrafix_review_models' });
   }
-
   return { saves, normalized };
 }
 

@@ -366,47 +366,27 @@ async function saveNormalizedSettingsWithRollback({
     ...tokenOutlierFields
   });
 
-  if (extracted.error) {
-    return { status: 400, body: { error: extracted.error } };
-  }
+  if (extracted.error) return { status: 400, body: { error: extracted.error } };
 
   try {
     await persistSettingsAtomically({
-      configStore,
-      otherSettings,
-      normalizedSpecializedSettings: extracted.normalized,
-      specializedNames: extracted.saves.map(({ name }) => name),
-      database,
-      lock
+      configStore, otherSettings, normalizedSpecializedSettings: extracted.normalized,
+      specializedNames: extracted.saves.map(({ name }) => name), database, lock
     });
   } catch (error) {
-    if (error instanceof ConfigRouteError) {
-      return { status: error.status, body: error.body };
-    }
-    if (lock?.hasLockBeenLost()) {
-      throw error;
-    }
+    if (error instanceof ConfigRouteError) return { status: error.status, body: error.body };
+    if (lock?.hasLockBeenLost()) throw error;
     console.error('Settings save failed before commit:', error);
-    return {
-      status: 500,
-      body: { error: 'Failed to save settings. No settings were committed. Please retry or check system logs.' }
-    };
+    return { status: 500, body: { error: 'Failed to save settings. No settings were committed. Please retry or check system logs.' } };
   }
 
   try {
     await applyCommittedSettingsUpdate({ configStore, publishConfigUpdate });
   } catch (error) {
-    if (error instanceof ConfigRouteError) {
-      return { status: error.status, body: error.body };
-    }
-    if (lock?.hasLockBeenLost()) {
-      throw error;
-    }
+    if (error instanceof ConfigRouteError) return { status: error.status, body: error.body };
+    if (lock?.hasLockBeenLost()) throw error;
     console.error('Settings save failed after commit:', error);
-    return {
-      status: 500,
-      body: { error: 'Settings were saved, but post-commit processing failed. Persisted settings may require a follow-up check.', committed: true }
-    };
+    return { status: 500, body: { error: 'Settings were saved, but post-commit processing failed. Persisted settings may require a follow-up check.', committed: true } };
   }
 
   let warnings: string[] = [];
