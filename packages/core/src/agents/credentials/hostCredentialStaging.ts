@@ -326,9 +326,12 @@ export function stageAgentRunCredentials(
             const source = staged.get(mount as CredentialBindMount);
             return source && mount.type === 'bind' ? { ...mount, source } : mount;
         }),
-        // Name only: the value reaches the run through the Docker client environment, never argv.
+        // Name only: secret values reach the run through the Docker client environment.
         env: [...spec.env, ...Object.keys(bundle.secretEnv).map(name => ({ name, order: nextOrder++ }))],
     };
+    if (mounts.some(mount => mount.credentialStore.provider === 'grok' && mount.target === '/home/node/.grok')) {
+        stagedSpec.env.push({ name: 'PROPR_GROK_STAGED_CREDENTIALS', value: '1', order: nextOrder++ });
+    }
     for (const store of bundle.stores) {
         if (store.skipped.length > 0) logger.info({ run: spec.name, store: store.id, skipped: store.skipped }, 'Credential broker skipped store entries');
     }

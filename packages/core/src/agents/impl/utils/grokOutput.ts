@@ -63,6 +63,7 @@ export function parseGrokOutput(output: string) {
             }
             if (record.type === 'error') error = String(record.message || 'Grok reported an error');
             const event = grokStreamEvent(record);
+            if (record.type === 'text' && !event) error ??= 'Malformed Grok text chunk';
             if (event?.type === 'chunk' && !event.thinking) chunks.push(event.text);
             if (event?.type === 'end') {
                 ended = true;

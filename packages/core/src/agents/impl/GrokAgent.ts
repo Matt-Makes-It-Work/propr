@@ -1,5 +1,7 @@
 import { existsSync } from 'node:fs';
-import path from 'node:path';
+import { isManagedAgentConfigPath } from '@propr/shared';
+import { MAX_RETURNED_CREDENTIAL_BYTES, readRegularFileInside } from '../credentials/broker.js';
+import { hasGrokSubscription } from '../credentials/pastedCredentials.js';
 import { randomUUID } from 'node:crypto';
 import type { Agent, AgentConfig, AgentExecutionResult, AgentTaskOptions, AnalysisResult, AnalyzeOptions } from '../types.js';
 import { prepareAgentGitAccess, buildAgentGitCredentialArgs } from '../agentGitAccess.js';
@@ -29,7 +31,11 @@ export class GrokAgent implements Agent {
         let apiKey = this.config.envVars?.XAI_API_KEY?.trim() || process.env.XAI_API_KEY?.trim();
         try {
             const source = resolveConfigPath(this.config.configPath);
-            if (existsSync(path.join(source, 'auth.json'))) apiKey = undefined;
+            if (apiKey) {
+                const auth = readRegularFileInside(source, 'auth.json', MAX_RETURNED_CREDENTIAL_BYTES);
+                if (auth && auth !== 'oversized' && hasGrokSubscription(auth.content)) apiKey = undefined;
+            }
+            if (isManagedAgentConfigPath(this.config.configPath)) builder.env('PROPR_MANAGED_CREDENTIALS', '1');
             if (!apiKey || existsSync(source)) builder.credentialBind(source, '/home/node/.grok', false, { provider: 'grok', store: 'config', perRun: true });
         } catch (error) {
             if (!apiKey || !(error instanceof AgentConfigPathUnavailableError)) throw error;
@@ -49,7 +55,6 @@ export class GrokAgent implements Agent {
             workspace: { hostPath: workspace, containerPath: AGENT_WORKSPACE_PATH, readOnly: !task, mode: task ? undefined : 'none' },
         });
         const extraEnvVars: Record<string, string> = {};
-        this.addCredentials(builder, extraEnvVars);
         if (task) {
             const { githubToken, gitMountArgs } = await prepareAgentGitAccess(task);
             builder.workspaceMount().dockerOptions(gitMountArgs ?? [], 'git').dockerOptions(buildAgentGitCredentialArgs(), 'credential');
@@ -59,6 +64,7 @@ export class GrokAgent implements Agent {
                 builder.env('GH_TOKEN').env('GITHUB_TOKEN');
             }
         } else builder.env('PROPR_REPO_SETUP', '0');
+        this.addCredentials(builder, extraEnvVars);
         builder.command(...grokArgs(prompt, modelUsed));
         const spec = builder.build();
         if (task) applyAgentRunLaunchWrapper(spec, 'grok');

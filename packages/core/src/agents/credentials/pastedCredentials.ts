@@ -83,6 +83,11 @@ function grokSecret(auth: JsonObject): string | undefined {
     return undefined;
 }
 
+export function hasGrokSubscription(content: Buffer | undefined): boolean {
+    const account = safeObject(content);
+    return !!account && grokSecret(account) !== undefined;
+}
+
 function validateCodexAuth(auth: JsonObject): void {
     const apiKey = auth.OPENAI_API_KEY;
     const tokens = auth.tokens;

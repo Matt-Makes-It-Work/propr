@@ -110,7 +110,7 @@ services:
       - ${HOME:?HOME must be set}/.gemini:${HOME:?HOME must be set}/.gemini
       - ${HOME:?HOME must be set}/.codex:${HOME:?HOME must be set}/.codex
       - ${HOME:?HOME must be set}/.vibe:${HOME:?HOME must be set}/.vibe:ro
-      - ${HOME:?HOME must be set}/.grok:${HOME:?HOME must be set}/.grok:ro
+      - ${HOME:?HOME must be set}/.grok:${HOME:?HOME must be set}/.grok:rw
       # Pi agent dir: agent containers mount it writable through the host
       # daemon for OAuth refresh write-back; the app only needs to see it.
       - ${HOME:?HOME must be set}/.pi/agent:${HOME:?HOME must be set}/.pi/agent:ro
@@ -173,7 +173,7 @@ services:
       - ${HOME:?HOME must be set}/.gemini:${HOME:?HOME must be set}/.gemini
       - ${HOME:?HOME must be set}/.codex:${HOME:?HOME must be set}/.codex
       - ${HOME:?HOME must be set}/.vibe:${HOME:?HOME must be set}/.vibe:ro
-      - ${HOME:?HOME must be set}/.grok:${HOME:?HOME must be set}/.grok:ro
+      - ${HOME:?HOME must be set}/.grok:${HOME:?HOME must be set}/.grok:rw
       # Pi agent dir: agent containers mount it writable through the host
       # daemon for OAuth refresh write-back; the app only needs to see it.
       - ${HOME:?HOME must be set}/.pi/agent:${HOME:?HOME must be set}/.pi/agent:ro
