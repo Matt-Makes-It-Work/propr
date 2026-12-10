@@ -96,7 +96,7 @@ export const SETTINGS_CATALOG: SettingEntry[] = [
   execution('ultrafix.escalation.max_reasoning_levels', 'Ultrafix reasoning increases per model', 'Settings → Ultrafix & escalation → Ultrafix', ['ultrafix_escalation_max_reasoning_levels']),
   { ...execution('ultrafix.review_panel.size', 'Ultrafix reviewers per cycle', 'Settings → Ultrafix & escalation → Ultrafix', ['ultrafix_review_panel_size', 'multi-agent review', 'review panel', 'cross-provider review']),
     description: 'Number of distinct reviewers selected per Ultrafix review cycle from a Synthetic pool or ultrafix_review_models (1-5, default 1). When >= 2, each selected reviewer runs in parallel and posts its own review comment.',
-    reason: 'Integer 1-5, default 1 (single reviewer). Overridden per loop by /ultrafix reviewers=<N>.' },
+    reason: 'Integer 1-5, default 1 (single reviewer). Overridden per loop by `/ultrafix reviewers=<N>`.' },
   { ...execution('ultrafix.review_panel.models', 'Ultrafix reviewer pool models', 'Settings → Ultrafix & escalation → Ultrafix', ['ultrafix_review_models', 'reviewer pool', 'multi-agent review']),
     description: 'Optional ordered list of models or Synthetic pools used when ultrafix_review_panel_size >= 2. When empty, ProPR expands a Synthetic pool configured as pr_review_model (or /ultrafix model=<pool>).',
     reason: 'Ordered array of model IDs or agent:model pairs; empty by default.' },

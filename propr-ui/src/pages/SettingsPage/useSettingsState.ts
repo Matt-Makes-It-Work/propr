@@ -56,15 +56,9 @@ export function useSettingsState() {
     pr_review_context_budget_percent: DEFAULT_REVIEW_CONTEXT_BUDGET_PERCENT,
     pr_review_repository_access: DEFAULT_REVIEW_REPOSITORY_ACCESS,
     ultrafix_escalation_enabled: false,
-    ultrafix_escalation_models: [],
-    ultrafix_escalation_patience: 3,
-    ultrafix_escalation_max_reasoning_levels: 2,
-    ultrafix_review_panel_size: 1,
-    ultrafix_review_models: [],
-    ultrafix_review_exclude_author: true,
-    ultrafix_rating_goal: 7,
-    ultrafix_max_cycles: 5,
-    ultrafix_pause_seconds: 60,
+    ultrafix_escalation_models: [], ultrafix_escalation_patience: 3, ultrafix_escalation_max_reasoning_levels: 2,
+    ultrafix_review_panel_size: 1, ultrafix_review_models: [], ultrafix_review_exclude_author: true,
+    ultrafix_rating_goal: 7, ultrafix_max_cycles: 5, ultrafix_pause_seconds: 60,
     ultrafix_stall_limit: 4,
     ultrafix_validation: 'on_stall',
     default_max_cost_usd: '',
@@ -174,9 +168,7 @@ export function useSettingsState() {
         ultrafix_review_panel_size: settingsToSave.ultrafix_review_panel_size,
         ultrafix_review_models: settingsToSave.ultrafix_review_models.filter(Boolean),
         ultrafix_review_exclude_author: settingsToSave.ultrafix_review_exclude_author,
-        ultrafix_rating_goal: settingsToSave.ultrafix_rating_goal,
-        ultrafix_max_cycles: settingsToSave.ultrafix_max_cycles,
-        ultrafix_pause_seconds: settingsToSave.ultrafix_pause_seconds,
+        ultrafix_rating_goal: settingsToSave.ultrafix_rating_goal, ultrafix_max_cycles: settingsToSave.ultrafix_max_cycles, ultrafix_pause_seconds: settingsToSave.ultrafix_pause_seconds,
         ultrafix_stall_limit: settingsToSave.ultrafix_stall_limit,
         ultrafix_validation: settingsToSave.ultrafix_validation,
         ...runLimitSettingsToSave(settingsToSave)
@@ -320,17 +312,8 @@ export function useSettingsState() {
     saveSettingsOnly(newSettings);
   }, [settings, saveSettingsOnly]);
 
-  const handleEscalationModelsChange = useCallback((models: string[]) => {
-    const newSettings = { ...settings, ultrafix_escalation_models: models };
-    setSettings(newSettings);
-    saveSettingsOnly(newSettings);
-  }, [settings, saveSettingsOnly]);
-
-  const handleReviewPanelModelsChange = useCallback((models: string[]) => {
-    const newSettings = { ...settings, ultrafix_review_models: models };
-    setSettings(newSettings);
-    saveSettingsOnly(newSettings);
-  }, [settings, saveSettingsOnly]);
+  const handleEscalationModelsChange = useCallback((models: string[]) => { const next = { ...settings, ultrafix_escalation_models: models }; setSettings(next); saveSettingsOnly(next); }, [settings, saveSettingsOnly]);
+  const handleReviewPanelModelsChange = useCallback((models: string[]) => { const next = { ...settings, ultrafix_review_models: models }; setSettings(next); saveSettingsOnly(next); }, [settings, saveSettingsOnly]);
 
   // Saves one agent run override (watchdog or network) immediately.
   const handleAgentRunSettingChange = useCallback((name: AgentWatchdogSettingName | AgentNetworkSettingName, value: number | null | AgentNetworkValues[AgentNetworkSettingName]) => {

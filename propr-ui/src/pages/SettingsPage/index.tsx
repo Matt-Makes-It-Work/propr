@@ -271,20 +271,7 @@ const AdminSettingsPage: React.FC = () => {
           modelAgents={catalogAgents?.length ? catalogAgents : agents}
           onEscalationModelsChange={handleEscalationModelsChange}
           onReviewPanelModelsChange={handleReviewPanelModelsChange}
-          settings={{
-            ultrafix_escalation_enabled: settings.ultrafix_escalation_enabled,
-            ultrafix_escalation_models: settings.ultrafix_escalation_models,
-            ultrafix_escalation_patience: settings.ultrafix_escalation_patience,
-            ultrafix_escalation_max_reasoning_levels: settings.ultrafix_escalation_max_reasoning_levels,
-            ultrafix_review_panel_size: settings.ultrafix_review_panel_size,
-            ultrafix_review_models: settings.ultrafix_review_models,
-            ultrafix_review_exclude_author: settings.ultrafix_review_exclude_author,
-            ultrafix_rating_goal: settings.ultrafix_rating_goal,
-            ultrafix_max_cycles: settings.ultrafix_max_cycles,
-            ultrafix_pause_seconds: settings.ultrafix_pause_seconds,
-            ultrafix_stall_limit: settings.ultrafix_stall_limit,
-            ultrafix_validation: settings.ultrafix_validation
-          }}
+          settings={settings}
           onSettingChange={handleGeneralSettingChange}
           onBlur={triggerSettingsSave}
         />
