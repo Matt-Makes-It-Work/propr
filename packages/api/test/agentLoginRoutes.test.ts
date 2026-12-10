@@ -80,10 +80,13 @@ describe('agent login session manager', () => {
     // gosu must replace the root shell so no privileged work can follow the login.
     stub('gosu', 'test "$$" = "$ENTRYPOINT_PID" || exit 98\nprintf "%s\\n" "$@"');
     const args = AGENT_LOGIN_DESCRIPTORS.grok.command;
-    const output = execFileSync('/bin/sh', ['-c', 'export ENTRYPOINT_PID=$$\n' + entrypoint, 'entrypoint', ...args], {
-      encoding: 'utf8', env: { TEST_STORE: dir },
-    });
+    const output = execFileSync('/bin/sh', ['-c', 'export ENTRYPOINT_PID=$$\n' + entrypoint, 'entrypoint', ...args], { encoding: 'utf8', env: { TEST_STORE: dir } });
     assert.deepEqual(output.trim().split('\n'), ['2301:2302', 'env', 'HOME=/home/node', ...args]);
+    const chownLog = path.join(dir, 'chown.log');
+    stub('chown', 'printf "%s\\n" "$*" >> "$CHOWN_LOG"');
+    const managedOutput = execFileSync('/bin/sh', ['-c', 'export ENTRYPOINT_PID=$$\n' + entrypoint, 'entrypoint', ...args], { encoding: 'utf8', env: { TEST_STORE: dir, PROPR_MANAGED_CREDENTIALS: '1', CHOWN_LOG: chownLog } });
+    assert.deepEqual(managedOutput.trim().split('\n'), ['node', 'env', 'HOME=/home/node', ...args]);
+    assert.deepEqual(fs.readFileSync(chownLog, 'utf8').trim().split('\n'), [`-h node:node ${dir}`, `-h node:node ${path.join(dir, 'auth.json')}`, `-h node:node ${path.join(dir, 'config.toml')}`]);
   });
 
   test('maps a ProPR-managed account to the managed host root and marks its container ownership as safe to normalize', () => {
