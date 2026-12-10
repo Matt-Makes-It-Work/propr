@@ -1,8 +1,8 @@
 import type { TokenUsage } from '../../types.js';
 
-export function grokArgs(prompt: string, model: string): string[] {
+export function grokArgs(model: string): string[] {
     const cliModel = model.slice(model.lastIndexOf(':') + 1);
-    return ['grok', '-p', prompt, '--output-format', 'streaming-json', '--permission-mode', 'bypassPermissions', '-m', cliModel];
+    return ['grok', '--output-format', 'streaming-json', '--permission-mode', 'bypassPermissions', '-m', cliModel, '-p'];
 }
 
 function object(value: unknown): value is Record<string, unknown> {

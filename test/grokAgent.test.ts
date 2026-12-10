@@ -15,10 +15,9 @@ test('both Compose workers can write refreshed Grok credentials back', () => {
     }
 });
 
-test('Grok keeps the prompt in one argument and uses the selected model', () => {
-    const prompt = 'Review "file"\n$(echo task)';
-    assert.deepEqual(grokArgs(prompt, 'work:grok-4.6'), [
-        'grok', '-p', prompt, '--output-format', 'streaming-json', '--permission-mode', 'bypassPermissions', '-m', 'grok-4.6',
+test('Grok selects the model and reads the prompt from stdin', () => {
+    assert.deepEqual(grokArgs('work:grok-4.6'), [
+        'grok', '--output-format', 'streaming-json', '--permission-mode', 'bypassPermissions', '-m', 'grok-4.6', '-p',
     ]);
     assert.deepEqual(buildAgentLoginCommand(AGENT_LOGIN_DESCRIPTORS.grok), ['grok', 'login', '--device-auth']);
 });
@@ -80,11 +79,15 @@ test('Grok analysis forwards the deadline and treats nonzero exits and timeouts 
     process.env.PROPR_AGENT_CREDENTIAL_RUN_DIR = runRoot;
     writeFileSync(join(configPath, 'sessions.db'), 'personal');
     writeFileSync(join(configPath, 'config.toml'), '');
+    const prompt = 'x'.repeat(128 * 1024 + 1);
     let subscription = false;
     let stdout = '{"type":"text","data":"OK"}\n{"type":"end","stopReason":"end_turn"}';
     let exitCode = 0;
     let timedOut = false;
     t.mock.method(DockerRuntime.prototype, 'start', (spec: Parameters<DockerStart>[0], options: Parameters<DockerStart>[1] = {}) => {
+        assert.equal(spec.stdin, true);
+        assert.ok(options.stdinData?.startsWith(prompt));
+        assert.ok(renderDockerRunArgs(spec).every(arg => Buffer.byteLength(arg) < 128 * 1024));
         assert.equal(options.timeout, 12345);
         assert.equal(spec.workspace.mode, 'none');
         assert.equal(spec.entrypoint, '/opt/propr/grok-entrypoint.sh');
@@ -102,7 +105,7 @@ test('Grok analysis forwards the deadline and treats nonzero exits and timeouts 
     });
     const agent = new GrokAgent({ id: 'work', alias: 'work', type: 'grok', enabled: true, runtime: 'docker',
         configPath, envVars: { XAI_API_KEY: 'test-key' }, dockerImage: 'test', supportedModels: ['grok-4.7'] });
-    const analyze = () => agent.analyze('Reply OK', { timeoutMs: 12345, skipUsageTracking: true, suppressLlmLog: true });
+    const analyze = () => agent.analyze(prompt, { timeoutMs: 12345, skipUsageTracking: true, suppressLlmLog: true });
     assert.equal((await analyze()).response, 'OK');
     subscription = true;
     writeFileSync(join(configPath, 'auth.json'), JSON.stringify({ 'https://auth.x.ai::account': { key: 'test', user_id: 'user' } }));

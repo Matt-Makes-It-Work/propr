@@ -170,7 +170,7 @@ export const GROK_MODELS: ModelInfo[] = ['4.7', '4.7-build-fast', '4.6', '4.5'].
   const name = `Grok ${version.replace('-build-fast', ' Build Fast')}`;
   const shortAlias = version.replace(/[.-]/g, '');
   return { id, name, shortName: name, shortAlias, githubLabel: `llm-grok-${shortAlias}`,
-    contextWindow: '', maxTokens: 0, openRouterId: `x-ai/${id}` };
+    contextWindow: '500K', maxTokens: 500000, openRouterId: `x-ai/${id}` };
 });
 
 // All models combined

@@ -320,16 +320,19 @@ export function stageAgentRunCredentials(
     }
     const staged = new Map(mounts.map((mount, index) => [mount, path.join(stagingDir, bundle.stores[index].id)]));
     let nextOrder = Math.max(0, ...spec.mounts.map(mount => mount.order), ...spec.env.map(variable => variable.order), ...spec.envFiles.map(file => file.order)) + 1;
+    let stagedGrokCredentials = false;
     const stagedSpec: AgentRunSpec = {
         ...spec,
         mounts: spec.mounts.map(mount => {
             const source = staged.get(mount as CredentialBindMount);
-            return source && mount.type === 'bind' ? { ...mount, source } : mount;
+            if (!source || mount.type !== 'bind') return mount;
+            if (mount.target === '/home/node/.grok' && mount.credentialStore?.provider === 'grok') stagedGrokCredentials = true;
+            return { ...mount, source };
         }),
         // Name only: secret values reach the run through the Docker client environment.
         env: [...spec.env, ...Object.keys(bundle.secretEnv).map(name => ({ name, order: nextOrder++ }))],
     };
-    if (mounts.some(mount => mount.credentialStore.provider === 'grok' && mount.target === '/home/node/.grok')) {
+    if (stagedGrokCredentials) {
         stagedSpec.env.push({ name: 'PROPR_GROK_STAGED_CREDENTIALS', value: '1', order: nextOrder++ });
     }
     for (const store of bundle.stores) {

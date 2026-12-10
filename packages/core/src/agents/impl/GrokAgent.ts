@@ -51,7 +51,7 @@ export class GrokAgent implements Agent {
         const workspace = task?.worktreePath ?? '';
         const builder = new AgentRunSpecBuilder({
             agentType: 'grok', alias: this.config.alias, image: this.config.dockerImage,
-            name: `grok-${randomUUID()}`, user: '0:0', stdin: false, network: agentRunNetwork('bridge'),
+            name: `grok-${randomUUID()}`, user: '0:0', stdin: true, network: agentRunNetwork('bridge'),
             workspace: { hostPath: workspace, containerPath: AGENT_WORKSPACE_PATH, readOnly: !task, mode: task ? undefined : 'none' },
         });
         const extraEnvVars: Record<string, string> = {};
@@ -65,7 +65,7 @@ export class GrokAgent implements Agent {
             }
         } else builder.env('PROPR_REPO_SETUP', '0');
         this.addCredentials(builder, extraEnvVars);
-        builder.command(...grokArgs(prompt, modelUsed));
+        builder.command(...grokArgs(modelUsed));
         const spec = builder.build();
         if (task) applyAgentRunLaunchWrapper(spec, 'grok');
         else {
@@ -73,7 +73,7 @@ export class GrokAgent implements Agent {
             spec.resources = resolveAgentContainerResources();
         }
         const { result, usageMetrics } = await executeWithUsageTracking('grok', () => runAgent(this.config, spec, {
-            model: modelUsed, agentAlias: this.config.alias, taskId: task?.taskId ?? analysis?.taskId,
+            stdinData: prompt, model: modelUsed, agentAlias: this.config.alias, taskId: task?.taskId ?? analysis?.taskId,
             diagnostics: { provider: 'grok', agent: this.config.id, configPath: this.config.configPath, credentials: extraEnvVars },
             onContainerId: task?.onContainerId, worktreePath: task?.worktreePath, extraEnvVars,
             streamToRedis: !!task, streamStderrToRedis: !!task, preserveOutputOnTimeout: true,
