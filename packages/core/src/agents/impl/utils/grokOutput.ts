@@ -46,6 +46,12 @@ export function grokStreamEvent(value: unknown) {
     return undefined;
 }
 
+function grokRecordError(record: Record<string, unknown>, event: ReturnType<typeof grokStreamEvent>, previousError: string | undefined) {
+    if (record.type === 'error') return String(record.message || 'Grok reported an error');
+    if (record.type === 'text' && !event) return previousError ?? 'Malformed Grok text chunk';
+    return previousError;
+}
+
 export function parseGrokOutput(output: string) {
     const chunks: string[] = [];
     let ended = false;
@@ -61,9 +67,8 @@ export function parseGrokOutput(output: string) {
                 error ??= 'Unexpected Grok streaming record';
                 continue;
             }
-            if (record.type === 'error') error = String(record.message || 'Grok reported an error');
             const event = grokStreamEvent(record);
-            if (record.type === 'text' && !event) error ??= 'Malformed Grok text chunk';
+            error = grokRecordError(record, event, error);
             if (event?.type === 'chunk' && !event.thinking) chunks.push(event.text);
             if (event?.type === 'end') {
                 ended = true;
