@@ -77,9 +77,10 @@ describe('agent login session manager', () => {
       fs.writeFileSync(path.join(dir, name), '#!/bin/sh\n' + command, { mode: 0o755 });
     stub('stat', 'test "$1" = -c && test "$2" = "%u:%g" && test "$3" = "$TEST_STORE" && echo 2301:2302');
     stub('chown', 'exit 99');
-    stub('gosu', 'printf "%s\\n" "$@"');
+    // gosu must replace the root shell so no privileged work can follow the login.
+    stub('gosu', 'test "$$" = "$ENTRYPOINT_PID" || exit 98\nprintf "%s\\n" "$@"');
     const args = AGENT_LOGIN_DESCRIPTORS.grok.command;
-    const output = execFileSync('/bin/sh', ['-c', entrypoint, 'entrypoint', ...args], {
+    const output = execFileSync('/bin/sh', ['-c', 'export ENTRYPOINT_PID=$$\n' + entrypoint, 'entrypoint', ...args], {
       encoding: 'utf8', env: { TEST_STORE: dir },
     });
     assert.deepEqual(output.trim().split('\n'), ['2301:2302', 'env', 'HOME=/home/node', ...args]);

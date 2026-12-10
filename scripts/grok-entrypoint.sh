@@ -16,9 +16,6 @@ if [ "$(/usr/bin/id -u)" = 0 ]; then
         owner=$(stat -c '%u:%g' "$store")
         if [ "${owner%%:*}" != 0 ]; then user=$owner; fi
     fi
-    command_status=0
-    gosu "$user" env HOME=/home/node "$@" || command_status=$?
-    . /opt/propr/privileged-post-task.sh
-    exit "$command_status"
+    exec gosu "$user" env HOME=/home/node "$@"
 fi
 exec "$@"
