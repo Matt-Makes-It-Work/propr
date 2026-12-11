@@ -260,16 +260,19 @@ async function runDockerProbe(dockerSources: BundledCredentialSource[]): Promise
         const probeable: BundledCredentialSource[] = [];
         for (const source of sources) {
             if (source.entry.provider === 'claude') {
-                const status = await refreshClaudeCredentials(source, image);
-                // Anything else is either still expired or unknown. Agent Tank
-                // would then retry the refresh inside the container: traffic the
-                // cooldown must stop, and a rotated token that dies with the
-                // container if it works.
-                if (!PROBEABLE_CLAUDE_STATUSES.has(status)) {
-                    logger.debug({ agentAlias: source.entry.alias, status },
-                        'Skipping Claude in bundled Agent Tank: credentials are not known to be usable');
-                    unmeasured[source.entry.provider] = CLAUDE_CREDENTIALS_UNUSABLE_ISSUE;
-                    continue;
+                const longLivedToken = source.agent.envVars?.CLAUDE_CODE_OAUTH_TOKEN?.trim();
+                if (!longLivedToken) {
+                    const status = await refreshClaudeCredentials(source, image);
+                    // Anything else is either still expired or unknown. Agent Tank
+                    // would then retry the refresh inside the container: traffic the
+                    // cooldown must stop, and a rotated token that dies with the
+                    // container if it works.
+                    if (!PROBEABLE_CLAUDE_STATUSES.has(status)) {
+                        logger.debug({ agentAlias: source.entry.alias, status },
+                            'Skipping Claude in bundled Agent Tank: credentials are not known to be usable');
+                        unmeasured[source.entry.provider] = CLAUDE_CREDENTIALS_UNUSABLE_ISSUE;
+                        continue;
+                    }
                 }
             }
             probeable.push(source);
@@ -283,6 +286,9 @@ async function runDockerProbe(dockerSources: BundledCredentialSource[]): Promise
         for (let attempt = 0; attempt < maxAttempts; attempt++) {
             const entries = sources.map(source => source.entry);
             const aliases = Object.fromEntries(entries.map(entry => [entry.provider, entry.alias]));
+            const claudeOAuthToken = sources
+                .find(source => source.entry.provider === 'claude')
+                ?.agent.envVars?.CLAUDE_CODE_OAUTH_TOKEN?.trim();
 
             const result = await executeDockerCommand('docker', [
                 'run', '--rm', '--user', '0:0', '--entrypoint', '/bin/sh',
@@ -292,6 +298,7 @@ async function runDockerProbe(dockerSources: BundledCredentialSource[]): Promise
                 '--name', `propr-agent-tank-${randomBytes(6).toString('hex')}`,
                 '-e', 'PROPR_AGENT_TYPE=agent-tank',
                 '-e', `${CONFIG_ENV_VAR}=${buildBundledAgentTankConfig(entries)}`,
+                ...(claudeOAuthToken ? ['-e', 'CLAUDE_CODE_OAUTH_TOKEN'] : []),
                 ...buildCredentialMountArgs(sources),
                 image,
                 // `sh -c <script> <$0> <$1>`: the config path is passed as an
@@ -302,6 +309,7 @@ async function runDockerProbe(dockerSources: BundledCredentialSource[]): Promise
                 // run, but spends nothing: a run stopped at its cap still reads usage.
             ], {
                 timeout: timeoutMs(), costCapExempt: true,
+                ...(claudeOAuthToken ? { extraEnvVars: { CLAUDE_CODE_OAUTH_TOKEN: claudeOAuthToken } } : {}),
                 // Read-only credential mounts and ProPR's own probe, never repository or agent code.
                 networkPolicyExempt: 'Agent Tank usage probe runs only ProPR code and reads provider usage APIs',
             });
