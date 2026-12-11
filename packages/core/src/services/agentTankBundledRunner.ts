@@ -15,13 +15,14 @@ import { randomBytes } from 'node:crypto';
 import logger from '../utils/logger.js';
 import { getEventPublisher } from '../utils/eventPublisher.js';
 import { executeDockerCommand } from '../claude/docker/dockerExecutor.js';
+import { MAX_RETURNED_CREDENTIAL_BYTES, readRegularFileInside } from '../agents/credentials/broker.js';
 import {
     buildClaudeRefreshScript,
     ensureFreshClaudeCredentials,
     settleClaudeHostRefresh,
     type ClaudeOAuthRefreshStatus,
 } from './agentTankClaudeOAuthRefresh.js';
-import { parseAgentTankStatusMap, toProprAgent, type AgentStatusResponse } from './agentTankTypes.js';
+import { isUsableAgentTankStatus, parseAgentTankStatusMap, toProprAgent, type AgentStatusResponse } from './agentTankTypes.js';
 import { buildBundledUsageView, describesConfiguredAccount, noteUnmeasured, outstandingProbeIssue, recordLastKnown, resetLastKnown, type BundledUsageView } from './agentTankBundledLastKnown.js';
 
 export type { BundledUsageView };
@@ -114,6 +115,48 @@ let lastProbeIssue: string | undefined;
 let lastRefreshDeferred = false;
 /** When a display read last started a background refresh (see `readBundledStatusesWithoutWaiting`). */
 let lastBackgroundStartAt: number | undefined;
+/** Cooldown deadline after Anthropic's usage endpoint returns HTTP 429, so background probes stop hammering it. */
+let claudeRateLimitedUntil: number | undefined;
+
+const DEFAULT_CLAUDE_RATE_LIMIT_COOLDOWN_MS = 15 * 60_000;
+const MIN_CLAUDE_RATE_LIMIT_COOLDOWN_MS = 60_000;
+const MAX_CLAUDE_RATE_LIMIT_COOLDOWN_MS = 60 * 60_000;
+
+function readPastedClaudeOAuthToken(hostPath: string): string | undefined {
+    if (!backendSharesHostFilesystem()) return undefined;
+    try {
+        const file = readRegularFileInside(hostPath, 'settings.json', MAX_RETURNED_CREDENTIAL_BYTES);
+        if (!file || file === 'oversized') return undefined;
+        const parsed = JSON.parse(file.content.toString('utf8')) as { env?: Record<string, unknown> };
+        const token = parsed?.env?.CLAUDE_CODE_OAUTH_TOKEN;
+        return typeof token === 'string' && token.trim() ? token.trim() : undefined;
+    } catch {
+        return undefined;
+    }
+}
+
+function resolveClaudeOAuthToken(source: BundledCredentialSource): string | undefined {
+    return source.agent.envVars?.CLAUDE_CODE_OAUTH_TOKEN?.trim() || readPastedClaudeOAuthToken(source.hostPath);
+}
+
+function recordClaudeRateLimitCooldown(agents: Record<string, AgentStatusResponse>): void {
+    const claude = agents.claude;
+    if (!claude) return;
+    if (isUsableAgentTankStatus(claude)) {
+        claudeRateLimitedUntil = undefined;
+        return;
+    }
+    const error = claude.error ?? '';
+    if (!/429|rate.?limit/i.test(error)) return;
+    const match = error.match(/retry\s+after\s+(\d+)\s*s/i);
+    const parsedSeconds = match ? Number.parseInt(match[1], 10) : NaN;
+    const cooldownMs = Number.isFinite(parsedSeconds)
+        ? Math.min(MAX_CLAUDE_RATE_LIMIT_COOLDOWN_MS, Math.max(MIN_CLAUDE_RATE_LIMIT_COOLDOWN_MS, parsedSeconds * 1000))
+        : DEFAULT_CLAUDE_RATE_LIMIT_COOLDOWN_MS;
+    claudeRateLimitedUntil = Date.now() + cooldownMs;
+    logger.warn({ cooldownSeconds: Math.round(cooldownMs / 1000) },
+        'Claude usage API returned rate limit; backing off bundled Claude probes');
+}
 /**
  * Whether the run in flight should announce its measurement when it lands:
  * someone read or waited for usage without getting the result (a display read,
@@ -245,7 +288,10 @@ async function refreshClaudeCredentials(
     }
 }
 
-async function runDockerProbe(dockerSources: BundledCredentialSource[]): Promise<MeasuredRun | undefined> {
+async function runDockerProbe(
+    dockerSources: BundledCredentialSource[],
+    options: { operator?: boolean } = {},
+): Promise<MeasuredRun | undefined> {
     let sources = dockerSources;
     // An account left out below keeps its last measurement on display, stale
     // with its reason (see `recordLastKnown`).
@@ -260,7 +306,15 @@ async function runDockerProbe(dockerSources: BundledCredentialSource[]): Promise
         const probeable: BundledCredentialSource[] = [];
         for (const source of sources) {
             if (source.entry.provider === 'claude') {
-                const longLivedToken = source.agent.envVars?.CLAUDE_CODE_OAUTH_TOKEN?.trim();
+                if (!options.operator && claudeRateLimitedUntil && Date.now() < claudeRateLimitedUntil) {
+                    const remainingSec = Math.max(1, Math.ceil((claudeRateLimitedUntil - Date.now()) / 1000));
+                    logger.debug({ agentAlias: source.entry.alias, remainingSec },
+                        'Skipping Claude in bundled Agent Tank during Anthropic rate-limit cooldown');
+                    unmeasured[source.entry.provider] =
+                        `Claude usage API is rate-limited; retrying in ${remainingSec}s.`;
+                    continue;
+                }
+                const longLivedToken = resolveClaudeOAuthToken(source);
                 if (!longLivedToken) {
                     const status = await refreshClaudeCredentials(source, image);
                     // Anything else is either still expired or unknown. Agent Tank
@@ -286,9 +340,8 @@ async function runDockerProbe(dockerSources: BundledCredentialSource[]): Promise
         for (let attempt = 0; attempt < maxAttempts; attempt++) {
             const entries = sources.map(source => source.entry);
             const aliases = Object.fromEntries(entries.map(entry => [entry.provider, entry.alias]));
-            const claudeOAuthToken = sources
-                .find(source => source.entry.provider === 'claude')
-                ?.agent.envVars?.CLAUDE_CODE_OAUTH_TOKEN?.trim();
+            const claudeSource = sources.find(source => source.entry.provider === 'claude');
+            const claudeOAuthToken = claudeSource ? resolveClaudeOAuthToken(claudeSource) : undefined;
 
             const result = await executeDockerCommand('docker', [
                 'run', '--rm', '--user', '0:0', '--entrypoint', '/bin/sh',
@@ -315,7 +368,9 @@ async function runDockerProbe(dockerSources: BundledCredentialSource[]): Promise
             });
 
             if (result.exitCode === 0) {
-                return { agents: parseBundledAgentTankOutput(result.stdout || ''), aliases, unmeasured };
+                const agents = parseBundledAgentTankOutput(result.stdout || '');
+                recordClaudeRateLimitCooldown(agents);
+                return { agents, aliases, unmeasured };
             }
 
             const stderr = result.stderr || '';
@@ -360,7 +415,7 @@ async function runBundledAgentTank(options: { operator?: boolean } = {}): Promis
         logger.debug('Bundled Agent Tank skipped: no enabled agent has a usable credential directory');
         return { agents: {}, aliases: {} };
     }
-    if (bundledDockerAvailable()) return runDockerProbe(sources);
+    if (bundledDockerAvailable()) return runDockerProbe(sources, options);
 
     const run = await runRemoteBundledProbes(sources, options);
     if (run.issue) lastProbeIssue = run.issue;
@@ -612,6 +667,7 @@ export function clearBundledAgentTankCache(): void {
     lastProbeIssue = undefined;
     lastRefreshDeferred = false;
     lastBackgroundStartAt = undefined;
+    claudeRateLimitedUntil = undefined;
     resetRemoteBundledProbes();
     resetLastKnown();
 }
