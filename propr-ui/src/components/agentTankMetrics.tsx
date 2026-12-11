@@ -7,11 +7,12 @@ import { stripRemainingSuffix } from '../utils/usageMetricLabels';
 const PROVIDER_DISPLAY_NAMES: Record<string, string> = {
   antigravity: 'Antigravity',
   grok: 'Grok',
+  opencode: 'OpenCode',
 };
 
 // Order providers appear in the status list. Codex must appear before Antigravity.
 // Unknown providers retain their original relative order after these.
-const PROVIDER_ORDER = ['claude', 'gemini', 'codex', 'antigravity', 'grok'];
+const PROVIDER_ORDER = ['claude', 'gemini', 'codex', 'antigravity', 'grok', 'opencode'];
 
 export function getProviderDisplayName(name: string): string {
   return PROVIDER_DISPLAY_NAMES[name.toLowerCase()] ?? (name.charAt(0).toUpperCase() + name.slice(1));
@@ -259,7 +260,7 @@ export function getAllMetrics(agent: AgentUsageData): UsageMetric[] {
     });
   }
 
-  // Grok monthly quota
+  // Grok and OpenCode Go monthly quota
   if (agent.usage.monthly) {
     metrics.push({
       label: 'Monthly',

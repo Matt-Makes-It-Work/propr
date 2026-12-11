@@ -1,11 +1,8 @@
-The Agent Tank 0.10.0 patch includes the Antigravity isolation and Claude quota
-fixes from `integry/agent-tank`, along with provider refresh throttling and
-partial-render handling.
-
-The Grok provider reads the selected account's `auth.json` and requests its
-credits from the Grok CLI billing proxy. It reports the current weekly or
-monthly percentage. When the response includes a separate monthly budget and
-amount used, it also reports that window.
+`agent-tank-0.10.0.patch` carries the Agent Tank provider fixes developed in
+`integry/agent-tank` until they are included in a published package version.
+It adds native Antigravity configuration isolation, current Claude quota-schema
+support, Grok Build usage tracking, OpenCode Go usage tracking,
+startup/partial-render handling, and provider refresh throttling.
 
 The patch applies to the pinned npm package during the agent image build. It is
 included in both bundle content-hash lists, so changing it creates a new image
