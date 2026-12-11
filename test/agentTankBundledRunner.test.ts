@@ -1126,7 +1126,7 @@ test('Claude HTTP 429 response backs off non-operator probes while keeping other
     assert.equal(dockerRuns.length, 2);
     const secondConfig = JSON.parse(configEnvValue(dockerRuns[1])) as { agents: Array<{ provider: string }> };
     assert.deepEqual(secondConfig.agents.map(entry => entry.provider), ['codex']);
-    assert.equal(second?.claude, undefined);
+    assert.match(second?.claude?.error ?? '', /rate-limited/i);
     // An explicit operator refresh bypasses the cooldown to let the user re-check.
     const manual = await refreshBundledStatuses({ force: true, operator: true });
     assert.equal(dockerRuns.length, 3);

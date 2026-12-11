@@ -296,7 +296,13 @@ async function runDockerProbe(
     // An account left out below keeps its last measurement on display, stale
     // with its reason (see `recordLastKnown`).
     const unmeasured: Record<string, string> = {};
-    const unmeasuredRun = (): MeasuredRun => ({ agents: {}, aliases: {}, unmeasured });
+    const backedOffStatuses: Record<string, AgentStatusResponse> = {};
+    const backedOffAliases: Record<string, string> = {};
+    const unmeasuredRun = (): MeasuredRun => ({
+        agents: backedOffStatuses,
+        aliases: backedOffAliases,
+        unmeasured,
+    });
     try {
         const image = await resolveAgentImage();
 
@@ -310,8 +316,15 @@ async function runDockerProbe(
                     const remainingSec = Math.max(1, Math.ceil((claudeRateLimitedUntil - Date.now()) / 1000));
                     logger.debug({ agentAlias: source.entry.alias, remainingSec },
                         'Skipping Claude in bundled Agent Tank during Anthropic rate-limit cooldown');
-                    unmeasured[source.entry.provider] =
-                        `Claude usage API is rate-limited; retrying in ${remainingSec}s.`;
+                    const message = `Claude usage API is rate-limited; retrying in ${remainingSec}s.`;
+                    unmeasured[source.entry.provider] = message;
+                    backedOffStatuses[source.entry.provider] = {
+                        name: source.entry.provider,
+                        usage: {},
+                        error: message,
+                        windows: [],
+                    };
+                    backedOffAliases[source.entry.provider] = source.entry.alias;
                     continue;
                 }
                 const longLivedToken = resolveClaudeOAuthToken(source);
@@ -370,7 +383,11 @@ async function runDockerProbe(
             if (result.exitCode === 0) {
                 const agents = parseBundledAgentTankOutput(result.stdout || '');
                 recordClaudeRateLimitCooldown(agents);
-                return { agents, aliases, unmeasured };
+                return {
+                    agents: { ...backedOffStatuses, ...agents },
+                    aliases: { ...backedOffAliases, ...aliases },
+                    unmeasured,
+                };
             }
 
             const stderr = result.stderr || '';
