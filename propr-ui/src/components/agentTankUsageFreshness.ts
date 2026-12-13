@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import type { AgentTankUsageResponse, AgentUsageData } from '../api/revertApi';
+import { getProviderDisplayName } from './agentTankMetrics';
 import { formatRelativeTime } from '../utils/dateFormat';
 
 /**
@@ -10,6 +11,21 @@ import { formatRelativeTime } from '../utils/dateFormat';
  */
 
 const NOTHING_NEW = 'The latest usage probe measured nothing new.';
+const KNOWN_PROVIDER_NAMES = ['claude', 'codex', 'antigravity', 'agy', 'grok', 'opencode', 'gemini', 'cursor', 'copilot'];
+
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function detailMentionsProvider(provider: string, detail: string): boolean {
+  const names = new Set([provider, getProviderDisplayName(provider)].filter(Boolean));
+  return [...names].some(name => new RegExp(`\\b${escapeRegExp(name)}\\b`, 'i').test(detail));
+}
+
+function detailNamesOnlyOtherProvider(provider: string, detail: string): boolean {
+  if (detailMentionsProvider(provider, detail)) return false;
+  return KNOWN_PROVIDER_NAMES.some(other => new RegExp(`\\b${escapeRegExp(other)}\\b`, 'i').test(detail));
+}
 
 /**
  * A short line for a usage probe that has never measured anything; the full
@@ -37,19 +53,23 @@ export interface UsageFreshness {
   issue: string;
   /** Hover text for a stale row; undefined for a current one. */
   rowTitle(agent: string): string | undefined;
+  /** Per-provider failure reason for a stale row when that specific provider failed; undefined otherwise. */
+  rowFailure(agent: string): string | undefined;
   /** "as of …" for the oldest stale row shown; undefined when every row is current. */
   note?: string;
 }
 
 export function describeFreshness(data: AgentTankUsageResponse, agents: AgentUsageData[], now: number): UsageFreshness {
   const stale = new Set(data.stale ?? []);
-  const issue = data.detail ?? NOTHING_NEW;
+  const hasPerProviderDetails = data.staleDetails !== undefined;
   const shownStale = agents.filter(agent => stale.has(agent.name));
   const oldest = shownStale
     .map(agent => data.measuredAt?.[agent.name])
     .filter((value): value is string => !!value)
     .sort()[0];
   const waitingText = waitingMessage(data.detail);
+  const measuredPrefix = (agent: string) =>
+    `Last measured ${asOf(data.measuredAt?.[agent], now).replace(/^as of /, '')}.`;
   return {
     // Never measured: the run failed, or (bundled mode) it settled with no rows
     // but a probe issue, such as a failed Claude pre-refresh before any success.
@@ -57,9 +77,22 @@ export function describeFreshness(data: AgentTankUsageResponse, agents: AgentUsa
       && (data.error === 'bundled_run_failed' || (data.mode === 'bundled' && !!data.detail)),
     waitingText,
     issue: data.detail ?? waitingText,
-    rowTitle: agent => stale.has(agent)
-      ? `Last measured ${asOf(data.measuredAt?.[agent], now).replace(/^as of /, '')}. ${issue}`
-      : undefined,
+    rowTitle: agent => {
+      if (!stale.has(agent)) return undefined;
+      const ownDetail = hasPerProviderDetails
+        ? (data.staleDetails?.[agent] ?? data.agents?.[agent]?.error)
+        : (data.agents?.[agent]?.error ?? (data.detail && !detailNamesOnlyOtherProvider(agent, data.detail) ? data.detail : undefined));
+      const reason = ownDetail ?? NOTHING_NEW;
+      return `${measuredPrefix(agent)} ${reason}`;
+    },
+    rowFailure: agent => {
+      if (!stale.has(agent)) return undefined;
+      const ownDetail = hasPerProviderDetails
+        ? (data.staleDetails?.[agent] ?? data.agents?.[agent]?.error)
+        : (data.agents?.[agent]?.error ?? (data.detail && detailMentionsProvider(agent, data.detail) ? data.detail : undefined));
+      if (!ownDetail) return undefined;
+      return `${measuredPrefix(agent)} ${ownDetail}`;
+    },
     ...(shownStale.length > 0 ? { note: asOf(oldest, now) } : {}),
   };
 }

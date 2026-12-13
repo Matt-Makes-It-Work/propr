@@ -1135,6 +1135,51 @@ test('Claude HTTP 429 response backs off non-operator probes while keeping other
     assert.equal(manual?.claude.error, null);
 });
 
+test('per-provider Claude 429 error stays scoped to claude in staleDetails and never leaks onto stale siblings', async () => {
+    configuredAgents = [
+        agent({
+            alias: 'claude',
+            type: 'claude',
+            configPath: claudeHome,
+            envVars: { CLAUDE_CODE_OAUTH_TOKEN: 'sk-ant-oat01-long-lived-test' },
+        }),
+        agent({
+            alias: 'codex',
+            type: 'codex',
+            configPath: codexHome,
+        }),
+    ];
+    dockerResultQueue = [
+        {
+            exitCode: 0,
+            stdout: JSON.stringify({
+                claude: { name: 'claude', usage: { session: { percent: 12 } }, error: null },
+                codex: { name: 'codex', usage: { weekly: { percentUsed: 5 } }, error: null },
+            }),
+            stderr: '',
+            messageTimestamps: new Map(),
+        },
+        {
+            exitCode: 0,
+            stdout: JSON.stringify({
+                claude: { name: 'claude', usage: {}, error: 'Claude usage API rate limited (HTTP 429, retry after 900s)' },
+                codex: { name: 'codex', usage: { weekly: { percentUsed: 6 } }, error: null },
+            }),
+            stderr: '',
+            messageTimestamps: new Map(),
+        },
+    ];
+
+    await refreshBundledStatuses({ force: true });
+    await refreshBundledStatuses({ force: true });
+
+    // Simulate cache TTL expiry: `current` is undefined, so both claude and codex come from lastKnown as stale.
+    const staleView = await getBundledUsageView(undefined);
+    assert.deepEqual(staleView.stale.sort(), ['claude', 'codex']);
+    assert.match(staleView.staleDetails?.claude ?? '', /rate limited/i);
+    assert.equal(staleView.staleDetails?.codex, undefined, 'codex must not inherit claude 429 error');
+});
+
 after(async () => {
     const { closeConnection } = await import('../packages/core/src/db/connection.js');
     await closeConnection();

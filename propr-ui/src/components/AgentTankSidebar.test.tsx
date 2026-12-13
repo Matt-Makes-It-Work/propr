@@ -525,6 +525,52 @@ describe('AgentTankSidebar when the latest probe measured nothing', () => {
     fireEvent.click(claude);
     expect(screen.getByTestId('usage-row-error')).toHaveTextContent(/rate limited.*retry after 15m/i);
   });
+
+  it('never leaks a Claude rate-limit error onto stale Codex/other rows when cache expires', async () => {
+    const measuredAt = new Date(Date.now() - 12 * 60 * 60_000).toISOString();
+    mockGetAgentTankUsage.mockResolvedValue({
+      ...usageResponse(),
+      mode: 'bundled',
+      measuredAt: { claude: measuredAt, codex: measuredAt },
+      stale: ['claude', 'codex'],
+      staleDetails: {
+        claude: 'Agent Tank could not read claude usage: Claude usage API is rate-limited; retrying in 720s.',
+      },
+      detail: 'Agent Tank could not read claude usage: Claude usage API is rate-limited; retrying in 720s.',
+    });
+
+    await renderSidebar();
+
+    const claude = providerRow('Claude');
+    expect(within(claude).getByText('Rate limited')).toBeInTheDocument();
+
+    const codex = providerRow('Codex');
+    expect(within(codex).queryByText('Rate limited')).not.toBeInTheDocument();
+    expect(within(codex).getByText('12%')).toBeInTheDocument();
+    expect(codex.parentElement).toHaveAttribute('data-stale', 'true');
+    expect(codex.parentElement?.getAttribute('title')).not.toMatch(/claude|rate.?limit/i);
+  });
+
+  it('also isolates legacy shared detail strings that only name Claude from stale Codex rows', async () => {
+    const measuredAt = new Date(Date.now() - 12 * 60 * 60_000).toISOString();
+    mockGetAgentTankUsage.mockResolvedValue({
+      ...usageResponse(),
+      mode: 'bundled',
+      measuredAt: { claude: measuredAt, codex: measuredAt },
+      stale: ['claude', 'codex'],
+      detail: 'Agent Tank could not read claude usage: Claude usage API is rate-limited; retrying in 720s.',
+    });
+
+    await renderSidebar();
+
+    const claude = providerRow('Claude');
+    expect(within(claude).getByText('Rate limited')).toBeInTheDocument();
+
+    const codex = providerRow('Codex');
+    expect(within(codex).queryByText('Rate limited')).not.toBeInTheDocument();
+    expect(within(codex).getByText('12%')).toBeInTheDocument();
+    expect(codex.parentElement?.getAttribute('title')).not.toMatch(/claude|rate.?limit/i);
+  });
 });
 
 describe('AgentTankSidebar first read', () => {

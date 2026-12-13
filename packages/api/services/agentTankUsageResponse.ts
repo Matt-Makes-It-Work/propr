@@ -10,6 +10,8 @@ export interface AgentTankUsageResponse {
   measuredAt?: Record<string, string>;
   /** Bundled mode: agents shown from their last measurement because nothing new was measured. */
   stale?: string[];
+  /** Bundled mode: agent -> why that specific stale row was not refreshed. */
+  staleDetails?: Record<string, string>;
   error?: string;
   /** Why nothing new was measured (bundled mode). */
   detail?: string;
@@ -49,6 +51,7 @@ export async function readAgentTankUsageResponse(options: { observe?: boolean } 
     agents: view.agents,
     measuredAt: view.measuredAt,
     ...(view.stale.length > 0 ? { stale: view.stale } : {}),
+    ...(view.staleDetails ? { staleDetails: view.staleDetails } : {}),
     ...(view.detail ? { detail: view.detail } : {}),
   };
 }

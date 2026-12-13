@@ -104,6 +104,8 @@ interface AgentRowProps {
   // Set when the row is the last known measurement rather than a current one:
   // the row is greyed and this text explains it on hover.
   staleTitle?: string;
+  // Set only when this specific stale provider's own quota fetch failed.
+  staleFailure?: string;
 }
 
 function formatRetryDuration(seconds: number): string {
@@ -133,10 +135,10 @@ function isCapacityOrRunningWait(text: string): boolean {
   return /capacity|still (starting|running)/i.test(text);
 }
 
-export const AgentRow: React.FC<AgentRowProps> = ({ agent, expanded, onToggle, staleTitle: stale }) => {
+export const AgentRow: React.FC<AgentRowProps> = ({ agent, expanded, onToggle, staleTitle: stale, staleFailure: rowFailure }) => {
   const metrics = getAllMetrics(agent);
   const primaryMetric = getPrimaryMetric(agent);
-  const staleFailure = stale && !isCapacityOrRunningWait(stale) ? stale : undefined;
+  const staleFailure = rowFailure && !isCapacityOrRunningWait(rowFailure) ? rowFailure : undefined;
   const quotaErrorRaw = agent.error || staleFailure;
   const quotaErrorDetail = quotaErrorRaw ? humanizeQuotaError(quotaErrorRaw) : undefined;
   const quotaBadge = quotaErrorRaw ? quotaErrorBadge(quotaErrorRaw) : undefined;
@@ -270,7 +272,8 @@ interface SummaryItem {
 function usageSummary(agents: AgentUsageData[], freshness: UsageFreshness): SummaryItem[] {
   return agents.flatMap(agent => {
     const staleTitle = freshness.rowTitle(agent.name);
-    if (agent.error || (staleTitle && !isCapacityOrRunningWait(staleTitle))) return [];
+    const staleFailure = freshness.rowFailure(agent.name);
+    if (agent.error || (staleFailure && !isCapacityOrRunningWait(staleFailure))) return [];
     const metric = getPrimaryMetric(agent);
     return metric ? [{
       name: getProviderDisplayName(agent.name),
@@ -444,6 +447,7 @@ const AgentTankSidebar: React.FC<AgentTankSidebarProps> = ({
       expanded={expandedAgents.has(agent.name)}
       onToggle={() => toggleAgent(agent.name)}
       staleTitle={freshness.rowTitle(agent.name)}
+      staleFailure={freshness.rowFailure(agent.name)}
     />
   ));
 
