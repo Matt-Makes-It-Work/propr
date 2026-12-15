@@ -1,3 +1,4 @@
+import { inheritsCleanBranchReview } from '../../webhook/cleanBranchReview.js';
 import { GitHubRateLimitError } from '../../auth/githubRateLimit.js';
 import { withoutProprReviewCheckRunListing, withoutProprReviewStatuses } from '../../webhook/proprReviewCheck.js';
 import type { Knex } from 'knex';
@@ -530,10 +531,13 @@ export async function loadPullRequestStatusFacts(
     const checksAwaitedForMs = await headChecksWaitMs(sources.redis, {
         repository, prNumber, headSha: pullRequest.headSha, reported,
     }, sources.now ? sources.now() : Date.now());
+    const inheritedReview = !ultrafix?.waitingForCi && await inheritsCleanBranchReview(
+        sources.github, sources.redis, repository, prNumber, score?.headSha, pullRequest.headSha, pr.base?.sha,
+    );
     return {
         pullRequest, isProprPullRequest: isPropr, tasks, queuedJobs, ultrafix, checks, checksAwaitedForMs,
         latestReviewScore: score?.score ?? null, latestReviewBlockers: score?.blockers ?? null,
-        latestReviewHeadSha: score?.headSha ?? null, ratingGoal, epic,
+        latestReviewHeadSha: inheritedReview ? pullRequest.headSha : score?.headSha ?? null, ratingGoal, epic,
         ...(ciSuspension ? { ciSuspension } : {}), ...(ciRunnerProblem ? { ciRunnerProblem } : {}),
     };
 }

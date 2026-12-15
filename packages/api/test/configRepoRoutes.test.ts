@@ -436,3 +436,19 @@ test('add-only repository setup preserves existing disabled entries and their st
   assert.equal(written[1].name, 'integry/fixture');
   assert.equal(written[1].enabled, true);
 });
+
+test('clean branch update override survives legacy saves, synchronizes branches and can return to inherit', async () => {
+  const previous = ['main', 'release'].map(baseBranch => ({
+    id: baseBranch, name: 'org/repo', enabled: true, baseBranch, autoUpdateCleanBranches: false,
+  }));
+  const legacy = previous.map(({ autoUpdateCleanBranches: _override, ...entry }) => entry);
+  for (const [patch, expected] of [[{}, false], [{ autoUpdateCleanBranches: true }, true],
+    [{ autoUpdateCleanBranches: null }, undefined]] as const) {
+    const save = mock.fn(async (_repos: RepoToMonitor[]) => true);
+    const routes = createRepoPostRoutes(previous, save);
+    const response = createResponse();
+    await routes.postRepos({ body: { repos_to_monitor: [legacy[0], { ...legacy[1], ...patch }] } } as never, response as never);
+    assert.equal(response.statusCode, 200);
+    assert.deepEqual(save.mock.calls[0].arguments[0].map(entry => entry.autoUpdateCleanBranches), [expected, expected]);
+  }
+});

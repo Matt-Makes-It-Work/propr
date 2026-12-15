@@ -1,3 +1,4 @@
+import type { RepositoryBranchOverride } from '../hooks/repositoryVisualPreview';
 import { ActiveRuntimeNotes } from './AgentExecutionRuntime';
 import { RelativeTime } from './ui/RelativeTime';
 import { formatWorkflowInput, parseWorkflowInput, toggleWorkflowSelection, workflowMatchesEntry } from './workflowSelectionInput';
@@ -223,7 +224,7 @@ interface RepositorySettingsBarProps {
   onUpdateCancelCiWorkflows: (repoId: string, workflows: string[]) => void;
   onUpdateNonBlockingChecks?: (repoId: string, checks: string[]) => void;
   onToggleNotifications: (repoId: string) => void;
-  onUpdateAutoResolveMergeConflicts?: (repoId: string, value: boolean | null) => void;
+  onUpdateBranchOverride?: (repoId: string, value: boolean | null, field?: RepositoryBranchOverride) => void;
   autoAssignHandlers?: RepositoryAutoAssignHandlers;
   onTogglePrTitleStatus?: (repoId: string) => void;
   onUpdateVisualPreview: (repoId: string, settings: RepositoryVisualPreviewSettings) => void;
@@ -233,7 +234,7 @@ interface RepositorySettingsBarProps {
 export const RepositorySettingsBar: React.FC<RepositorySettingsBarProps> = ({
   repo, indexingStatus, onToggle, onRemove, onStopIndexing, onReindex,
   onToggleStar, onToggleHidden, onToggleAutoCiFollowup, onToggleCancelCiDuringFollowup, onUpdateCancelCiWorkflows, onUpdateNonBlockingChecks,
-  onToggleNotifications, onUpdateAutoResolveMergeConflicts, autoAssignHandlers, onTogglePrTitleStatus, onUpdateVisualPreview, isReadOnly,
+  onToggleNotifications, onUpdateBranchOverride, autoAssignHandlers, onTogglePrTitleStatus, onUpdateVisualPreview, isReadOnly,
 }) => {
   const { isDemoMode } = useDemoMode();
   const [isDeleteDialogOpen, setIsDeleteDialogOpen] = useState(false);
@@ -306,7 +307,19 @@ export const RepositorySettingsBar: React.FC<RepositorySettingsBarProps> = ({
                 isReadOnly={isReadOnly}
               />
               {onUpdateNonBlockingChecks && <NonBlockingChecksControl key={`non-blocking-${repo.id}`} repo={repo} onUpdate={onUpdateNonBlockingChecks} />}
-              {onUpdateAutoResolveMergeConflicts && <RepositoryAutoResolveConflictsControl repo={repo} onUpdate={onUpdateAutoResolveMergeConflicts} isReadOnly={isReadOnly} />}
+              {onUpdateBranchOverride && (
+                <label className="flex items-center justify-between gap-4 py-2 text-xs">
+                  Update cleanly behind PR branches
+                  <select disabled={isReadOnly} value={String(repo.autoUpdateCleanBranches ?? 'inherit')}
+                    onChange={event => onUpdateBranchOverride(repo.id,
+                      event.target.value === 'inherit' ? null : event.target.value === 'true', 'autoUpdateCleanBranches')}>
+                    <option value="inherit">Use instance default</option>
+                    <option value="true">Enabled</option>
+                    <option value="false">Disabled</option>
+                  </select>
+                </label>
+              )}
+              {onUpdateBranchOverride && <RepositoryAutoResolveConflictsControl repo={repo} onUpdate={onUpdateBranchOverride} isReadOnly={isReadOnly} />}
               {autoAssignHandlers && <RepositoryAutoAssignControl key={`auto-assign-${repo.id}`} repo={repo} {...autoAssignHandlers} isReadOnly={isReadOnly} />}
               {onTogglePrTitleStatus && <RepositoryPrTitleStatusControl repo={repo} onToggle={onTogglePrTitleStatus} isReadOnly={isReadOnly} />}
               <RepositoryVisualPreviewControl key={repo.id} repo={repo} onUpdate={onUpdateVisualPreview} isReadOnly={isReadOnly} />

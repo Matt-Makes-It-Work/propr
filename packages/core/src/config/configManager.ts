@@ -46,6 +46,7 @@ export interface RepoToMonitor {
     // Repository-wide override of the instance `auto_resolve_merge_conflicts` default.
     // undefined/null inherits the instance default; never defaulted to false.
     autoResolveMergeConflicts?: boolean | null;
+    autoUpdateCleanBranches?: boolean | null;
     visualPreview?: VisualPreviewSettings; // Defaults to disabled for legacy configurations
     // Without .propr/pr-template.md, append the repository's GitHub pull request
     // template to ProPR's summary and run block. Defaults to true; undefined reads as enabled.
