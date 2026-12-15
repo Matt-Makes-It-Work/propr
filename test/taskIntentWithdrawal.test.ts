@@ -140,6 +140,7 @@ await mock.module('../packages/core/src/webhook/mergeConflictDetector.js', { nam
     handlePullRequestConflictDetection: async () => {}, handlePushConflictDetection: async () => {},
 } });
 await mock.module('../packages/core/src/services/autoMergeGate.js', { namedExports: { handleAutoMergePolicyPullRequestEvent: async () => {} } });
+await mock.module('../packages/core/src/git/repoManager.js', { namedExports: { cleanupClosedPullRequestBranch: async () => {} } });
 const { initializeWebhookHandler, processWebhookEvent } = await import('../packages/core/src/webhook/webhookHandler.js');
 const discovered: any[] = [];
 await initializeWebhookHandler({
