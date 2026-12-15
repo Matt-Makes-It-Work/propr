@@ -62,10 +62,10 @@ export async function readHeadReviewFromScores(repository: string, prNumber: num
     const scores = await loadPullRequestScoreHistory(db, repository, prNumber) as unknown as ReviewScoreFact[];
     const previous = scores.at(-1)?.head_sha;
     if (baseSha && previous && !scores.some(row => row.head_sha === headSha)
-        && await inheritsCleanBranchReview(await getAuthenticatedOctokit(), getUltrafixStateRedis(), repository, prNumber, previous, headSha, baseSha)) {
+        && await inheritsCleanBranchReview(getAuthenticatedOctokit, getUltrafixStateRedis(), repository, prNumber, previous, headSha, baseSha)) {
         headSha = previous;
     }
-    if (scores.length === 0) return null;
+    if (!scores.some(row => row.head_sha === headSha)) return null;
     // Loaded on demand: the settings module pulls in the queue, which most callers never need here.
     const { loadUltrafixRatingGoal } = await import('../config/configManagerUltrafix.js');
     return headReviewVerdict(scores, headSha, await loadUltrafixRatingGoal());

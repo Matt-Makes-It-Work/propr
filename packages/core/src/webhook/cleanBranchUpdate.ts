@@ -18,7 +18,7 @@ interface Candidate {
     headRepository: { nameWithOwner: string } | null;
     headRefOid: string;
     baseRefOid: string;
-    author: { login: string } | null;
+    author: { __typename: string; login: string } | null;
     labels: { nodes: { name: string }[] };
 }
 
@@ -28,7 +28,7 @@ const QUERY = `query CleanBranchUpdates($owner: String!, $repo: String!, $after:
       pageInfo { hasNextPage endCursor }
       nodes { number state isDraft mergeable mergeStateStatus headRepository { nameWithOwner }
         potentialMergeCommit { tree { oid } parents(first: 2) { nodes { oid } } }
-        headRefOid baseRefOid author { login } labels(first: 100) { nodes { name } } }
+        headRefOid baseRefOid author { __typename login } labels(first: 100) { nodes { name } } }
     }
   }
 }`;
@@ -52,7 +52,8 @@ function eligibleRepository(repository: string, pr: Candidate, mode: CleanBranch
 
 async function failingOrActive(pr: Candidate, label: string, repository: string, deps: typeof defaults) {
     const [owner, repo] = repository.split('/');
-    return isSystemBotLogin(pr.author?.login ?? '') || pr.labels.nodes.some(({ name }) =>
+    const login = pr.author?.__typename === 'Bot' ? `${pr.author.login}[bot]` : pr.author?.login ?? '';
+    return isSystemBotLogin(login) || pr.labels.nodes.some(({ name }) =>
         name.toLowerCase() === label.toLowerCase() || name.toLowerCase() === 'propr')
         || (await deps.getUltrafixLoopState(owner, repo, pr.number))?.active
         || (await deps.getCheckRunsStatusForRepo(owner, repo, pr.headRefOid)).anyFailed;
