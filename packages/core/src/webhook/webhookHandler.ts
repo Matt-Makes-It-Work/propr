@@ -83,15 +83,7 @@ export type RepositoryFilter = ((repository: string) => boolean | Promise<boolea
     readonly monitoredRepositories?: () => readonly string[];
 };
 
-let processDetectedIssue: IssueProcessor | null = null;
-let processCommentEvent: CommentProcessor | null = null;
-let handleCommentDeleted: CommentDeletedHandler | null = null;
-let handleCommentEdited: CommentEditedHandler | null = null;
-let processPullRequest: PullRequestProcessor | null = null;
-let processCheckRun: CheckRunProcessor | null = null;
-let webhookRedisClient: Redis | null = null;
-let repositoryFilter: RepositoryFilter | null = null;
-let readIntakeBlocker: WebhookHandlerOptions['readIntakeBlocker'];
+let handlerOptions: Partial<WebhookHandlerOptions> = {};
 
 export interface WebhookHandlerOptions {
     issueProcessor: IssueProcessor;
@@ -106,15 +98,7 @@ export interface WebhookHandlerOptions {
 }
 
 export async function initializeWebhookHandler(options: WebhookHandlerOptions): Promise<void> {
-    processDetectedIssue = options.issueProcessor;
-    processCommentEvent = options.commentProcessor;
-    handleCommentDeleted = options.commentDeletedHandler;
-    handleCommentEdited = options.commentEditedHandler;
-    processPullRequest = options.pullRequestProcessor || null;
-    processCheckRun = options.checkRunProcessor || null;
-    webhookRedisClient = options.redisClient || null;
-    repositoryFilter = options.repositoryFilter || null;
-    readIntakeBlocker = options.readIntakeBlocker;
+    handlerOptions = { ...options };
     // An epic PR's merge webhook lands its plan here, which closes the plan's epic tracking issue.
     registerEpicTrackingIssueLandingSubscriber();
     logger.info('Webhook handler initialized');
@@ -123,8 +107,8 @@ export async function initializeWebhookHandler(options: WebhookHandlerOptions): 
 /** The relay delivery-interest declaration matching the handler as currently registered. */
 export function getWebhookDeliveryInterest(): DeliveryInterest {
     return buildDeliveryInterest({
-        repositories: repositoryFilter?.monitoredRepositories?.() ?? '*',
-        checkRunProcessorRegistered: processCheckRun !== null,
+        repositories: handlerOptions.repositoryFilter?.monitoredRepositories?.() ?? '*',
+        checkRunProcessorRegistered: Boolean(handlerOptions.checkRunProcessor),
     }, ROUTING_HUB_PROTOCOL_VERSION);
 }
 
@@ -132,7 +116,7 @@ async function handleIssuesEvent(
     payload: IssuesEvent,
     correlationId: string
 ): Promise<DeliveryDisposition> {
-    if (!processDetectedIssue) {
+    if (!handlerOptions.issueProcessor) {
         throw new Error('Issue processor not initialized');
     }
 
@@ -162,7 +146,7 @@ async function handleIssuesEvent(
             ...(renewedTrigger ? { renewedTrigger } : {})
         };
 
-        return normalizeDisposition(await processDetectedIssue(issue, correlationId));
+        return normalizeDisposition(await handlerOptions.issueProcessor(issue, correlationId));
     }
 
     return { status: 'ignored', reason: 'unsupported_issue_action' };
@@ -190,7 +174,7 @@ async function clearStateForCurrentUltrafixLabelRemoval(
 ): Promise<boolean> {
     let verificationError: unknown;
     const result = await clearUltrafixStateForLabelRemoval(
-        webhookRedisClient ?? getUltrafixStateRedis(),
+        handlerOptions.redisClient ?? getUltrafixStateRedis(),
         { owner, repo, pr: prNumber },
         async () => {
             try {
@@ -238,17 +222,17 @@ async function handlePullRequestComment(
     correlationId: string,
     blocker?: AgentIntakeBlocker,
 ): Promise<DeliveryDisposition> {
-    if (!processCommentEvent || !handleCommentDeleted || !handleCommentEdited) {
+    if (!handlerOptions.commentProcessor || !handlerOptions.commentDeletedHandler || !handlerOptions.commentEditedHandler) {
         throw new Error('Comment handlers not initialized');
     }
 
     if (payload.action === 'created') {
-        return normalizeDisposition(await processCommentEvent(payload, eventType, correlationId, blocker));
+        return normalizeDisposition(await handlerOptions.commentProcessor(payload, eventType, correlationId, blocker));
     } else if (payload.action === 'deleted') {
-        await handleCommentDeleted(payload, eventType, correlationId);
+        await handlerOptions.commentDeletedHandler(payload, eventType, correlationId);
         return ACCEPTED_NO_SEAT_DISPOSITION;
     } else if (payload.action === 'edited') {
-        await handleCommentEdited(payload, eventType, correlationId, blocker);
+        await handlerOptions.commentEditedHandler(payload, eventType, correlationId, blocker);
         return ACCEPTED_NO_SEAT_DISPOSITION;
     }
 
@@ -261,7 +245,7 @@ async function handleIssueComment(payload: IssueCommentEvent, correlationId: str
 
     // Load the plugin command dependencies only for new comments on issues.
     const { processIssueCommentCommand } = await import('./issueCommentCommands.js');
-    return processIssueCommentCommand(payload, correlationId, { redis: webhookRedisClient ?? getUltrafixStateRedis() });
+    return processIssueCommentCommand(payload, correlationId, { redis: handlerOptions.redisClient ?? getUltrafixStateRedis() });
 }
 
 /**
@@ -296,7 +280,7 @@ async function handlePlanIssueTracking(
 function assertWebhookHandlerInitialized(
     correlatedLogger: ReturnType<typeof logger.withCorrelation>
 ): void {
-    if (!processDetectedIssue || !processCommentEvent || !handleCommentDeleted || !handleCommentEdited) {
+    if (!handlerOptions.issueProcessor || !handlerOptions.commentProcessor || !handlerOptions.commentDeletedHandler || !handlerOptions.commentEditedHandler) {
         correlatedLogger.error('Webhook handler not properly initialized');
         throw new Error('Webhook handler not initialized');
     }
@@ -323,7 +307,7 @@ async function processStandardWebhookEvent(
             break;
         case 'pull_request':
             if (isPullRequestEvent(payload)) {
-                if (processPullRequest) await processPullRequest(payload, correlationId);
+                if (handlerOptions.pullRequestProcessor) await handlerOptions.pullRequestProcessor(payload, correlationId);
                 return ACCEPTED_NO_SEAT_DISPOSITION;
             }
             break;
@@ -332,7 +316,7 @@ async function processStandardWebhookEvent(
             break;
         case 'check_run':
             if (isCheckRunEvent(payload)) {
-                if (processCheckRun) await processCheckRun(payload, correlationId);
+                if (handlerOptions.checkRunProcessor) await handlerOptions.checkRunProcessor(payload, correlationId);
                 return ACCEPTED_NO_SEAT_DISPOSITION;
             }
             break;
@@ -359,12 +343,12 @@ async function handleIntentWithdrawal(payload: unknown, eventType: WebhookEventT
         if (payload.action === 'closed' || triggerRemoved) {
             const [repoOwner, repoName] = payload.repository.full_name.split('/');
             await cancelWithdrawnIntent({ repoOwner, repoName, number: payload.issue.number, kind: 'issue', triggeringLabel: removedLabel },
-                payload.action === 'closed' ? 'cancelled_issue_closed' : 'cancelled_label_removed', webhookRedisClient ?? getUltrafixStateRedis(), { deferGitHubCleanup });
+                payload.action === 'closed' ? 'cancelled_issue_closed' : 'cancelled_label_removed', handlerOptions.redisClient ?? getUltrafixStateRedis(), { deferGitHubCleanup });
         }
     }
     if (eventType === 'pull_request' && isPullRequestEvent(payload) && payload.action === 'closed' && !payload.pull_request.merged) {
         const [repoOwner, repoName] = payload.repository.full_name.split('/');
-        await cancelWithdrawnIntent({ repoOwner, repoName, number: payload.pull_request.number, kind: 'pr' }, 'cancelled_pr_closed', webhookRedisClient ?? getUltrafixStateRedis(), { deferGitHubCleanup });
+        await cancelWithdrawnIntent({ repoOwner, repoName, number: payload.pull_request.number, kind: 'pr' }, 'cancelled_pr_closed', handlerOptions.redisClient ?? getUltrafixStateRedis(), { deferGitHubCleanup });
     }
 }
 
@@ -388,9 +372,9 @@ async function handleCiEvent(payload: unknown, eventType: WebhookEventType, corr
 function startConflictDetection(payload: unknown, eventType: WebhookEventType, correlationId: string, correlatedLogger: ReturnType<typeof logger.withCorrelation>): void {
     let conflictDetection: Promise<unknown> | null = null;
     if (eventType === 'pull_request' && isPullRequestEvent(payload)) {
-        conflictDetection = handlePullRequestConflictDetection(payload, webhookRedisClient ?? getUltrafixStateRedis(), correlationId);
+        conflictDetection = handlePullRequestConflictDetection(payload, handlerOptions.redisClient ?? getUltrafixStateRedis(), correlationId);
     } else if (eventType === 'push' && isPushEvent(payload)) {
-        conflictDetection = handlePushConflictDetection(payload, webhookRedisClient ?? getUltrafixStateRedis(), correlationId);
+        conflictDetection = handlePushConflictDetection(payload, handlerOptions.redisClient ?? getUltrafixStateRedis(), correlationId);
     }
     void conflictDetection?.catch(conflictDetectionError => {
         correlatedLogger.warn({ error: conflictDetectionError }, 'Merge conflict detection failed, continuing');
@@ -424,7 +408,7 @@ async function processPausedWebhookEvent(payload: unknown, eventType: WebhookEve
         const labels = payload.issue.labels?.map(label => typeof label === 'string' ? label : label.name) ?? [];
         if (triggers.some(trigger => labels.includes(trigger))
             && !triggers.some(trigger => labels.includes(`${trigger}-done`))) {
-            return skipAgentIntake(webhookRedisClient ?? getUltrafixStateRedis(),
+            return skipAgentIntake(handlerOptions.redisClient ?? getUltrafixStateRedis(),
                 { repository: payload.repository.full_name, number: payload.issue.number, kind: 'issue' }, blocker);
         }
     }
@@ -449,12 +433,12 @@ export async function processWebhookEvent(
     const correlatedLogger = logger.withCorrelation(correlationId);
 
     const repository = getRepositoryFullName(payload);
-    if (repositoryFilter) {
+    if (handlerOptions.repositoryFilter) {
         if (!repository) {
             correlatedLogger.warn({ event: eventType }, 'Ignoring event without a repository identity');
             return { status: 'ignored', reason: 'repository_missing' };
         }
-        if (!await repositoryFilter(repository)) {
+        if (!await handlerOptions.repositoryFilter(repository)) {
             correlatedLogger.debug({ repository, event: eventType }, 'Ignoring event for an unmonitored repository');
             return { status: 'ignored', reason: 'repository_not_monitored' };
         }
@@ -468,7 +452,7 @@ export async function processWebhookEvent(
         }
     }
 
-    const blocker = await readIntakeBlocker?.();
+    const blocker = await handlerOptions.readIntakeBlocker?.();
     await waitForIntentWithdrawal(handleIntentWithdrawal(payload, eventType, Boolean(blocker)), repository, correlatedLogger);
     if (blocker) return processPausedWebhookEvent(payload, eventType, correlationId, blocker);
 

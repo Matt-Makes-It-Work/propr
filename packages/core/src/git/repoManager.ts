@@ -19,7 +19,8 @@ import {
 import {
     addWorktreeWithoutTracking,
     cleanupExistingBranch,
-    deleteBranchAtPullRequestClose,
+    readLocalBranchTip,
+    backUpSupersededTip,
     createWorktreeFromExistingBranch,
 } from './worktreeCreation.js';
 import { configureGitRemoteAuthentication, configureGitAuthentication, setupAuthenticatedRemote, ensureBranchAndPush, pushBranch, redactAuthenticatedGitUrl } from './repoBranching.js';
@@ -40,6 +41,29 @@ const CLONES_BASE_PATH = process.env.GIT_CLONES_BASE_PATH || "/tmp/git-processor
 
 function getRepoPath(owner: string, repoName: string): string {
     return resolveRepositoryClonePath(CLONES_BASE_PATH, owner, repoName);
+}
+
+/** Called under the same preparation gate as worktree creation. */
+async function deleteBranchAtPullRequestClose(git: SimpleGit, branchName: string, headSha: string): Promise<void> {
+    const branchRef = `refs/heads/${branchName}`;
+    const local = await readLocalBranchTip(git, branchName);
+    if (!local) return;
+    if ((await git.raw(['worktree', 'list', '--porcelain'])).split('\n').includes(`branch ${branchRef}`)) {
+        logger.info({ branchName }, 'Keeping closed PR branch because it is checked out in a worktree');
+        return;
+    }
+
+    if (!/^[0-9a-f]{40}$/i.test(headSha)) throw new Error('Invalid PR head SHA');
+    if (!(await git.raw(['rev-parse', '--verify', '--quiet', `${headSha}^{commit}`])).trim()) {
+        await git.raw(['fetch', '--no-tags', 'origin', headSha]);
+    }
+    const localOnly = (await git.raw(['rev-list', '--count', local, '--not', headSha])).trim();
+    if (localOnly !== '0') {
+        const backupRef = await backUpSupersededTip(git, branchName, local);
+        logger.warn({ branchName, headSha, localOnly, backupRef }, 'Keeping closed PR branch because it has commits beyond the PR head');
+        return;
+    }
+    await git.raw(['update-ref', '--no-deref', '-d', branchRef, local]);
 }
 
 export async function cleanupClosedPullRequestBranch(owner: string, repoName: string, branchName: string, headSha: string): Promise<void> {
