@@ -1,9 +1,7 @@
 import {
   InstanceStorageCapabilities, InstanceRepositoryInventory, InstanceDatabaseExportRequest, InstanceDatabaseExportQuery, InstanceDatabaseExport,
   InstanceStorageUsage, InstanceStoragePolicy, InstanceStoragePolicyRequest, InstanceStoragePreviewRequest, InstanceStorageExecuteRequest, InstanceStoragePreview, InstanceStorageResult, InstanceStorageResultQuery,
-  AuthenticatedUser,
-  Compatibility,
-  DemoModeStatus,
+  AuthenticatedUser, Compatibility, DemoModeStatus,
   DesktopDiscovery,
   DesktopPairingActivationReceipt,
   DesktopPairingCancellation, DesktopPairingPoll, DesktopPairingPollRequest, DesktopPairingStart, DesktopPairingStartRequest,

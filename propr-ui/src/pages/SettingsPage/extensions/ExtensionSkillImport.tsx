@@ -1,6 +1,7 @@
 import { useEffect, useId, useState } from 'react';
 import type { ExtensionSkillBundle } from '@propr/shared';
-import { importArchiveSkill, importGithubSkill, listGithubSkillRefs, resolveGithubSkillRef, type GithubSkillRef } from '../../../api/extensionProfilesApi';
+import { importArchiveSkill, importGithubSkill, resolveGithubSkillRef } from '../../../api/extensionProfilesApi';
+import { useGithubRefs } from './useGithubRefs';
 import { buttonClass, fieldErrorClass, formatSkillSize, inputClass, labelClass } from './extensionUi';
 import { importCommitLabel, isFullCommit, isRepositoryName, type CommitLookup } from './extensionValidation';
 
@@ -28,24 +29,6 @@ export function SkillBundleDetails({ bundle }: { bundle: ExtensionSkillBundle })
 }
 
 type Run = (work: () => Promise<ExtensionSkillBundle>) => void;
-
-/** Branches and tags of a valid repository, and the loading status. */
-export function useGithubRefs(repository: string, valid: boolean) {
-  const [refs, setRefs] = useState<GithubSkillRef[]>([]);
-  const [status, setStatus] = useState('');
-  useEffect(() => {
-    let active = true;
-    setRefs([]); setStatus('');
-    if (valid) {
-      setStatus('Loading branches and tags…');
-      void listGithubSkillRefs(repository).then(result => {
-        if (active) { setRefs(result.refs); setStatus(result.refs.length ? '' : 'No branches or tags available.'); }
-      }).catch(() => { if (active) setStatus('Branches and tags unavailable. Enter an exact commit instead.'); });
-    }
-    return () => { active = false; };
-  }, [repository, valid]);
-  return { refs, status, setStatus };
-}
 
 type Lookup = CommitLookup & { repository: string };
 
@@ -95,6 +78,19 @@ function RepositoryChooser({ repositories, value, onChange }: { repositories: st
 
 const COMMIT_TONES = { confirmed: 'text-teal-800', invalid: 'text-red-700', pending: 'text-slate-600' } as const;
 
+function CommitStatus({ id, label, commit, lookup, onRetry }: {
+  id: string; label: NonNullable<ReturnType<typeof importCommitLabel>>; commit: string; lookup?: Lookup; onRetry: () => void;
+}) {
+  return (
+    <p id={id} data-testid="extension-skill-commit" data-tone={label.tone} className={`break-all text-[12px] leading-5 ${COMMIT_TONES[label.tone]}`}>
+      {label.text}{label.tone === 'confirmed' && <> <code>{commit}</code></>}
+      {lookup?.commit === commit && lookup.status === 'unavailable' && (
+        <> <button type="button" className="font-medium underline" onClick={onRetry}>Check again</button></>
+      )}
+    </p>
+  );
+}
+
 function GithubSkillImport({ repositories, run, onInput }: { repositories: string[]; run: Run; onInput?: (typed: boolean) => void }) {
   const commitStatusId = useId();
   const modeGroup = useId();
@@ -107,7 +103,7 @@ function GithubSkillImport({ repositories, run, onInput }: { repositories: strin
   const [track, setTrack] = useState(false);
   const branch = refs.find(ref => ref.ref === chosenRef?.ref && ref.kind === 'branch')?.name;
   const trackingBranch = track ? branch : undefined;
-  const typed = Boolean(source.repository || source.commit || source.directory);
+  const typed = Object.values(source).some(Boolean);
   useEffect(() => { onInput?.(typed); }, [typed, onInput]);
   useEffect(() => {
     if (!chosenRef || chosenRef.repository !== source.repository) return;
@@ -146,14 +142,8 @@ function GithubSkillImport({ repositories, run, onInput }: { repositories: strin
           <label><input type="radio" name={modeGroup} checked={track} onChange={() => setTrack(true)} /> Track branch {branch}</label>
         </fieldset>}
         {status && <p role="status" className="text-[12px] leading-5 text-slate-600">{status}</p>}
-        {commitLabel && (
-          <p id={commitStatusId} data-testid="extension-skill-commit" data-tone={commitLabel.tone} className={`break-all text-[12px] leading-5 ${COMMIT_TONES[commitLabel.tone]}`}>
-            {commitLabel.text}{verified && <> <code>{source.commit}</code></>}
-            {lookup?.repository === source.repository && lookup.commit === source.commit && lookup.status === 'unavailable' && (
-              <> <button type="button" className="font-medium underline" onClick={forgetUnverified}>Check again</button></>
-            )}
-          </p>
-        )}
+        {commitLabel && <CommitStatus id={commitStatusId} label={commitLabel} commit={source.commit}
+          lookup={lookup?.repository === source.repository ? lookup : undefined} onRetry={forgetUnverified} />}
         <details>
           <summary className="cursor-pointer text-slate-600">Use an exact commit</summary>
           <label className={labelClass}>Exact 40-character commit

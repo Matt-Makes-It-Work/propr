@@ -61,8 +61,7 @@ export function createExtensionLibraryRoutes(store = new ExtensionLibraryStore(d
     throw new ExtensionError(400, 'Invalid extension item');
   };
   const skillLimitsSchema = extensionLibrarySkillSchema.pick({ repositories: true, agents: true, autoApply: true }).optional();
-  const changeGithubSource = (operation: 'sync' | 'update') => handle(async (req, actor) => {
-    const sync = operation === 'sync';
+  function readGithubSourceChange(req: Request, sync: boolean) {
     exact(req, sync ? ['bundleId'] : ['bundleId', 'commit', 'trackingBranch', 'limits', 'expectedRevision']);
     const { commit, trackingBranch: branch, expectedRevision } = req.body;
     if (commit !== undefined && (typeof commit !== 'string' || !/^[0-9a-f]{40}$/.test(commit))) throw new ExtensionError(400, 'An exact commit is required');
@@ -72,6 +71,11 @@ export function createExtensionLibraryRoutes(store = new ExtensionLibraryStore(d
     if (!limits.success || (limits.data && ['repositories', 'agents', 'autoApply'].some(key => !Object.hasOwn(req.body.limits, key)))) throw new ExtensionError(400, 'Invalid skill limits');
     const { bundleId } = req.body;
     if (typeof bundleId !== 'string' || !bundleId.length || bundleId.length > 128) throw new ExtensionError(400, 'A valid skill bundleId is required');
+    return { commit, branch, expectedRevision, limits: limits.data, bundleId };
+  }
+  const changeGithubSource = (operation: 'sync' | 'update') => handle(async (req, actor) => {
+    const sync = operation === 'sync';
+    const { commit, branch, expectedRevision, limits, bundleId } = readGithubSourceChange(req, sync);
     const existing = await store.getSkillBundle(actor, bundleId);
     if (!existing) throw new ExtensionError(404, 'Skill bundle unavailable');
     if (existing.source.kind !== 'github') throw new ExtensionError(400, 'A GitHub skill is required');
@@ -95,7 +99,7 @@ export function createExtensionLibraryRoutes(store = new ExtensionLibraryStore(d
     // Avoid storing a bundle for a sync already known to be stale; the swap rechecks under the library lock.
     await store.assertSkillActive(actor, existing.id);
     const nextBundle = await store.importSkill(actor, files, { kind: 'github', repository, commit: resolvedCommit, directory, ...(trackingBranch ? { trackingBranch } : {}) });
-    const library = await store.replaceSkillBundle(actor, existing.id, nextBundle.id, limits.data, expectedRevision);
+    const library = await store.replaceSkillBundle(actor, existing.id, nextBundle.id, { limits, expectedRevision });
     return { status: 'updated' as const, previousCommit, commit: resolvedCommit, bundle: nextBundle, library };
   });
   return {

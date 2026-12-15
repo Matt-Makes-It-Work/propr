@@ -153,7 +153,15 @@ export class ExtensionLibraryStore {
    * automation adding the previous bundle is either moved here or refused. Throws
    * a 409 when the library does not (or no longer) reference the previous bundle.
    */
-  async replaceSkillBundle(actor: string, previousBundleId: string, nextBundleId: string, limits?: Pick<ExtensionLibrarySkill, 'repositories' | 'agents' | 'autoApply'>, expectedRevision?: number): Promise<ExtensionLibraryRevision> {
+  async replaceSkillBundle(
+    actor: string,
+    previousBundleId: string,
+    nextBundleId: string,
+    { limits, expectedRevision }: {
+      limits?: Pick<ExtensionLibrarySkill, 'repositories' | 'agents' | 'autoApply'>;
+      expectedRevision?: number;
+    } = {},
+  ): Promise<ExtensionLibraryRevision> {
     await this.authorize(actor);
     return this.database.transaction(async trx => {
       await this.authorize(actor, trx);
