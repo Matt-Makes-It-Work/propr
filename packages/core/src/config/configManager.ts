@@ -1,8 +1,7 @@
 import {
     isConnectInlinePreviewPolicy, normalizeGitHubAttachmentPlanOverride,
     ROUTING_STATUS_REDIS_KEY,
-    type GitHubAttachmentCapacity,
-    type GitHubAttachmentPlanOverride,
+    type GitHubAttachmentCapacity, type GitHubAttachmentPlanOverride,
     type ManagedPreviewStorageStatus,
     type ConnectInlinePreviewPolicy,
     type VisualPreviewOriginalCapability

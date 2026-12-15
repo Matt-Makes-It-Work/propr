@@ -132,6 +132,10 @@ function extractUsageTipSettingSaves(fields: SettingFields): SettingSavesResult 
   return { saves, normalized };
 }
 
+function isCleanBranchUpdateMode(value: unknown) {
+  return value === 'off' || value === 'failing_or_active' || value === 'all_open';
+}
+
 export async function extractSettingSaves(fields: SettingFields): Promise<SettingSavesResult> {
   const result = extractUsageTipSettingSaves(fields);
   if (result.error) return result;
@@ -139,7 +143,7 @@ export async function extractSettingSaves(fields: SettingFields): Promise<Settin
 
   if (fields.clean_branch_update_mode !== undefined) {
     const mode = fields.clean_branch_update_mode;
-    if (mode !== 'off' && mode !== 'failing_or_active' && mode !== 'all_open') {
+    if (!isCleanBranchUpdateMode(mode)) {
       return { error: 'Invalid clean_branch_update_mode', saves: [], normalized };
     }
     normalized.clean_branch_update_mode = mode;

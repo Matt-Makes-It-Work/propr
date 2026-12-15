@@ -36,13 +36,32 @@ const QUERY = `query CleanBranchUpdates($owner: String!, $repo: String!, $after:
 type Client = Awaited<ReturnType<typeof getAuthenticatedOctokit>>;
 const defaults = { readActiveTasksForPR, getCheckRunsStatusForRepo, getUltrafixLoopState };
 
-export async function updateCleanCandidate(repository: string, pr: Candidate, mode: CleanBranchUpdateMode,
-    label: string, client: Pick<Client, 'request'>, redis: Pick<MergeConflictRedis, 'eval' | 'get' | 'set'>, deps = defaults) {
+type CandidateUpdateOptions = [
+    label: string,
+    client: Pick<Client, 'request'>,
+    redis: Pick<MergeConflictRedis, 'eval' | 'get' | 'set'>,
+    deps?: typeof defaults,
+];
+
+function eligibleRepository(repository: string, pr: Candidate, mode: CleanBranchUpdateMode) {
     const canonicalName = pr.headRepository?.nameWithOwner;
     if (mode === 'off' || pr.state !== 'OPEN' || pr.isDraft || pr.mergeable !== 'MERGEABLE' || pr.mergeStateStatus === 'DIRTY'
-        || !canonicalName || canonicalName.toLowerCase() !== repository.toLowerCase()) return 'ineligible';
-    // Tasks and loop state use GitHub's canonical repository spelling.
-    repository = canonicalName;
+        || canonicalName?.toLowerCase() !== repository.toLowerCase()) return null;
+    return canonicalName;
+}
+
+async function failingOrActive(pr: Candidate, label: string, repository: string, deps: typeof defaults) {
+    const [owner, repo] = repository.split('/');
+    return isSystemBotLogin(pr.author?.login ?? '') || pr.labels.nodes.some(({ name }) =>
+        name.toLowerCase() === label.toLowerCase() || name.toLowerCase() === 'propr')
+        || (await deps.getUltrafixLoopState(owner, repo, pr.number))?.active
+        || (await deps.getCheckRunsStatusForRepo(owner, repo, pr.headRefOid)).anyFailed;
+}
+
+export async function updateCleanCandidate(requestedRepository: string, pr: Candidate, mode: CleanBranchUpdateMode,
+    ...[label, client, redis, deps = defaults]: CandidateUpdateOptions) {
+    const repository = eligibleRepository(requestedRepository, pr, mode);
+    if (!repository) return 'ineligible';
     const [owner, repo] = repository.split('/');
     const pull_number = pr.number;
     const cooldown = `clean-branch-update:${repository.toLowerCase()}#${pull_number}`;
@@ -51,12 +70,7 @@ export async function updateCleanCandidate(repository: string, pr: Candidate, mo
         owner, repo, basehead: `${pr.baseRefOid}...${pr.headRefOid}`, per_page: 1,
     });
     if (!(data.behind_by > 0)) return 'up_to_date';
-    if (mode === 'failing_or_active') {
-        const managed = isSystemBotLogin(pr.author?.login ?? '') || pr.labels.nodes.some(({ name }) =>
-            name.toLowerCase() === label.toLowerCase() || name.toLowerCase() === 'propr');
-        if (!managed && !(await deps.getUltrafixLoopState(owner, repo, pull_number))?.active
-            && !(await deps.getCheckRunsStatusForRepo(owner, repo, pr.headRefOid)).anyFailed) return 'outside_mode';
-    }
+    if (mode === 'failing_or_active' && !await failingOrActive(pr, label, repository, deps)) return 'outside_mode';
     const work = await deps.readActiveTasksForPR(repository, pull_number);
     if (work.activeTasks.length || work.queuedJobs.length) return 'work_active';
 

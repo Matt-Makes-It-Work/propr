@@ -10,8 +10,8 @@ export const cleanMergeTreeKey = (repository: string, prNumber: number, head: st
  * Parent identities alone cannot rule out edits made during conflict resolution.
  */
 export async function inheritsCleanBranchReview(
-    github: GitHubReader, redis: MarkerReader | null | undefined, repository: string, prNumber: number,
-    reviewed: string | null | undefined, head: string, base: string | undefined,
+    github: GitHubReader, redis: MarkerReader | null | undefined, repository: string,
+    ...[prNumber, reviewed, head, base]: [prNumber: number, reviewed: string | null | undefined, head: string, base: string | undefined]
 ): Promise<boolean> {
     if (!redis || !reviewed || !base || reviewed === head) return false;
     const [owner, repo] = repository.split('/');
@@ -34,4 +34,14 @@ export async function inheritsCleanBranchReview(
     } catch {
         return false;
     }
+}
+
+export async function effectiveReviewHead(
+    sources: { github: GitHubReader; redis?: MarkerReader | null },
+    pr: { repository: string; prNumber: number; head: string; base?: string },
+    reviewed: string | null | undefined, waitingForCi?: boolean,
+) {
+    if (waitingForCi || !reviewed) return reviewed || null;
+    const inherited = await inheritsCleanBranchReview(sources.github, sources.redis, pr.repository, pr.prNumber, reviewed, pr.head, pr.base);
+    return inherited ? pr.head : reviewed;
 }

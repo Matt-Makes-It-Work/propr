@@ -231,6 +231,8 @@ interface RepositorySettingsBarProps {
   isReadOnly: boolean;
 }
 
+const branchOverrideValue = (value: boolean | null | undefined) => String(value ?? 'inherit');
+
 export const RepositorySettingsBar: React.FC<RepositorySettingsBarProps> = ({
   repo, indexingStatus, onToggle, onRemove, onStopIndexing, onReindex,
   onToggleStar, onToggleHidden, onToggleAutoCiFollowup, onToggleCancelCiDuringFollowup, onUpdateCancelCiWorkflows, onUpdateNonBlockingChecks,
@@ -308,18 +310,20 @@ export const RepositorySettingsBar: React.FC<RepositorySettingsBarProps> = ({
               />
               {onUpdateNonBlockingChecks && <NonBlockingChecksControl key={`non-blocking-${repo.id}`} repo={repo} onUpdate={onUpdateNonBlockingChecks} />}
               {onUpdateBranchOverride && (
-                <label className="flex items-center justify-between gap-4 py-2 text-xs">
-                  Update cleanly behind PR branches
-                  <select disabled={isReadOnly} value={String(repo.autoUpdateCleanBranches ?? 'inherit')}
-                    onChange={event => onUpdateBranchOverride(repo.id,
-                      event.target.value === 'inherit' ? null : event.target.value === 'true', 'autoUpdateCleanBranches')}>
-                    <option value="inherit">Use instance default</option>
-                    <option value="true">Enabled</option>
-                    <option value="false">Disabled</option>
-                  </select>
-                </label>
+                <>
+                  <label className="flex items-center justify-between gap-4 py-2 text-xs">
+                    Update cleanly behind PR branches
+                    <select disabled={isReadOnly} value={branchOverrideValue(repo.autoUpdateCleanBranches)}
+                      onChange={event => onUpdateBranchOverride(repo.id,
+                        event.target.value === 'inherit' ? null : event.target.value === 'true', 'autoUpdateCleanBranches')}>
+                      <option value="inherit">Use instance default</option>
+                      <option value="true">Enabled</option>
+                      <option value="false">Disabled</option>
+                    </select>
+                  </label>
+                  <RepositoryAutoResolveConflictsControl repo={repo} onUpdate={onUpdateBranchOverride} isReadOnly={isReadOnly} />
+                </>
               )}
-              {onUpdateBranchOverride && <RepositoryAutoResolveConflictsControl repo={repo} onUpdate={onUpdateBranchOverride} isReadOnly={isReadOnly} />}
               {autoAssignHandlers && <RepositoryAutoAssignControl key={`auto-assign-${repo.id}`} repo={repo} {...autoAssignHandlers} isReadOnly={isReadOnly} />}
               {onTogglePrTitleStatus && <RepositoryPrTitleStatusControl repo={repo} onToggle={onTogglePrTitleStatus} isReadOnly={isReadOnly} />}
               <RepositoryVisualPreviewControl key={repo.id} repo={repo} onUpdate={onUpdateVisualPreview} isReadOnly={isReadOnly} />

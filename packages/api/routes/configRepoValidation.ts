@@ -57,11 +57,7 @@ function parseRepoObject(repo: unknown): ValidationResult<Partial<RepoToMonitor>
 
 function validateRepoIdentity(candidate: Partial<RepoToMonitor>): ValidationResult<{ name: string; enabled: boolean }> {
   const { name, enabled } = candidate;
-  if (
-    typeof name !== 'string' ||
-    !isValidRepoName(name) ||
-    typeof enabled !== 'boolean'
-  ) {
+  if (typeof name !== 'string' || !isValidRepoName(name) || typeof enabled !== 'boolean') {
     return failure('Invalid repository format: name must be owner/repo and enabled must be a boolean');
   }
   return success({ name, enabled });
