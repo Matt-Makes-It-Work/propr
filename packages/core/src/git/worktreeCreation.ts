@@ -157,9 +157,34 @@ async function realignDivergedLocalBranch(
 }
 
 /** Backup ref for a superseded branch tip: the second alone can repeat, so the tip's short id keeps it unique. */
-function supersededBackupRef(branchName: string, tip: string): string {
+async function backUpSupersededTip(git: SimpleGit, branchName: string, tip: string): Promise<string> {
     const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z');
-    return `refs/propr/superseded/${branchName}/${stamp}-${tip.slice(0, 12)}`;
+    const ref = `refs/propr/superseded/${branchName}/${stamp}-${tip.slice(0, 12)}`;
+    await git.raw(['update-ref', ref, tip]);
+    return ref;
+}
+
+/** Called under the same preparation gate as worktree creation. */
+export async function deleteBranchAtPullRequestClose(git: SimpleGit, branchName: string, headSha: string): Promise<void> {
+    const branchRef = `refs/heads/${branchName}`;
+    const local = await readLocalBranchTip(git, branchName);
+    if (!local) return;
+    if ((await git.raw(['worktree', 'list', '--porcelain'])).split('\n').includes(`branch ${branchRef}`)) {
+        logger.info({ branchName }, 'Keeping closed PR branch because it is checked out in a worktree');
+        return;
+    }
+
+    if (!/^[0-9a-f]{40}$/i.test(headSha)) throw new Error('Invalid PR head SHA');
+    if (!(await git.raw(['rev-parse', '--verify', '--quiet', `${headSha}^{commit}`])).trim()) {
+        await git.raw(['fetch', '--no-tags', 'origin', headSha]);
+    }
+    const localOnly = (await git.raw(['rev-list', '--count', local, '--not', headSha])).trim();
+    if (localOnly !== '0') {
+        const backupRef = await backUpSupersededTip(git, branchName, local);
+        logger.warn({ branchName, headSha, localOnly, backupRef }, 'Keeping closed PR branch because it has commits beyond the PR head');
+        return;
+    }
+    await git.raw(['update-ref', '--no-deref', '-d', branchRef, local]);
 }
 
 /**
@@ -174,8 +199,7 @@ async function restartLocalBranch(git: SimpleGit, branchName: string, move: { fr
     if ((await git.raw(['worktree', 'list', '--porcelain'])).split('\n').includes(`branch ${branchRef}`)) return false;
     const localOnly = (await git.raw(['rev-list', '--count', move.from, '--not', move.to])).trim();
     if (localOnly !== '0') {
-        const backupRef = supersededBackupRef(branchName, move.from);
-        await git.raw(['update-ref', backupRef, move.from]);
+        const backupRef = await backUpSupersededTip(git, branchName, move.from);
         logger.warn({ branchName, localHead: move.from, target: move.to, localOnlyCommits: Number(localOnly), backupRef },
             'Local branch carried commits its new tip lacks; they were kept under a backup ref and the branch restarts from the new tip');
     }

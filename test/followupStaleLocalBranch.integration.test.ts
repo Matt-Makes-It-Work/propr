@@ -21,7 +21,7 @@ process.env.PATH = `${bin}${path.delimiter}${process.env.PATH}`;
 
 await mock.module('../packages/core/src/db/connection.js', { namedExports: { db: () => { throw new Error('no database in this suite'); } } });
 const { addWorktreeWithoutTracking } = await import('../packages/core/src/git/worktreeCreation.js');
-const { createWorktreeFromExistingBranch } = await import('../packages/core/src/git/repoManager.js');
+const { createWorktreeFromExistingBranch, cleanupClosedPullRequestBranch } = await import('../packages/core/src/git/repoManager.js');
 const { OBJECT_REPAIR_MARKER, RepositoryRepairRequiredError } = await import('../packages/core/src/git/repositoryPreparation.js');
 
 const BRANCH = '3621/claude-opus-5-5-stale-branch';
@@ -240,4 +240,29 @@ test('a branch Git refuses as already existing is refused, not reused, when it c
     assert.equal(await branchTip(), unpushed);
     assert.equal(await supersededBackups(), '');
     assert.equal(await fs.pathExists(worktreePath), false);
+});
+
+test('closing a PR fetches its final head and deletes the contained local branch', async () => {
+    await staleLocalBranch();
+    const finalHead = await commitIn(author, authorDir, 'tracked', 'final PR commit');
+    await author.push('origin', `HEAD:refs/heads/${BRANCH}`);
+    await cleanupClosedPullRequestBranch('owner', repoName, BRANCH, finalHead);
+    assert.equal((await git.raw(['branch', '--list', BRANCH])).trim(), '');
+});
+
+test('closing a PR keeps a branch checked out in a linked worktree', async () => {
+    await staleLocalBranch();
+    const tip = await branchTip();
+    await git.raw(['worktree', 'add', path.join(root, 'active'), BRANCH]);
+    await cleanupClosedPullRequestBranch('owner', repoName, BRANCH, tip);
+    assert.equal(await branchTip(), tip);
+});
+
+test('closing a PR keeps and backs up a branch ahead of its final head', async () => {
+    const prHead = await head(clone);
+    const tip = await commitIn(git, clone, 'tracked', 'local-only');
+    await staleLocalBranch(tip);
+    await cleanupClosedPullRequestBranch('owner', repoName, BRANCH, prHead);
+    assert.equal(await branchTip(), tip);
+    assert.equal((await git.raw(['for-each-ref', '--format=%(objectname)', `refs/propr/superseded/${BRANCH}/`])).trim(), tip);
 });

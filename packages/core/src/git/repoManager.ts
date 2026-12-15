@@ -19,6 +19,7 @@ import {
 import {
     addWorktreeWithoutTracking,
     cleanupExistingBranch,
+    deleteBranchAtPullRequestClose,
     createWorktreeFromExistingBranch,
 } from './worktreeCreation.js';
 import { configureGitRemoteAuthentication, configureGitAuthentication, setupAuthenticatedRemote, ensureBranchAndPush, pushBranch, redactAuthenticatedGitUrl } from './repoBranching.js';
@@ -39,6 +40,19 @@ const CLONES_BASE_PATH = process.env.GIT_CLONES_BASE_PATH || "/tmp/git-processor
 
 function getRepoPath(owner: string, repoName: string): string {
     return resolveRepositoryClonePath(CLONES_BASE_PATH, owner, repoName);
+}
+
+export async function cleanupClosedPullRequestBranch(owner: string, repoName: string, branchName: string, headSha: string): Promise<void> {
+    try {
+        const clone = getRepoPath(owner, repoName);
+        if (!await fs.pathExists(path.join(clone, '.git'))) return;
+        const git = createHooklessGit(clone);
+        await repositoryStorageLifecycle.use(() => withRepositoryPreparation(git,
+            () => deleteBranchAtPullRequestClose(git, branchName, headSha)));
+    } catch (error) {
+        logger.warn({ owner, repoName, branchName, headSha, error: redactAuthenticatedGitUrl(String(error)) },
+            'Failed to clean up local branch for closed PR');
+    }
 }
 
 /**

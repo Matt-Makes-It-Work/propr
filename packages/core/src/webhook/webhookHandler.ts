@@ -1,3 +1,4 @@
+import { cleanupClosedPullRequestBranch } from '../git/repoManager.js';
 import { skipAgentIntake, type AgentIntakeBlocker } from '../intake/agentIntakeReadiness.js';
 import { isAuthorizedIssueTriggerActor } from '../daemon/issueTriggerAuthorization.js';
 import { cancelWithdrawnIntent } from '../services/taskIntent.js';
@@ -456,6 +457,14 @@ export async function processWebhookEvent(
         if (!await repositoryFilter(repository)) {
             correlatedLogger.debug({ repository, event: eventType }, 'Ignoring event for an unmonitored repository');
             return { status: 'ignored', reason: 'repository_not_monitored' };
+        }
+    }
+    if (eventType === 'pull_request' && isPullRequestEvent(payload) && payload.action === 'closed') {
+        const { head } = payload.pull_request;
+        const base = payload.repository;
+        if (head?.repo?.full_name && head.repo.full_name.toLowerCase() === base.full_name.toLowerCase()) {
+            const [owner, repoName] = base.full_name.split('/');
+            await cleanupClosedPullRequestBranch(owner, repoName, head.ref, head.sha);
         }
     }
 
