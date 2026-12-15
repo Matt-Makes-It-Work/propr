@@ -213,10 +213,6 @@ export async function cleanupExistingBranch(git: SimpleGit, branchName: string):
     if (await localBranchExists(git, branchName)) throw new Error('Existing branch retained; use a new task branch');
 }
 
-async function handleExistingWorktreePath(): Promise<void> {
-    throw new Error('Existing worktree retained; use a new worktree path');
-}
-
 /** Missing checkouts remain protected until their administrative history is proven recoverable. */
 export async function removeStaleWorktreeRegistration(_git: SimpleGit, _worktreePath: string): Promise<boolean> {
     // Keep the legacy call signature without using it to prune protected state.
@@ -224,10 +220,6 @@ export async function removeStaleWorktreeRegistration(_git: SimpleGit, _worktree
     void _worktreePath;
     // A missing checkout does not prove the administrative HEAD recoverable.
     return false;
-}
-
-async function handleWorktreeConflict(): Promise<void> {
-    throw new Error('Existing worktree retained; branch is in use');
 }
 
 /** The worktree path named by Git when a branch is checked out elsewhere. */
@@ -407,26 +399,6 @@ export async function releaseLostAttemptBranch(owner: string, repoName: string, 
     return await releaseBranchFromLostAttemptWorktree(branchName, holder) ? holder : null;
 }
 
-async function handleImproperWorktree(_worktreePath: string, _branchName: string, error: Error): Promise<void> {
-    throw error;
-}
-
-async function handleWorktreeCreationError(git: SimpleGit, branchName: string, error: Error): Promise<void> {
-    logger.error({ branchName, error: error.message }, 'Failed to create worktree from remote branch');
-
-    try {
-        const remoteBranches = await git.branch(['-r']);
-        const remoteBranchExists = remoteBranches.all.includes(`origin/${branchName}`);
-        if (!remoteBranchExists) {
-            throw new Error(`Cannot create worktree: branch '${branchName}' not found on remote`);
-        } else {
-            throw new Error(`Cannot create worktree: ${error.message}`);
-        }
-    } catch {
-        throw new Error(`Cannot create worktree: ${error.message}`);
-    }
-}
-
 /** Try each targeted recovery at most once, including conflicts revealed by a retry. */
 async function addWorktreeFromRemoteWithRecovery(git: SimpleGit, worktreePath: string, branchName: string): Promise<string> {
     const addWorktree = () => addWorktreeWithoutTracking(
@@ -481,13 +453,13 @@ async function createWorktreeFromRemote(git: SimpleGit, worktreePath: string, br
 
     } catch (error) {
         if (error instanceof RepositoryRepairRequiredError) throw error;
-        if ((error as Error).message && (error as Error).message.includes('is already used by worktree')) {
-            await handleWorktreeConflict();
-        } else if ((error as Error).message && (error as Error).message.includes('.git is a directory')) {
-            await handleImproperWorktree(worktreePath, branchName, error as Error);
-        } else {
-            await handleWorktreeCreationError(git, branchName, error as Error);
+        const message = (error as Error).message;
+        if (message?.includes('is already used by worktree')) {
+            throw new Error('Existing worktree retained; branch is in use');
         }
+        if (message?.includes('.git is a directory')) throw error;
+        logger.error({ branchName, error: message }, 'Failed to create worktree from remote branch');
+        throw new Error(`Cannot create worktree: ${message}`);
     }
 }
 
@@ -541,7 +513,7 @@ async function createWorktreeFromExistingBranchInternal(localRepoPath: string, b
         const git: SimpleGit = createHooklessGit(localRepoPath);
 
         if (await fs.pathExists(worktreePath)) {
-            await handleExistingWorktreePath();
+            throw new Error('Existing worktree retained; use a new worktree path');
         }
 
         await fs.ensureDir(path.dirname(worktreePath));

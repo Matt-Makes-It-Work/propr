@@ -112,10 +112,7 @@ export function getWebhookDeliveryInterest(): DeliveryInterest {
     }, ROUTING_HUB_PROTOCOL_VERSION);
 }
 
-async function handleIssuesEvent(
-    payload: IssuesEvent,
-    correlationId: string
-): Promise<DeliveryDisposition> {
+async function handleIssuesEvent(payload: IssuesEvent, correlationId: string): Promise<DeliveryDisposition> {
     if (!handlerOptions.issueProcessor) {
         throw new Error('Issue processor not initialized');
     }
@@ -252,12 +249,7 @@ async function handleIssueComment(payload: IssueCommentEvent, correlationId: str
  * Handles plan issue tracking for various event types.
  * This tracks plan-related events and updates the plan_issues table.
  */
-async function handlePlanIssueTracking(
-    payload: unknown,
-    eventType: WebhookEventType,
-    correlationId: string,
-    deliveryId?: string,
-): Promise<void> {
+async function handlePlanIssueTracking(payload: unknown, eventType: WebhookEventType, correlationId: string, deliveryId?: string): Promise<void> {
     const correlatedLogger = logger.withCorrelation(correlationId);
     try {
         if (eventType === 'issues' && isIssuesEvent(payload)) {
@@ -277,9 +269,7 @@ async function handlePlanIssueTracking(
 /**
  * Ensures the webhook handler dependencies have been initialized.
  */
-function assertWebhookHandlerInitialized(
-    correlatedLogger: ReturnType<typeof logger.withCorrelation>
-): void {
+function assertWebhookHandlerInitialized(correlatedLogger: ReturnType<typeof logger.withCorrelation>): void {
     if (!handlerOptions.issueProcessor || !handlerOptions.commentProcessor || !handlerOptions.commentDeletedHandler || !handlerOptions.commentEditedHandler) {
         correlatedLogger.error('Webhook handler not properly initialized');
         throw new Error('Webhook handler not initialized');
