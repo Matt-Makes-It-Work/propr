@@ -438,7 +438,7 @@ export async function processWebhookEvent(
         const base = payload.repository;
         if (head?.repo?.full_name && head.repo.full_name.toLowerCase() === base.full_name.toLowerCase()) {
             const [owner, repoName] = base.full_name.split('/');
-            await cleanupClosedPullRequestBranch(owner, repoName, head.ref, head.sha);
+            void cleanupClosedPullRequestBranch(owner, repoName, head.ref, head.sha);
         }
     }
 

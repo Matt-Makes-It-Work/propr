@@ -55,6 +55,7 @@ async function deleteBranchAtPullRequestClose(git: SimpleGit, branchName: string
 
     if (!/^[0-9a-f]{40}$/i.test(headSha)) throw new Error('Invalid PR head SHA');
     if (!(await git.raw(['rev-parse', '--verify', '--quiet', `${headSha}^{commit}`])).trim()) {
+        await configureGitRemoteAuthentication(git);
         await git.raw(['fetch', '--no-tags', 'origin', headSha]);
     }
     const localOnly = (await git.raw(['rev-list', '--count', local, '--not', headSha])).trim();
