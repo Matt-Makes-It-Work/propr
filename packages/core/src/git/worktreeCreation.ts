@@ -411,17 +411,12 @@ export async function releaseLostAttemptBranch(owner: string, repoName: string, 
     return await releaseBranchFromLostAttemptWorktree(branchName, holder) ? holder : null;
 }
 
-async function handleImproperWorktree(_worktreePath: string, _branchName: string, error: Error): Promise<void> {
-    throw error;
-}
-
 async function handleWorktreeCreationError(git: SimpleGit, branchName: string, error: Error): Promise<void> {
     logger.error({ branchName, error: error.message }, 'Failed to create worktree from remote branch');
 
     try {
         const remoteBranches = await git.branch(['-r']);
-        const remoteBranchExists = remoteBranches.all.includes(`origin/${branchName}`);
-        if (!remoteBranchExists) {
+        if (!remoteBranches.all.includes(`origin/${branchName}`)) {
             throw new Error(`Cannot create worktree: branch '${branchName}' not found on remote`);
         } else {
             throw new Error(`Cannot create worktree: ${error.message}`);
@@ -488,7 +483,7 @@ async function createWorktreeFromRemote(git: SimpleGit, worktreePath: string, br
         if ((error as Error).message && (error as Error).message.includes('is already used by worktree')) {
             await handleWorktreeConflict();
         } else if ((error as Error).message && (error as Error).message.includes('.git is a directory')) {
-            await handleImproperWorktree(worktreePath, branchName, error as Error);
+            throw error;
         } else {
             await handleWorktreeCreationError(git, branchName, error as Error);
         }
