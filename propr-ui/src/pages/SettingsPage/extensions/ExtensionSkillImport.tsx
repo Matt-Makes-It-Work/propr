@@ -21,6 +21,7 @@ export function SkillBundleDetails({ bundle }: { bundle: ExtensionSkillBundle })
           <span key={index} className="inline-block max-w-full truncate whitespace-pre align-bottom">{segment}{index < segments.length - 1 ? '/' : ''}</span>
         ))}
       </p>
+      {bundle.source.kind === 'github' && <p>{bundle.source.trackingBranch ? `Tracking branch ${bundle.source.trackingBranch} @` : 'Locked to commit'} {bundle.source.commit.slice(0, 7)}</p>}
       <p>Declared requirements: {bundle.requirements.join(', ') || 'none'}. Requirements grant no capabilities.</p>
     </div>
   );
@@ -29,7 +30,7 @@ export function SkillBundleDetails({ bundle }: { bundle: ExtensionSkillBundle })
 type Run = (work: () => Promise<ExtensionSkillBundle>) => void;
 
 /** Branches and tags of a valid repository, and the loading status. */
-function useGithubRefs(repository: string, valid: boolean) {
+export function useGithubRefs(repository: string, valid: boolean) {
   const [refs, setRefs] = useState<GithubSkillRef[]>([]);
   const [status, setStatus] = useState('');
   useEffect(() => {
@@ -96,12 +97,16 @@ const COMMIT_TONES = { confirmed: 'text-teal-800', invalid: 'text-red-700', pend
 
 function GithubSkillImport({ repositories, run, onInput }: { repositories: string[]; run: Run; onInput?: (typed: boolean) => void }) {
   const commitStatusId = useId();
+  const modeGroup = useId();
   const [source, setSource] = useState({ repository: '', commit: '', directory: '' });
   const [chosenRef, setChosenRef] = useState<{ repository: string; ref: string }>();
   /** The last commit lookup: a resolved branch or tag, or a typed commit checked against the repository. */
   const [lookup, setLookup] = useState<Lookup>();
   const validRepository = isRepositoryName(source.repository);
   const { refs, status, setStatus } = useGithubRefs(source.repository, validRepository);
+  const [track, setTrack] = useState(false);
+  const branch = refs.find(ref => ref.ref === chosenRef?.ref && ref.kind === 'branch')?.name;
+  const trackingBranch = track ? branch : undefined;
   const typed = Boolean(source.repository || source.commit || source.directory);
   useEffect(() => { onInput?.(typed); }, [typed, onInput]);
   useEffect(() => {
@@ -130,11 +135,16 @@ function GithubSkillImport({ repositories, run, onInput }: { repositories: strin
         <RepositoryChooser repositories={repositories} value={source.repository} onChange={setRepository} />
         <label className={labelClass}>Branch or tag
           <select className={inputClass} value={chosenRef?.repository === source.repository ? chosenRef.ref : ''} disabled={!validRepository}
-            onChange={event => { setSource(value => ({ ...value, commit: '' })); setChosenRef(event.target.value ? { repository: source.repository, ref: event.target.value } : undefined); }}>
+            onChange={event => { setTrack(false); setSource(value => ({ ...value, commit: '' })); setChosenRef(event.target.value ? { repository: source.repository, ref: event.target.value } : undefined); }}>
             <option value="">Select a branch or tag</option>
             {refs.map(ref => <option key={ref.ref} value={ref.ref}>{ref.kind === 'branch' ? 'Branch' : 'Tag'}: {ref.name}</option>)}
           </select>
         </label>
+        {branch && <fieldset className="flex flex-wrap gap-3">
+          <legend className={labelClass}>GitHub source mode</legend>
+          <label><input type="radio" name={modeGroup} checked={!track} onChange={() => setTrack(false)} /> Lock to commit</label>
+          <label><input type="radio" name={modeGroup} checked={track} onChange={() => setTrack(true)} /> Track branch {branch}</label>
+        </fieldset>}
         {status && <p role="status" className="text-[12px] leading-5 text-slate-600">{status}</p>}
         {commitLabel && (
           <p id={commitStatusId} data-testid="extension-skill-commit" data-tone={commitLabel.tone} className={`break-all text-[12px] leading-5 ${COMMIT_TONES[commitLabel.tone]}`}>
@@ -157,8 +167,8 @@ function GithubSkillImport({ repositories, run, onInput }: { repositories: strin
             onChange={event => setSource(value => ({ ...value, directory: event.target.value }))} />
         </label>
         <button type="button" className={`${buttonClass} justify-self-start`} disabled={!verified || !source.directory}
-          onClick={() => run(async () => (await importGithubSkill(source.repository, source.commit, source.directory)).bundle)}>
-          Import pinned skill
+          onClick={() => run(async () => (await importGithubSkill(source.repository, source.commit, source.directory, trackingBranch)).bundle)}>
+          {trackingBranch ? `Import & track ${trackingBranch}` : 'Import locked commit'}
         </button>
       </div>
     </details>

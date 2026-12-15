@@ -409,8 +409,9 @@ test('new HTTPS tools and GitHub branch imports can be selected with immutable c
   await section.getByRole('combobox', { name: 'Branch or tag', exact: true }).selectOption('refs/heads/main');
   await expect(section.getByText('Confirmed import commit:')).toContainText(sha);
   await section.getByLabel('Relative skill directory', { exact: true }).fill('skills/review');
-  await section.getByRole('button', { name: 'Import pinned skill' }).click();
-  expect(imported).toEqual({ repository: 'example/docs', commit: sha, directory: 'skills/review' });
+  await section.getByLabel('Track branch main').check();
+  await section.getByRole('button', { name: 'Import & track main' }).click();
+  expect(imported).toEqual({ trackingBranch: 'main', repository: 'example/docs', commit: sha, directory: 'skills/review' });
   const skillForm = section.getByTestId('extension-skill-form');
   await expect(skillForm.getByText('Review skill', { exact: true })).toBeVisible();
   await skillForm.getByRole('button', { name: 'Choose another bundle' }).click();
@@ -422,5 +423,62 @@ test('new HTTPS tools and GitHub branch imports can be selected with immutable c
   const staleRefReply = page.waitForResponse(r => r.url().endsWith('/skills/github-source') && r.request().postDataJSON().ref === 'refs/tags/v1');
   releaseRef!(); await staleRefReply;
   await expect(section.getByText('Confirmed import commit:')).toHaveCount(0);
-  await expect(section.getByRole('button', { name: 'Import pinned skill' })).toBeDisabled();
+  await expect(section.getByRole('button', { name: 'Import locked commit' })).toBeDisabled();
+});
+
+test('a locked skill can track a branch, sync and lock again in place', async ({ page }) => {
+  await installSettingsFixture(page);
+  const skill = { bundleId, ...allowAll, enabled: false };
+  await libraryApi(page, { ...emptyLibrary, skills: [skill], skillBundles: [reviewBundle] });
+  await page.route('**/skills/github-source', route => route.fulfill({ json: { refs: [{ kind: 'branch', name: 'main', ref: 'refs/heads/main' }] } }));
+  let revision = 0;
+  let activeId = bundleId;
+  let sha = 'a'.repeat(40);
+  let attempts = 0;
+  await page.route('**/skills/github/update-source', route => {
+    const body = route.request().postDataJSON();
+    expect(body.bundleId).toBe(activeId);
+    expect(body.expectedRevision).toBe(revision);
+    if (revision === 0) expect(body.trackingBranch).toBe('main');
+    else {
+      expect(body.trackingBranch).toBeUndefined();
+      expect(body.commit).toBe(sha);
+    }
+    revision++;
+    activeId = 'bundle-' + revision;
+    const bundle = { ...reviewBundle, id: activeId, source: { ...reviewBundle.source, trackingBranch: body.trackingBranch, commit: sha } };
+    return route.fulfill({ json: { status: 'updated', commit: sha, bundle, library: { ...emptyLibrary, revision, skills: [{ ...skill, bundleId: activeId, ...body.limits }], skillBundles: [bundle] } } });
+  });
+  await page.route('**/skills/github/sync', route => {
+    expect(route.request().postDataJSON()).toEqual({ bundleId: activeId });
+    attempts++;
+    if (attempts === 1) return route.fulfill({ status: 400, json: { error: 'Repository unavailable' } });
+    if (attempts === 2) return route.fulfill({ json: { status: 'up_to_date', commit: sha, bundle: reviewBundle } });
+    revision++;
+    sha = 'b'.repeat(40);
+    activeId = 'bundle-' + revision;
+    const bundle = { ...reviewBundle, id: activeId, source: { ...reviewBundle.source, trackingBranch: 'main', commit: sha } };
+    return route.fulfill({ json: { status: 'updated', commit: sha, bundle, library: { ...emptyLibrary, revision, skills: [{ ...skill, bundleId: activeId }], skillBundles: [bundle] } } });
+  });
+  await page.goto('/settings?tab=agent-extensions');
+  const section = sectionOf(page);
+  const row = section.getByTestId('extension-skill');
+  await expect(row).toContainText('Locked @ d66d0ad');
+  await row.getByRole('button', { name: 'Edit' }).click();
+  await section.getByRole('combobox', { name: 'GitHub source', exact: true }).selectOption('refs/heads/main');
+  await section.getByRole('button', { name: 'Save skill' }).click();
+  await expect(row).toContainText('Tracking main @ aaaaaaa');
+  await row.getByRole('button', { name: 'Sync' }).click();
+  await expect(row.getByRole('alert')).toContainText('Repository unavailable');
+  await row.getByRole('button', { name: 'Sync' }).click();
+  await expect(section.getByRole('status')).toContainText('already up to date at aaaaaaa');
+  await row.getByRole('button', { name: 'Sync' }).click();
+  await expect(section.getByRole('status')).toContainText('synced to bbbbbbb');
+  await expect(row).toContainText('Tracking main @ bbbbbbb');
+  await row.getByRole('button', { name: 'Edit' }).click();
+  await section.getByRole('combobox', { name: 'GitHub source', exact: true }).selectOption('');
+  await section.getByRole('button', { name: 'Save skill' }).click();
+  await expect(row).toContainText('Locked @ bbbbbbb');
+  await expect(row.getByRole('button', { name: 'Sync' })).toHaveCount(0);
+  await expect(row.getByRole('checkbox')).not.toBeChecked();
 });
