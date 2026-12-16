@@ -31,7 +31,7 @@ const RepositoriesPage: React.FC = () => {
     filteredRepos, hiddenCount, handleStopIndexing, handleReindexRepo, handleAddRepo,
     handleRemoveRepo, handleToggleRepo, handleToggleStar, handleToggleHidden,
     handleToggleAutoCiFollowup, handleToggleCancelCiDuringFollowup, handleUpdateCancelCiWorkflows, handleUpdateNonBlockingChecks,
-    handleToggleNotifications, handleUpdateAutoResolveMergeConflicts, handleToggleAutoAssign, handleUpdateAutoAssignTarget, handleToggleAutoAssignReview, handleTogglePrTitleStatus, handleUpdateVisualPreview,
+    handleToggleNotifications, handleUpdateBranchOverride, handleToggleAutoAssign, handleUpdateAutoAssignTarget, handleToggleAutoAssignReview, handleTogglePrTitleStatus, handleUpdateVisualPreview,
     handleToggleShowHidden, handleRetry
   } = useRepositoryManagement();
   const autoAssignHandlers = { onToggle: handleToggleAutoAssign, onUpdateTarget: handleUpdateAutoAssignTarget, onToggleReview: handleToggleAutoAssignReview };
@@ -115,7 +115,7 @@ const RepositoriesPage: React.FC = () => {
       onUpdateCancelCiWorkflows={handleUpdateCancelCiWorkflows}
       onUpdateNonBlockingChecks={handleUpdateNonBlockingChecks}
       onToggleNotifications={handleToggleNotifications}
-      onUpdateAutoResolveMergeConflicts={handleUpdateAutoResolveMergeConflicts}
+      onUpdateBranchOverride={handleUpdateBranchOverride}
       autoAssignHandlers={autoAssignHandlers}
       onTogglePrTitleStatus={handleTogglePrTitleStatus}
       onUpdateVisualPreview={handleUpdateVisualPreview}

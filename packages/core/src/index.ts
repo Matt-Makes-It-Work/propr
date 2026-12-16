@@ -908,3 +908,4 @@ export {
     skipAgentIntake, readAgentIntakeSkips, clearAgentIntakeIssueSkips,
     type AgentIntakeBlocker, type AgentIntakeReadiness,
 } from './intake/agentIntakeReadiness.js';
+export { sweepCleanBranchUpdates } from './webhook/cleanBranchUpdate.js';
