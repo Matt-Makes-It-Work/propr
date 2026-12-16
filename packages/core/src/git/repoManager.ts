@@ -48,9 +48,9 @@ async function deleteBranchAtPullRequestClose(git: SimpleGit, branchName: string
     const branchRef = `refs/heads/${branchName}`;
     const local = await readLocalBranchTip(git, branchName);
     if (!local) return;
-    if ((await git.raw(['worktree', 'list', '--porcelain'])).split('\n').includes(`branch ${branchRef}`)) {
+    const checkedOut = (await git.raw(['worktree', 'list', '--porcelain'])).split('\n').includes(`branch ${branchRef}`);
+    if (checkedOut) {
         logger.info({ branchName }, 'Keeping closed PR branch because it is checked out in a worktree');
-        return;
     }
 
     if (!/^[0-9a-f]{40}$/i.test(headSha)) throw new Error('Invalid PR head SHA');
@@ -64,6 +64,7 @@ async function deleteBranchAtPullRequestClose(git: SimpleGit, branchName: string
         logger.warn({ branchName, headSha, localOnly, backupRef }, 'Keeping closed PR branch because it has commits beyond the PR head');
         return;
     }
+    if (checkedOut) return;
     await git.raw(['update-ref', '--no-deref', '-d', branchRef, local]);
 }
 

@@ -292,3 +292,16 @@ test('closing a PR keeps and backs up a branch ahead of its final head', async (
     assert.equal(await branchTip(), tip);
     assert.equal((await git.raw(['for-each-ref', '--format=%(objectname)', `refs/propr/superseded/${BRANCH}/`])).trim(), tip);
 });
+
+test('closing a PR backs up the unpushed tip of a checked-out branch', async () => {
+    await staleLocalBranch();
+    const prHead = await branchTip();
+    const worktree = path.join(root, 'active-ahead');
+    await git.raw(['worktree', 'add', worktree, BRANCH]);
+    const tip = await commitIn(simpleGit(worktree), worktree, 'tracked', 'unpushed');
+
+    await cleanupClosedPullRequestBranch('owner', repoName, BRANCH, prHead);
+
+    assert.equal(await branchTip(), tip);
+    assert.equal((await git.raw(['for-each-ref', '--format=%(objectname)', `refs/propr/superseded/${BRANCH}/`])).trim(), tip);
+});
