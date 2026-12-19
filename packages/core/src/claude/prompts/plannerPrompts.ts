@@ -1,5 +1,9 @@
 export type Granularity = 'single' | 'balanced' | 'granular';
 
+export const ISSUE_TYPE_RULE = `"issueType": The native GitHub Issue Type for this issue, such as "Task", "Bug", "Feature", "Spike", or "Security" (defaults to "Task"). Never encode the type in the issue title (do not prefix titles with "[Task]", "[Bug]", "[Feature]", or "[Epic]").`;
+
+export const EXTERNAL_BLOCKERS_RULE = `"blockedByIssues": An array of existing GitHub issue references outside this plan that must be completed before this task (for example ["#2377"] or ["owner/repo#2377"]). Never rely on labels, body text, or comments alone to express hierarchy or cross-batch dependencies — always populate "blockedByIssues" so ProPR links them natively on GitHub.`;
+
 /**
  * The rule every planner instruction that describes `dependsOn` states: only
  * direct prerequisites, and plan order is not a dependency.
@@ -96,9 +100,9 @@ You MUST output a strict JSON array with objects containing exactly these fields
 
 Each object may also contain these optional fields:
 - "id": A short, unique identifier for the task within this plan, such as "add-schema" (lowercase words joined by hyphens)
-- "issueType": The native GitHub Issue Type for this issue, such as "Task", "Bug", "Feature", "Spike", or "Security" (defaults to "Task"). Never encode the type in the issue title (do not prefix titles with "[Task]", "[Bug]", "[Feature]", or "[Epic]").
+- ${ISSUE_TYPE_RULE}
 - "dependsOn": An array of the "id"s of other tasks in this plan whose code this task needs before it can be implemented, for example ["add-schema"]. Only list a task when this one cannot be built without that task's changes; omit the field when the task is independent. Never list the task itself, and never create a cycle. ${DEPENDS_ON_DIRECT_PREREQUISITES_RULE}
-- "blockedByIssues": An array of existing GitHub issue references outside this plan that must be completed before this task (for example ["#2377"] or ["owner/repo#2377"]). Never rely on labels, body text, or comments alone to express hierarchy or cross-batch dependencies — always populate "blockedByIssues" so ProPR links them natively on GitHub.
+- ${EXTERNAL_BLOCKERS_RULE}
 
 Do not include markdown formatting or explanations outside the JSON.
 

@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { DEPENDENCY_LINKS_READBACK_KEY, listPlanPrerequisites, readPlanWaitingState, getEpicExecutionQueue, readPlanDependencyReadbackSummary, readPlanPreflight, summarizeEpicQueue, storedEpicTrackingIssue, summarizePlanDependencyLinks } from '@propr/core';
-import { resolveEpicOnComplete, withPlanIssueDependencies } from '@propr/shared';
+import { planItemIssueType, resolveEpicOnComplete, withPlanIssueDependencies } from '@propr/shared';
 import type { createPlannerRoutes } from '../routes/plannerRoutes.js';
 import { McpError } from './config.js';
 import { callWorkflow } from './adapter.js';
@@ -368,7 +368,7 @@ export function addPlanningTools(tools: McpTool[], deps: ToolDeps, planner: Retu
 
       for (const [index, task] of tasks.entries()) {
         if (created.has(index)) continue;
-        // Deliberately no automatic POST retry: the durable operation and draft
+        // Never retry an uncertain POST: the durable operation and draft
         // claim and marker recovery prevent a replay after an uncertain response.
         try { await policy.repository(principal, args.repository, true); }
         catch (error) { await fail(error, { index, title: String(task.title), step: 'authorize' }); }
@@ -390,16 +390,21 @@ export function addPlanningTools(tools: McpTool[], deps: ToolDeps, planner: Retu
           await requireClaim({ index, title: String(task.title) }, true);
         }
         if (!issue) {
-          try {
-            const response = await withinPublicationLease(leaseDeadline, signal => principal.github.request('POST /repos/{owner}/{repo}/issues', { owner, repo, title: String(task.title),
-              body: `${task.body}${task.implementation ? `\n\n## Implementation\n${task.implementation}` : ''}${task.notes ? `\n\n## Notes\n${task.notes}` : ''}\n\n<!-- propr-mcp:${originalOperationId}:${index} -->`, labels: ['propr-planned'],
-              request: { signal } }));
-            issue = { number: response.data.number, url: response.data.html_url, title: response.data.title, ...(typeof response.data.id === 'number' ? { id: response.data.id } : {}) };
-          } catch (error) {
-            // A lease that ran out before the request started sent nothing.
+          const createIssue = (type?: string) => withinPublicationLease(leaseDeadline, signal => principal.github.request('POST /repos/{owner}/{repo}/issues', { owner, repo, title: String(task.title),
+            body: `${task.body}${task.implementation ? `\n\n## Implementation\n${task.implementation}` : ''}${task.notes ? `\n\n## Notes\n${task.notes}` : ''}\n\n<!-- propr-mcp:${originalOperationId}:${index} -->`, labels: ['propr-planned'],
+            ...(type ? { type } : {}), request: { signal } }));
+          const createFailure = (error: unknown) => {
             const sent = !(error instanceof McpError && error.code === PUBLICATION_LEASE_EXPIRED);
-            await fail(error, { index, title: String(task.title), step: sent ? 'create_issue' : 'verify_claim', sideEffectsPossible: sent });
-          }
+            return fail(error, { index, title: String(task.title), step: sent ? 'create_issue' : 'verify_claim', sideEffectsPossible: sent });
+          };
+          const response = await createIssue(planItemIssueType(task)).catch(async error => {
+            if (error?.status !== 404 && error?.status !== 422) return createFailure(error);
+            try { await policy.repository(principal, args.repository, true); }
+            catch (authError) { return fail(authError, { index, title: String(task.title), step: 'authorize' }); }
+            await requireClaim({ index, title: String(task.title) });
+            return createIssue().catch(createFailure);
+          });
+          issue = { number: response.data.number, url: response.data.html_url, title: response.data.title, ...(typeof response.data.id === 'number' ? { id: response.data.id } : {}) };
         } else adopted.push(index);
         if (!issue) throw new McpError('INTERNAL_ERROR', 'Issue publication returned no result.', 500, { stage: 'internal' });
         const published = { index, number: issue.number, url: issue.url, ...(issue.id !== undefined ? { id: issue.id } : {}) };
@@ -419,7 +424,7 @@ export function addPlanningTools(tools: McpTool[], deps: ToolDeps, planner: Retu
       }
       // Second pass, once every issue exists: GitHub "blocked by" links. Best
       // effort; only losing the claim (or failing to renew it) stops publication.
-      const dependencyLinks = await linkPublishedDependencies({ principal, repository: args.repository, tasks, issues: created, leaseDeadline: () => leaseDeadline,
+      const dependencyLinks = await linkPublishedDependencies({ principal, authorizeRepository: repository => policy.repository(principal, repository), repository: args.repository, tasks, issues: created, leaseDeadline: () => leaseDeadline,
         renewClaim: () => requireClaim({ index: tasks.length - 1, title: String(tasks.at(-1)?.title || `Task ${tasks.length}`) }, true) });
       const issues = tasks.map((task, index) => ({ ...created.get(index)!, title: String(task.title) }))
         .map(({ number, url, title }) => ({ number, url, title }));

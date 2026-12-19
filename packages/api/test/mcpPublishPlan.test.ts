@@ -92,6 +92,23 @@ async function recordAttempt(db: Knex, values: {
     finished_at: ['completed', 'failed', 'cancelled'].includes(values.lifecycle) ? claimedAt + 1 : null });
 }
 
+for (const status of [404, 422]) {
+  test(`issue type refusal (${status}) retries once with the same publication marker`, async t => {
+    const id = '10000000-0000-4000-8000-000000000001';
+    const db = await setup(t, id, tasks.slice(0, 1));
+    const attempts: Record<string, unknown>[] = [];
+    const request = (async (_route: string, args: Record<string, unknown>) => {
+      attempts.push(args);
+      if (attempts.length === 1) throw Object.assign(new Error('Type unavailable'), { status });
+      return { data: { number: 11, title: args.title, html_url: 'https://github.com/acme/repo/issues/11' } };
+    }) as McpPrincipal['github']['request'];
+    const draft = await db('task_drafts').where({ draft_id: id }).first();
+    await tools(db, request).callPublish(id, draft.mcp_revision, 'type-fallback');
+    assert.deepEqual(attempts.map(args => args.type), ['Task', undefined]);
+    assert.equal(attempts[1].body, attempts[0].body);
+  });
+}
+
 test('a first-issue GitHub rejection releases the claimed review plan and permits a later publication', async t => {
   const id = '10000000-0000-4000-8000-000000000001';
   const db = await setup(t, id, tasks.slice(0, 1));
