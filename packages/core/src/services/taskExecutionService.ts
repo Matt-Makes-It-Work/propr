@@ -13,7 +13,7 @@ import type { TaskDraftConfig } from './planning/planningTypes.js';
 import { normalizePlanItems } from '@propr/shared';
 import { recordPlanIssueDependencies } from '../config/planIssueDependencies.js';
 import { syncPlanDependencyLinks, type PlanDependencyLinksResult } from './planDependencyLinks.js';
-import { syncEpicTrackingIssue } from './taskPlanning/epicTrackingIssue.js';
+import { ensureEpicTrackingIssue, storedEpicTrackingIssue, syncEpicTrackingIssue } from './taskPlanning/epicTrackingIssue.js';
 import { DEPENDENCY_LINKS_READBACK_KEY } from './taskPlanning/planDependencyReadback.js';
 import { lockPlanRow } from './taskPlanning/planStartAdmission.js';
 import { withCurrentDeferredConfig } from './taskPlanning/planDeferredGenerationSetting.js';
@@ -317,8 +317,16 @@ export async function executeDraft(draftId: string, userId: string, correlationI
       });
   });
 
-  // Issues published after an epic plan started join its tracking issue (no-op without one).
-  if (results.length > 0) await syncEpicTrackingIssue(draftId, { log: correlatedLogger });
+  // Multi-issue epic batches create/reuse their typed Epic tracking issue on publish when
+  // `epic_tracking_issue_enabled` is on; plans that already have a tracking issue sync new issues.
+  if (results.length > 0) {
+    const githubRequest = (route: string, parameters: Record<string, unknown>) => octokit.request(route, parameters);
+    if (planJson.length > 1 && storedEpicTrackingIssue(updatedConfig) === null) {
+      await ensureEpicTrackingIssue({ draftId, owner, repo: repoName }, { request: githubRequest, log: correlatedLogger });
+    } else {
+      await syncEpicTrackingIssue(draftId, { request: githubRequest, log: correlatedLogger });
+    }
+  }
 
   // Emit completion event
   await eventPublisher.publishDraftUpdate({
