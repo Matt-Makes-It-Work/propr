@@ -182,3 +182,18 @@ test('planItemExternalBlockers combines blockedByIssues and explicit body blocke
   ]);
   assert.deepEqual(extractBodyBlockedByRefs('Relates to #100 only.', 'HerculeanApp', 'herculean'), []);
 });
+
+test('body declarations consume only affirmed references in scope', () => {
+  const body = [
+    'This is not blocked by #34.', "We aren’t blocked by #34.", 'Never blocked by #34.',
+    'No longer blocked by #34.', '## Out of scope', '- Work blocked by #34',
+    '### Details', 'Blocked by #34', '## Dependencies',
+    '```js', 'blocked_by #34', '```', '~~~', 'blocked_by #34', '~~~',
+    'Blocked by #12 and #13. See #34 for context.',
+    'Blocked by https://github.com/other/infra/issues/9',
+  ].join('\n');
+  assert.deepEqual(extractBodyBlockedByRefs(body, 'acme', 'repo'), [
+    { owner: 'acme', repo: 'repo', number: 12 }, { owner: 'acme', repo: 'repo', number: 13 },
+    { owner: 'other', repo: 'infra', number: 9 },
+  ]);
+});

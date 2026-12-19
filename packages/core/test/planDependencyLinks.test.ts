@@ -177,3 +177,13 @@ test('links cross-batch external blockedByIssues (same-repo and cross-repo) and 
   const lookedUp = github.calls.filter(call => call.route === ISSUE).map(call => `${call.args.owner}/${call.args.repo}#${call.args.issue_number}`);
   assert.deepEqual(lookedUp, ['acme/repo#2377', 'other/infra#9', 'acme/repo#2376']);
 });
+
+test('failure summaries distinguish blockers sharing a number across repositories', async () => {
+  const github = fakeGitHub({ fail: (route, args) => route === ISSUE && args.owner === 'beta' && new Error('Denied') });
+  const result = await syncPlanDependencyLinks({ ...base, request: github.request, issueNumbers: [71],
+    plan: [{ ...item('a'), blockedByIssues: ['alpha/infra#9', 'beta/infra#9'] }] });
+  assert.deepEqual(summarizePlanDependencyLinks(result), {
+    syncedAt: result?.syncedAt, created: 1, existing: 0,
+    failed: [{ issue: 71, blockedBy: 9, blockedByRepository: 'beta/infra', error: 'Denied' }],
+  });
+});
