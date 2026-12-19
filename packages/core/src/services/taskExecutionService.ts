@@ -13,10 +13,9 @@ import type { TaskDraftConfig } from './planning/planningTypes.js';
 import { normalizePlanItems } from '@propr/shared';
 import { recordPlanIssueDependencies } from '../config/planIssueDependencies.js';
 import { syncPlanDependencyLinks, type PlanDependencyLinksResult } from './planDependencyLinks.js';
-import { syncEpicTrackingIssue } from './taskPlanning/epicTrackingIssue.js';
+import { ensureEpicTrackingIssue, storedEpicTrackingIssue, syncEpicTrackingIssue } from './taskPlanning/epicTrackingIssue.js';
 import { DEPENDENCY_LINKS_READBACK_KEY } from './taskPlanning/planDependencyReadback.js';
 import { lockPlanRow } from './taskPlanning/planStartAdmission.js';
-import { withCurrentDeferredConfig } from './taskPlanning/planDeferredGenerationSetting.js';
 
 // Re-export Epic PR functions from separate module
 export {
@@ -278,17 +277,13 @@ export async function executeDraft(draftId: string, userId: string, correlationI
     results, failures, eventPublisher, correlatedLogger, correlationId,
   });
 
-  const updatedConfig = buildExecutionContextConfig(contextConfig, results, failures);
-  // A new publication writes its own links: an earlier read-back no longer vouches for the stored dependencies.
-  delete updatedConfig[DEPENDENCY_LINKS_READBACK_KEY];
-
-  // Prerequisites resolve to issue numbers only once every issue exists.
   await recordPlanIssueDependencies(draftId, planJson);
 
   // Second pass: link each issue on GitHub as blocked by its prerequisites.
   // Best effort; failures are recorded per link and never fail the publication.
+  let dependencyLinks: PlanDependencyLinksResult | null | undefined;
   try {
-    const dependencyLinks = await syncPlanDependencyLinks({
+    dependencyLinks = await syncPlanDependencyLinks({
       request: (route, parameters) => octokit.request(route, parameters),
       owner,
       repo: repoName,
@@ -297,28 +292,39 @@ export async function executeDraft(draftId: string, userId: string, correlationI
       issueIds: new Map(results.flatMap(issue => issue.id === undefined ? [] : [[issue.number, issue.id] as [number, number]])),
       logger: correlatedLogger,
     });
-    if (dependencyLinks) updatedConfig.dependencyLinks = dependencyLinks;
-    else delete updatedConfig.dependencyLinks;
   } catch (linkError) {
     correlatedLogger.warn({ draftId, err: (linkError as Error).message }, 'Failed to sync GitHub dependency links');
   }
 
   // The context was read when the publication began: a deferred-generation setting saved meanwhile
   // (turning the automation off) and the chain's marker are kept as they are now, not restored from it.
-  await db!.transaction(async trx => {
-    const current = await lockPlanRow<{ context_config?: unknown }>(trx, draftId, ['context_config']);
+  const publishedConfig = await db!.transaction(async trx => {
+    const current = await lockPlanRow<{ context_config: string | TaskExecutionContextConfig }>(trx, draftId, ['context_config']);
+    const updatedConfig = buildExecutionContextConfig(parseContextConfig(current?.context_config ?? '{}'), results, failures);
+    delete updatedConfig[DEPENDENCY_LINKS_READBACK_KEY];
+    if (dependencyLinks) updatedConfig.dependencyLinks = dependencyLinks;
+    else if (dependencyLinks === null) delete updatedConfig.dependencyLinks;
     await trx('task_drafts')
       .where({ draft_id: draftId })
       .update({
         status: 'executed',
         plan_json: JSON.stringify(planJson),
-        context_config: JSON.stringify(withCurrentDeferredConfig(updatedConfig as Record<string, unknown>, current?.context_config)),
+        context_config: JSON.stringify(updatedConfig),
         updated_at: trx.fn.now()
       });
+    return updatedConfig;
   });
 
-  // Issues published after an epic plan started join its tracking issue (no-op without one).
-  if (results.length > 0) await syncEpicTrackingIssue(draftId, { log: correlatedLogger });
+  // Multi-issue epic batches create/reuse their typed Epic tracking issue on publish when
+  // `epic_tracking_issue_enabled` is on; plans that already have a tracking issue sync new issues.
+  if (results.length > 0) {
+    const githubRequest = (route: string, parameters: Record<string, unknown>) => octokit.request(route, parameters);
+    if (planJson.length > 1 && publishedConfig.useEpic === true && storedEpicTrackingIssue(publishedConfig) === null) {
+      await ensureEpicTrackingIssue({ draftId, owner, repo: repoName, publication: true }, { request: githubRequest, log: correlatedLogger });
+    } else {
+      await syncEpicTrackingIssue(draftId, { request: githubRequest, log: correlatedLogger });
+    }
+  }
 
   // Emit completion event
   await eventPublisher.publishDraftUpdate({
