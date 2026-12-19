@@ -146,3 +146,34 @@ test('a plan without dependencies makes no GitHub calls', async () => {
   assert.equal(github.calls.length, 0);
   assert.equal(summarizePlanDependencyLinks(undefined), null);
 });
+
+
+test('links cross-batch external blockedByIssues (same-repo and cross-repo) and explicit body blocked-by mentions', async () => {
+  const github = fakeGitHub();
+  const plan = [
+    item('a'),
+    {
+      id: 'b',
+      title: 'Guarded auto-merge',
+      dependsOn: ['a'],
+      blockedByIssues: ['#2377', 'other/infra#9'],
+      body: 'Prerequisite context #100.\nBlocked by: acme/repo#2377 and #2376.',
+    },
+  ];
+  const result = await syncPlanDependencyLinks({
+    ...base,
+    request: github.request,
+    plan,
+    issueNumbers: [70, 71],
+    issueIds: new Map([[70, 70_000], [71, 71_000]]),
+  });
+
+  assert.deepEqual(result?.links, [
+    { issue: 71, blockedBy: 70, status: 'created' },
+    { issue: 71, blockedBy: 2377, status: 'created' },
+    { issue: 71, blockedBy: 9, blockedByRepository: 'other/infra', status: 'created' },
+    { issue: 71, blockedBy: 2376, status: 'created' },
+  ]);
+  const lookedUp = github.calls.filter(call => call.route === ISSUE).map(call => `${call.args.owner}/${call.args.repo}#${call.args.issue_number}`);
+  assert.deepEqual(lookedUp, ['acme/repo#2377', 'other/infra#9', 'acme/repo#2376']);
+});
