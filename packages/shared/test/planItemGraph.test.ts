@@ -189,11 +189,12 @@ test('body declarations consume only affirmed references in scope', () => {
     'No longer blocked by #34.', '## Out of scope', '- Work blocked by #34',
     '### Details', 'Blocked by #34', '## Dependencies',
     '```js', 'blocked_by #34', '```', '~~~', 'blocked_by #34', '~~~',
-    'Blocked by #12 and #13. See #34 for context.',
+    'Not **blocked by:** #34.', '**Blocked by:** #12', '- **Blocked by**: #13 and #14. See #34 for context.',
     'Blocked by https://github.com/other/infra/issues/9',
   ].join('\n');
   assert.deepEqual(extractBodyBlockedByRefs(body, 'acme', 'repo'), [
     { owner: 'acme', repo: 'repo', number: 12 }, { owner: 'acme', repo: 'repo', number: 13 },
+    { owner: 'acme', repo: 'repo', number: 14 },
     { owner: 'other', repo: 'infra', number: 9 },
   ]);
 });

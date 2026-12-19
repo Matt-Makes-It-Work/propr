@@ -109,7 +109,7 @@ test('both official SDK protocol eras execute real draft/revision/publication/ta
           assert.notEqual(result.isError, true, JSON.stringify(result));
           return result.structuredContent as { data: Record<string, any> }; // eslint-disable-line @typescript-eslint/no-explicit-any
         };
-        const args = { repository: 'acme/repo', name: `Reliability ${modern}`, prompt: 'Improve reliability', idempotencyKey: `create-plan-${modern}`, plan: [{ title: 'Handle failures', body: 'Persist results', implementation: 'Use the existing state machine' }] };
+        const args = { repository: 'acme/repo', name: `Reliability ${modern}`, prompt: 'Improve reliability', idempotencyKey: `create-plan-${modern}`, plan: [{ title: 'Handle failures', body: 'Persist results', implementation: 'Use the existing state machine', issueType: 'Feature', blockedByIssues: ['#2377'] }] };
         const create = await call('create_plan', args);
         assert.equal(create.data.state, 'completed');
         const id = create.data.result.planId;
@@ -139,6 +139,9 @@ test('both official SDK protocol eras execute real draft/revision/publication/ta
         assert.equal(updated.data.result.revision, 1);
         const stale = await call('update_plan', { repository: 'acme/repo', planId: id, expectedRevision: 0, name: 'Stale overwrite', idempotencyKey: `stale-plan-${modern}` });
         assert.equal(stale.data.state, 'failed'); assert.equal(stale.data.result.error.code, 'STALE_REVISION');
+        const [stored] = JSON.parse((await db('task_drafts').where({ draft_id: id }).first()).plan_json);
+        assert.equal(stored.issueType, 'Feature');
+        assert.deepEqual(stored.blockedByIssues, ['#2377']);
         const published = await call('publish_plan', { repository: 'acme/repo', planId: id, expectedRevision: 1, idempotencyKey: `publish-plan-${modern}` });
         assert.equal(published.data.state, 'completed');
         assert.equal((await db('task_drafts').where({ draft_id: id }).first()).status, 'executed');

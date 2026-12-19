@@ -469,7 +469,7 @@ export function parseExternalIssueRef(value: unknown, defaultOwner: string, defa
   return null;
 }
 
-const BLOCKER_DECLARATION = /\bblocked[ _-]+by\b\s*:?\s*/gi;
+const BLOCKER_DECLARATION = /(?:\*\*)?\bblocked[ _-]+by\b(?:\*\*)?\s*:?(?:\*\*)?\s*/gi;
 const BLOCKER_REFERENCE = /^(?:https?:\/\/github\.com\/[\w.-]+\/[\w.-]+\/issues\/|(?:[\w.-]+\/[\w.-]+)?#)[1-9]\d*\b/i;
 const LIST_SEPARATOR = /^(?:\s*,\s*(?:and\s+)?|\s+and\s+)/i;
 

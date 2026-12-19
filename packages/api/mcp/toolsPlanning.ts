@@ -38,6 +38,7 @@ function failureStage(step: PublicationStep, stage: McpErrorStage | null): McpEr
 
 export function addPlanningTools(tools: McpTool[], deps: ToolDeps, planner: ReturnType<typeof createPlannerRoutes>): void {
   const planTask = z.object({ id: idSchema.optional(), title: z.string().min(1).max(256), body: textSchema, implementation: textSchema, notes: textSchema.optional(),
+    issueType: idSchema.optional(), blockedByIssues: z.array(idSchema).max(20).optional(),
     dependsOn: z.array(idSchema).max(20).optional().describe('Ids of other items in this plan that must be implemented first.') }).strict();
   const plan = z.array(planTask).min(1).max(50);
   
