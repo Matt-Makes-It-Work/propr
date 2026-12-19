@@ -469,8 +469,9 @@ export function parseExternalIssueRef(value: unknown, defaultOwner: string, defa
   return null;
 }
 
-const BLOCKED_BY_LINE_PATTERN = /\bblocked[\s_-]+by\b[^\n]*/gi;
-const ISSUE_REF_IN_TEXT_PATTERN = /(?:([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+))?#([1-9]\d*)\b/g;
+const BLOCKER_DECLARATION = /\bblocked[ _-]+by\b\s*:?\s*/gi;
+const BLOCKER_REFERENCE = /^(?:https?:\/\/github\.com\/[\w.-]+\/[\w.-]+\/issues\/|(?:[\w.-]+\/[\w.-]+)?#)[1-9]\d*\b/i;
+const LIST_SEPARATOR = /^(?:\s*,\s*(?:and\s+)?|\s+and\s+)/i;
 
 /**
  * Extracts explicit "blocked by ..." cross-batch issue references mentioned in issue body text
@@ -479,13 +480,35 @@ const ISSUE_REF_IN_TEXT_PATTERN = /(?:([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+))?#([1
 export function extractBodyBlockedByRefs(body: unknown, defaultOwner: string, defaultRepo: string): ExternalIssueRef[] {
   if (typeof body !== 'string' || !body.trim()) return [];
   const refs: ExternalIssueRef[] = [];
-  for (const lineMatch of body.matchAll(BLOCKED_BY_LINE_PATTERN)) {
-    for (const refMatch of lineMatch[0].matchAll(ISSUE_REF_IN_TEXT_PATTERN)) {
-      refs.push({
-        owner: refMatch[1] || defaultOwner,
-        repo: refMatch[2] || defaultRepo,
-        number: Number(refMatch[3]),
-      });
+  let fence = '';
+  let excludedDepth = 0;
+  for (const line of body.split(/\r?\n/)) {
+    const marker = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    if (fence) {
+      if (marker && marker[1].startsWith(fence) && !marker[2].trim()) fence = '';
+      continue;
+    }
+    if (marker) {
+      fence = marker[1];
+      continue;
+    }
+    const heading = /^ {0,3}(#{1,6})\s+(.+?)\s*$/.exec(line);
+    if (heading && (!excludedDepth || heading[1].length <= excludedDepth)) {
+      excludedDepth = /^out of scope\s*#*$/i.test(heading[2]) ? heading[1].length : 0;
+    }
+    if (excludedDepth) continue;
+    for (const match of line.matchAll(BLOCKER_DECLARATION)) {
+      if (/\b(?:not|never|no longer|\w+n['’]t)(?:\s+\w+){0,2}\s+$/i.test(line.slice(0, match.index))) continue;
+      let rest = line.slice(match.index + match[0].length);
+      let reference;
+      while ((reference = BLOCKER_REFERENCE.exec(rest))) {
+        const ref = parseExternalIssueRef(reference[0], defaultOwner, defaultRepo);
+        if (ref) refs.push(ref);
+        rest = rest.slice(reference[0].length);
+        const separator = LIST_SEPARATOR.exec(rest);
+        if (!separator) break;
+        rest = rest.slice(separator[0].length);
+      }
     }
   }
   return refs;

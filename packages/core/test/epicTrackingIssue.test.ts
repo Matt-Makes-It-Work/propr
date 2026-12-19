@@ -703,3 +703,16 @@ test('reusing a pre-linked Epic tracking issue attaches missing child sub-issues
         ISSUES.map(issue => ({ owner: 'acme', repo: 'repo', issue_number: 888, sub_issue_id: 5000 + issue })),
     );
 });
+
+test('publication rechecks Epic mode before retrying an untyped tracking issue', async () => {
+    await database('task_drafts').where({ draft_id: PLAN }).update({ context_config: JSON.stringify({ useEpic: true }) });
+    respond = async () => {
+        await database('task_drafts').where({ draft_id: PLAN }).update({
+            context_config: JSON.stringify({ ...await storedContext(), useEpic: false }),
+        });
+        throw httpError(422);
+    };
+    const number = await ensureEpicTrackingIssue({ ...target, publication: true }, { database, request, log, enabled: true });
+    assert.equal(number, null);
+    assert.equal(routes('POST /repos/{owner}/{repo}/issues').length, 1);
+});

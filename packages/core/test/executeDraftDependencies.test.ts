@@ -148,3 +148,15 @@ test('REST publication keeps a failed prerequisite as unresolved on its dependan
   assert.equal(dependant.depends_on_issues, '[{"unresolved":"a"}]');
   assert.equal(independent.depends_on_issues, '[]');
 });
+
+test('publication creates a tracking issue only for Epic batches', async () => {
+  await database('system_configs').insert({ key: 'epic_tracking_issue_enabled', value: 'true' });
+  for (const useEpic of [false, true]) {
+    const draftId = useEpic ? '20000000-0000-4000-8000-000000000007' : '20000000-0000-4000-8000-000000000006';
+    await insertDraft(draftId, [task('First'), task('Second')]);
+    await database('task_drafts').where({ draft_id: draftId }).update({ context_config: JSON.stringify({ useEpic }) });
+    const before = nextIssue;
+    await executeDraft(draftId, 'user-1');
+    assert.equal(nextIssue - before, useEpic ? 3 : 2);
+  }
+});

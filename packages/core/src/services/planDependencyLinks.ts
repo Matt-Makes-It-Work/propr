@@ -277,6 +277,6 @@ export function summarizePlanDependencyLinks(value: unknown): Record<string, unk
     created: count('created'),
     existing: count('existing'),
     failed: result.links.filter(link => link?.status === 'failed')
-      .map(({ issue, blockedBy, error }) => ({ issue, blockedBy, error: error ?? null })),
+      .map(({ issue, blockedBy, blockedByRepository, error }) => ({ issue, blockedBy, ...(blockedByRepository ? { blockedByRepository } : {}), error: error ?? null })),
   };
 }
