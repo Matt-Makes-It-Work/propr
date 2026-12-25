@@ -494,6 +494,12 @@ export async function processWebhookEvent(
 
     // 6. Epic PR handling
     if (eventType === 'pull_request' && isPullRequestEvent(payload)) {
+        if (repository && !payload.pull_request.draft && (payload.action === 'opened' || payload.action === 'ready_for_review')) {
+            const { autoStartUltrafixFromWebhook } = await import('./commentEventHandler.js');
+            const [owner, repo] = repository.split('/');
+            await autoStartUltrafixFromWebhook({ owner, repo, pullRequestNumber: payload.pull_request.number, correlationId, correlatedLogger },
+                () => webhookRedisClient ?? getUltrafixStateRedis());
+        }
         // Epic PR creation and progress, the plan landing, the merge handoff and label cleanup.
         await handleEpicPullRequestEvent(payload, correlationId, correlatedLogger);
         // A new head (or base) may add protected changes after auto-merge was armed.
