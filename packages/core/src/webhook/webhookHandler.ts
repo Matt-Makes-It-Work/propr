@@ -4,7 +4,7 @@ import { isAuthorizedIssueTriggerActor } from '../daemon/issueTriggerAuthorizati
 import { cancelWithdrawnIntent } from '../services/taskIntent.js';
 import { processIssueUpdate } from './issueUpdates.js';
 import { resolveIssueTriggerLabels, shouldRecheckPausedTrigger } from './issueTriggerRestoration.js';
-import { loadPrimaryProcessingLabels } from '../config/configManager.js';
+import { hasValidTriggerLabel, loadPrimaryProcessingLabels } from '../config/configManager.js';
 import logger from '../utils/logger.js';
 import { handlePlanIssueStatusUpdate, handlePlanPRUpdate, handlePlanPRCommentTracking, handlePlanPRCommentActivity, type CommentEventType } from './planIssueTracking.js';
 import { handleCheckRunEvent, handleCheckSuiteEvent, handleStatusEvent, reevaluatePRAutoMerge } from './checkRunHandler.js';
@@ -495,12 +495,15 @@ export async function processWebhookEvent(
 
     // 6. Epic PR handling
     if (eventType === 'pull_request' && isPullRequestEvent(payload)) {
-        if (repository && !payload.pull_request.draft && !isEpicBranch(payload.pull_request.head?.ref) && (payload.action === 'opened' || payload.action === 'ready_for_review')) {
+        if (repository && !payload.pull_request.draft && !isEpicBranch(payload.pull_request.head?.ref)) {
             try {
-                const { autoStartUltrafixFromWebhook } = await import('./commentEventHandler.js');
-                const [owner, repo] = repository.split('/');
-                await autoStartUltrafixFromWebhook({ owner, repo, pullRequestNumber: payload.pull_request.number, correlationId, correlatedLogger },
-                    () => webhookRedisClient ?? getUltrafixStateRedis());
+                if (payload.action === 'opened' || payload.action === 'ready_for_review'
+                    || (payload.action === 'labeled' && payload.label && await hasValidTriggerLabel([payload.label]))) {
+                    const { autoStartUltrafixFromWebhook } = await import('./commentEventHandler.js');
+                    const [owner, repo] = repository.split('/');
+                    await autoStartUltrafixFromWebhook({ owner, repo, pullRequestNumber: payload.pull_request.number, correlationId, correlatedLogger },
+                        () => webhookRedisClient ?? getUltrafixStateRedis());
+                }
             } catch (error) {
                 correlatedLogger.warn({ err: error, repository, pullRequestNumber: payload.pull_request.number }, 'Automatic Ultrafix start failed');
             }

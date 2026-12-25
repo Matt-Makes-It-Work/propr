@@ -5,7 +5,8 @@ import { clearUltrafixStateIfCurrent, invalidateUltrafixAutomaticWork, loadState
 import { enqueueNextStep } from './ultrafixLoopContinuationHelpers.js';
 import type { UltrafixContinuationParams } from './ultrafixLoopContinuation.js';
 
-import { autoOpenMarker } from './ultrafixAutomaticWorkEpoch.js';
+import { publishReviewStatus } from './proprReviewStatus.js';
+import { AUTO_OPEN_MARKER_TTL_SECONDS, autoOpenMarker } from './ultrafixAutomaticWorkEpoch.js';
 
 type StartParams = Pick<UltrafixContinuationParams, 'owner' | 'repo' | 'pullRequestNumber' | 'redisClient' | 'correlatedLogger' | 'correlationId'>;
 
@@ -41,10 +42,15 @@ export async function autoUltrafixOnOpen(params: StartParams, createdByPropr = f
             await enqueueNextStep({ ...params, completedAction: 'review', ultrafixMeta: { mode: 'ultrafix', instructions: '', ...settings } }, 'review', 0, 1);
         } catch (error) {
             if (await clearUltrafixStateIfCurrent(redisClient, { owner, repo, pr }, workEpoch)) {
+                const summary = 'Automatic Ultrafix failed to start. Comment `/ultrafix` to retry.';
+                await Promise.allSettled([
+                    publishReviewStatus({ owner, repo, headSha: data.head.sha, state: 'failure', title: 'Automatic Ultrafix failed to start', summary }),
+                    octokit.request('POST /repos/{owner}/{repo}/issues/{issue_number}/comments', { owner, repo, issue_number: pr, body: summary }),
+                ]);
                 await octokit.request('DELETE /repos/{owner}/{repo}/issues/{issue_number}/labels/{name}', { owner, repo, issue_number: pr, name: 'ultrafix' });
             }
             throw error;
         }
-        await redisClient.set(marker, data.head.sha);
+        await redisClient.set(marker, data.head.sha, 'EX', AUTO_OPEN_MARKER_TTL_SECONDS);
     });
 }

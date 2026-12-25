@@ -4,6 +4,10 @@ import { mock, test } from 'node:test';
 import { createUltrafixRedis } from './fixtures/ultrafixRedisDouble.js';
 import { clearUltrafixStateIfCurrent } from '../src/jobs/ultrafixAutomaticWorkEpoch.js';
 
+const publish = mock.fn(async (_publication: Record<string, unknown>) => {});
+const request = mock.fn(async (_route: string, _params: Record<string, unknown>) => ({ data: pr }));
+const clear = mock.fn(async () => true);
+mock.module('../src/jobs/proprReviewStatus.js', { namedExports: { publishReviewStatus: publish } });
 let enabled = true;
 let managed = true;
 const pr = { state: 'open', draft: false, head: { ref: 'feature', sha: 'abc' }, labels: [] as { name: string }[] };
@@ -13,7 +17,7 @@ let state: object | null = null;
 mock.module('@propr/core', { namedExports: {
     isAutoUltrafixOnOpenEnabledForRepository: () => enabled,
     getConfigStrict: () => false, extractLlmFromLabels: () => null,
-    getAuthenticatedOctokit: () => ({ request: () => ({ data: pr }) }),
+    getAuthenticatedOctokit: () => ({ request }),
     withUltrafixLabelTransition: (_redis: unknown, _identity: unknown, run: () => unknown) => run(),
     isEpicBranch: (ref: string) => ref === 'epic',
     hasValidTriggerLabel: () => managed,
@@ -21,7 +25,7 @@ mock.module('@propr/core', { namedExports: {
     loadUltrafixRatingGoal: () => 8, loadUltrafixValidation: () => 'static',
 } });
 mock.module('../src/jobs/ultrafixOrchestrationService.js', { namedExports: {
-    clearUltrafixStateIfCurrent: mock.fn(), invalidateUltrafixAutomaticWork: () => 2, loadState: () => state, startLoop: start,
+    clearUltrafixStateIfCurrent: clear, invalidateUltrafixAutomaticWork: () => 2, loadState: () => state, startLoop: start,
 } });
 mock.module('../src/jobs/ultrafixLoopContinuationHelpers.js', { namedExports: { enqueueNextStep: enqueue } });
 const { autoUltrafixOnOpen } = await import('../src/jobs/autoUltrafixOnOpen.js');
@@ -56,12 +60,33 @@ test('only eligible managed PRs start a single review with instance settings', a
     assert.equal(await clearUltrafixStateIfCurrent(redis as never, identity, 1, 'stale'), false);
     await autoUltrafixOnOpen(params);
     assert.equal(start.mock.callCount(), 0);
+    const writes = mock.method(redis, 'set');
     pr.head.sha = 'next';
     await autoUltrafixOnOpen(params);
     await autoUltrafixOnOpen(params);
+    assert.deepEqual(writes.mock.calls[0].arguments, ['ultrafix:auto-open:org/repo:12', 'next', 'EX', 90 * 24 * 60 * 60]);
     assert.equal(start.mock.callCount(), 1);
     assert.equal(enqueue.mock.callCount(), 1);
     assert.deepEqual(start.mock.calls[0].arguments.slice(1), [{ owner: 'org', repo: 'repo', pr: 12,
         goal: 8, maxCycles: 4, pauseSeconds: 30, reviewModel: 'reviewer', validation: 'static', reviewPanelSize: 3, workEpoch: 2 }, false]);
     assert.equal(enqueue.mock.calls[0].arguments[1], 'review');
 });
+
+for (const [stage, operation] of [['startup', start], ['enqueue', enqueue]] as const) {
+    test(`${stage} failure clears state, reports the failed head and removes the label`, async () => {
+        pr.head.sha = stage;
+        request.mock.resetCalls();
+        clear.mock.resetCalls();
+        operation.mock.mockImplementationOnce(() => { throw new Error(stage); });
+        publish.mock.mockImplementationOnce(async () => { throw new Error('check unavailable'); });
+        await assert.rejects(autoUltrafixOnOpen(params), new RegExp(stage));
+        assert.equal(clear.mock.callCount(), 1);
+        const publication = publish.mock.calls.at(-1)!.arguments[0];
+        assert.equal(publication.headSha, stage);
+        assert.equal(publication.state, 'failure');
+        const comment = request.mock.calls.find(call => call.arguments[0].endsWith('/comments'));
+        assert.match(String(comment?.arguments[1].body), /failed to start.*\/ultrafix/);
+        assert.equal(request.mock.calls.at(-1)!.arguments[1].name, 'ultrafix');
+        assert.match(request.mock.calls.at(-1)!.arguments[0], /^DELETE /);
+    });
+}

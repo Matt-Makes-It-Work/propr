@@ -152,5 +152,6 @@ test('an Ultrafix review cycle after /scope judges the PR with the acknowledged 
     assert.ok(!followups.includes(UNTRUSTED_REQUEST));
     assert.ok(!prompt.includes(HISTORICAL_SUGGESTION));
     assert.equal((continuations[0] as { currentReviewResultCount: number }).currentReviewResultCount, 2, 'a missing panel seat still counts toward the required roster');
+    assert.equal((continuations[0] as { reviewedHead: string }).reviewedHead, prData.data.head.sha);
     assert.equal(continuations.length, 1, 'the Ultrafix loop continues after the review');
 });

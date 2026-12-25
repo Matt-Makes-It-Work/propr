@@ -1,5 +1,6 @@
 import type { Redis } from 'ioredis';
 
+export const AUTO_OPEN_MARKER_TTL_SECONDS = 90 * 24 * 60 * 60;
 export const ULTRAFIX_DEFERRED_KEY_PREFIX = 'ultrafix:deferred';
 const AUTOMATIC_WORK_EPOCH_KEY_PREFIX = 'ultrafix:automatic-work-epoch';
 const ULTRAFIX_STATE_KEY_PREFIX = 'ultrafix:state';
@@ -55,7 +56,7 @@ local current_epoch = redis.call('GET', KEYS[1]) or '0'
 if current_epoch ~= ARGV[1] then
     return 0
 end
-if ARGV[2] then redis.call('SET', KEYS[3], ARGV[2], 'EX', 90 * 24 * 60 * 60) end
+if ARGV[2] then redis.call('SET', KEYS[3], ARGV[2], 'EX', ${AUTO_OPEN_MARKER_TTL_SECONDS}) end
 redis.call('DEL', KEYS[2])
 return 1
 `;

@@ -73,3 +73,20 @@ test('auto-start failure allows Epic handling and delivery acceptance, and Epic 
     assert.equal(autoStartOnOpen.mock.callCount(), 2);
     assert.equal(epic.mock.callCount(), 3);
 });
+
+test('labeled auto-start uses the newly added label and skips drafts and Epics', async () => {
+    const autoStartOnOpen = mock.fn(async () => {});
+    setUltrafixDeps({ autoStartOnOpen } as never);
+    await initializeWebhookHandler({ ...handlerOptions(), redisClient: {} as never });
+    for (const [name, draft, ref, expected] of [
+        ['propr', false, 'feature', 1], ['llm-coder', false, 'feature', 0],
+        ['ultrafix', false, 'feature', 0], ['other', false, 'feature', 0],
+        ['propr', true, 'feature', 0], ['propr', false, '1-epic-plan-name-abc', 0],
+    ] as const) {
+        autoStartOnOpen.mock.resetCalls();
+        await processWebhookEvent({ action: 'labeled', label: { name }, repository: { full_name: 'owner/allowed' },
+            pull_request: { number: 12, draft, head: { ref }, labels: [{ name: 'propr' }] },
+        }, 'pull_request', 'auto-start-labeled-test');
+        assert.equal(autoStartOnOpen.mock.callCount(), expected, name);
+    }
+});
