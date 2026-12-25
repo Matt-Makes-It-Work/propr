@@ -495,7 +495,10 @@ export async function processWebhookEvent(
 
     // 6. Epic PR handling
     if (eventType === 'pull_request' && isPullRequestEvent(payload)) {
-        if (repository && !payload.pull_request.draft && !isEpicBranch(payload.pull_request.head?.ref)) {
+        const sender = payload.sender?.login;
+        if (repository && !payload.pull_request.draft && !isEpicBranch(payload.pull_request.head?.ref)
+            && sender && isAuthorizedIssueTriggerActor(sender)
+            && !(process.env.GITHUB_USER_BLACKLIST ?? '').split(',').some(login => login.trim().toLowerCase() === sender.toLowerCase())) {
             try {
                 if (payload.action === 'opened' || payload.action === 'ready_for_review'
                     || (payload.action === 'labeled' && payload.label && await hasValidTriggerLabel([payload.label]))) {

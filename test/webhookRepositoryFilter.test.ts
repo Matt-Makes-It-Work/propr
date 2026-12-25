@@ -65,7 +65,7 @@ test('auto-start failure allows Epic handling and delivery acceptance, and Epic 
     await initializeWebhookHandler({ ...handlerOptions(), redisClient: {} as never });
     for (const [action, ref] of [['opened', 'feature'], ['ready_for_review', 'feature'], ['opened', '1-epic-plan-name-abc']]) {
         const result = await processWebhookEvent({
-            action, repository: { full_name: 'owner/allowed' },
+            action, sender: { login: 'propr-dev[bot]' }, repository: { full_name: 'owner/allowed' },
             pull_request: { number: 12, head: { ref }, labels: [] },
         }, 'pull_request', 'auto-start-test');
         assert.equal(result.status, 'accepted');
@@ -84,9 +84,30 @@ test('labeled auto-start uses the newly added label and skips drafts and Epics',
         ['propr', true, 'feature', 0], ['propr', false, '1-epic-plan-name-abc', 0],
     ] as const) {
         autoStartOnOpen.mock.resetCalls();
-        await processWebhookEvent({ action: 'labeled', label: { name }, repository: { full_name: 'owner/allowed' },
+        await processWebhookEvent({ action: 'labeled', sender: { login: 'propr-dev[bot]' }, label: { name }, repository: { full_name: 'owner/allowed' },
             pull_request: { number: 12, draft, head: { ref }, labels: [{ name: 'propr' }] },
         }, 'pull_request', 'auto-start-labeled-test');
         assert.equal(autoStartOnOpen.mock.callCount(), expected, name);
+    }
+});
+
+test('automatic Ultrafix rejects missing and denylisted webhook senders for every trigger', async (t) => {
+    const previous = process.env.GITHUB_USER_BLACKLIST;
+    t.after(() => {
+        if (previous === undefined) delete process.env.GITHUB_USER_BLACKLIST;
+        else process.env.GITHUB_USER_BLACKLIST = previous;
+    });
+    process.env.GITHUB_USER_BLACKLIST = 'other, Blocked';
+    const autoStartOnOpen = mock.fn(async () => {});
+    setUltrafixDeps({ autoStartOnOpen } as never);
+    await initializeWebhookHandler({ ...handlerOptions(), redisClient: {} as never });
+    for (const action of ['opened', 'ready_for_review', 'labeled']) {
+        for (const sender of [undefined, { login: 'blocked' }]) {
+            await processWebhookEvent({
+                action, sender, label: { name: 'propr' }, repository: { full_name: 'owner/allowed' },
+                pull_request: { number: 12, head: { ref: 'feature' }, labels: [{ name: 'propr' }] },
+            }, 'pull_request', 'auto-start-authorization-test');
+            assert.equal(autoStartOnOpen.mock.callCount(), 0, action);
+        }
     }
 });
