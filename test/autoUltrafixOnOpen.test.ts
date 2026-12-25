@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import { mock, test } from 'node:test';
 
+import { createUltrafixRedis } from './fixtures/ultrafixRedisDouble.js';
+import { clearUltrafixStateIfCurrent } from '../src/jobs/ultrafixAutomaticWorkEpoch.js';
+
 let enabled = true;
 let managed = true;
 const pr = { state: 'open', draft: false, head: { ref: 'feature', sha: 'abc' }, labels: [] as { name: string }[] };
@@ -22,7 +25,8 @@ mock.module('../src/jobs/ultrafixOrchestrationService.js', { namedExports: {
 } });
 mock.module('../src/jobs/ultrafixLoopContinuationHelpers.js', { namedExports: { enqueueNextStep: enqueue } });
 const { autoUltrafixOnOpen } = await import('../src/jobs/autoUltrafixOnOpen.js');
-const params = { owner: 'org', repo: 'repo', pullRequestNumber: 12, redisClient: new Map() } as never;
+const redis = createUltrafixRedis();
+const params = { owner: 'org', repo: 'repo', pullRequestNumber: 12, redisClient: redis } as never;
 
 test('only eligible managed PRs start a single review with instance settings', async () => {
     enabled = false;
@@ -45,6 +49,14 @@ test('only eligible managed PRs start a single review with instance settings', a
     for (state of [{ active: true }, { completionStatus: 'succeeded', lastActionHead: 'abc' }]) await autoUltrafixOnOpen(params);
     assert.equal(start.mock.callCount(), 0);
     state = null;
+    const identity = { owner: 'org', repo: 'repo', pr: 12 };
+    await redis.set('ultrafix:state:org:repo:12', '{}');
+    assert.ok(await clearUltrafixStateIfCurrent(redis as never, identity, 0, 'abc'));
+    assert.equal(await redis.get('ultrafix:state:org:repo:12'), null);
+    assert.equal(await clearUltrafixStateIfCurrent(redis as never, identity, 1, 'stale'), false);
+    await autoUltrafixOnOpen(params);
+    assert.equal(start.mock.callCount(), 0);
+    pr.head.sha = 'next';
     await autoUltrafixOnOpen(params);
     await autoUltrafixOnOpen(params);
     assert.equal(start.mock.callCount(), 1);

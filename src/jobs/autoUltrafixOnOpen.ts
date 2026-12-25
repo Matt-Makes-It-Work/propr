@@ -5,6 +5,8 @@ import { clearUltrafixStateIfCurrent, invalidateUltrafixAutomaticWork, loadState
 import { enqueueNextStep } from './ultrafixLoopContinuationHelpers.js';
 import type { UltrafixContinuationParams } from './ultrafixLoopContinuation.js';
 
+import { autoOpenMarker } from './ultrafixAutomaticWorkEpoch.js';
+
 type StartParams = Pick<UltrafixContinuationParams, 'owner' | 'repo' | 'pullRequestNumber' | 'redisClient' | 'correlatedLogger' | 'correlationId'>;
 
 export async function autoUltrafixOnOpen(params: StartParams, createdByPropr = false): Promise<void> {
@@ -16,7 +18,7 @@ export async function autoUltrafixOnOpen(params: StartParams, createdByPropr = f
         if (data.state !== 'open' || data.draft || isEpicBranch(data.head.ref)
             || data.labels.some(label => ['no-auto-ultrafix', 'ultrafix'].includes(label.name.toLowerCase()))) return;
         if (!createdByPropr && !await hasValidTriggerLabel(data.labels)) return;
-        const marker = `ultrafix:auto-open:${owner.toLowerCase()}/${repo.toLowerCase()}:${pr}`;
+        const marker = autoOpenMarker(owner, repo, pr);
         if (await redisClient.get(marker) === data.head.sha) return;
         const previous = await loadState(redisClient, owner, repo, pr);
         if (previous?.active || (previous?.completionStatus && (!previous.lastActionHead || previous.lastActionHead === data.head.sha))) return;
