@@ -350,7 +350,7 @@ test('subsequent reservation and admission recheck authoritative handoff marker'
 const fixtureContainerId = 'a'.repeat(64);
 
 async function localRuntimeFixture(lifecycle: IssueExecutionLifecycle, id: string, worktree: string,
-    behavior: 'normal' | 'remaining' | 'daemon-changed' | 'query-error' | 'legacy' | 'remote' | 'wrong-created-id' | 'missing-bind' | 'wrong-bind' | 'multiple-binds' | 'readonly-bind' | 'wrong-destination' | 'context-changed' | 'unexpected-context') {
+    behavior: 'normal' | 'remaining' | 'daemon-changed' | 'query-error' | 'legacy' | 'remote' | 'wrong-created-id' | 'missing-bind' | 'wrong-bind' | 'multiple-binds' | 'readonly-bind' | 'wrong-destination' | 'context-changed' | 'unexpected-context' | 'child-alias' | 'parent-alias' | 'readonly-parent-alias' | 'missing-source') {
     const socket = path.join(dir, `socket-${id}`);
     const state = path.join(dir, `docker-state-${id}`);
     const daemon = path.join(dir, `docker-daemon-${id}`);
@@ -399,6 +399,15 @@ else if (a[0] === 'create' && !pinned) {
   if (mode === 'wrong-destination') main.Destination += '-other';
   if (mode === 'readonly-bind') main.RW = false;
   if (mode === 'multiple-binds') mounts.push({ ...main, Destination: workspace + '-other' });
+  if (['child-alias', 'parent-alias', 'readonly-parent-alias', 'missing-source'].includes(mode)) {
+    const path = require('node:path');
+    const alias = mountsFile + '-source';
+    if (mode === 'child-alias') {
+      const child = path.join(main.Source, 'fixture-child');
+      fs.mkdirSync(child); fs.symlinkSync(child, alias);
+    } else if (mode !== 'missing-source') fs.symlinkSync(path.dirname(main.Source), alias);
+    mounts.push({ Type: 'bind', Source: alias, Destination: '/fixture-extra-source', RW: mode !== 'readonly-parent-alias' });
+  }
   fs.writeFileSync(mountsFile, JSON.stringify(mounts));
   fs.writeFileSync(state, 'created'); console.log(id);
 }
@@ -506,7 +515,7 @@ test('actual staged processor records exact local Docker observation only after 
     assert.equal(stored.coverage, 'unknown');
 });
 
-for (const [index, behavior] of (['remaining', 'daemon-changed', 'query-error', 'legacy', 'remote', 'wrong-created-id', 'missing-bind', 'wrong-bind', 'multiple-binds', 'readonly-bind', 'wrong-destination', 'context-changed', 'unexpected-context'] as const).entries()) {
+for (const [index, behavior] of (['remaining', 'daemon-changed', 'query-error', 'legacy', 'remote', 'wrong-created-id', 'missing-bind', 'wrong-bind', 'multiple-binds', 'readonly-bind', 'wrong-destination', 'context-changed', 'unexpected-context', 'child-alias', 'parent-alias', 'readonly-parent-alias', 'missing-source'] as const).entries()) {
     test(`staged local observation refuses ${behavior}; legacy terminal success does not retire pin`, async () => {
         const n = 241 + index; const job = await child(n);
         let authority: DurableIssueWorktreeAuthority | undefined;

@@ -30,26 +30,84 @@ function bindMatches(mount: InspectedMount, source: string, destination: string,
     return mount.Type === 'bind' && mount.Source === source && mount.Destination === destination && mount.RW === writable;
 }
 
+interface LocalSourceIdentity { key: string; directory: boolean }
+
+/** Inspect path metadata only, in the worker's visible local filesystem. A
+ * source that is missing, inaccessible, or a symlink (including in a parent
+ * component) is not sufficient evidence for this optional observation. */
+async function canonicalLocalSource(source: string): Promise<LocalSourceIdentity | null> {
+    if (await fs.realpath(source) !== source) return null;
+    const stat = await fs.lstat(source, { bigint: true });
+    if (stat.isSymbolicLink() || await fs.realpath(source) !== source) return null;
+    return { key: `${stat.dev}:${stat.ino}`, directory: stat.isDirectory() };
+}
+
+/** Capture the identities of the checkout and its canonical ancestors, plus
+ * its Git metadata entry when present. A second spelling of one of these
+ * objects cannot qualify as an unrelated bind, even without a symlink. */
+async function protectedCheckoutSources(source: string, checkout: LocalSourceIdentity): Promise<Map<string, string> | null> {
+    const identities = new Map<string, string>();
+    for (let ancestor = source; ; ancestor = path.posix.dirname(ancestor)) {
+        const identity = await canonicalLocalSource(ancestor);
+        if (!identity?.directory || (ancestor === source && identity.key !== checkout.key) || identities.has(identity.key)) return null;
+        identities.set(identity.key, ancestor);
+        if (ancestor === '/') break;
+    }
+    const gitSource = path.posix.join(source, '.git');
+    const gitExists = await fs.lstat(gitSource).then(() => true, error => {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+        throw error;
+    });
+    if (gitExists) {
+        const identity = await canonicalLocalSource(gitSource);
+        if (!identity || identities.has(identity.key)) return null;
+        identities.set(identity.key, gitSource);
+    }
+    return identities;
+}
+
+/** Resolve any bind source before classifying it. Only the exact primary and
+ * Git overlay mounts bypass the ordinary overlap checks below. */
+async function classifyLocalMount(mount: InspectedMount, expected: StagedCheckoutMount, checkout: LocalSourceIdentity,
+    protectedSources: ReadonlyMap<string, string>): Promise<'checkout' | 'git' | 'other' | null> {
+    if (mount.Type !== 'bind') return 'other';
+    const source = mount.Source;
+    if (!source) return null;
+    const identity = await canonicalLocalSource(source);
+    if (!identity) return null;
+    const protectedPath = protectedSources.get(identity.key);
+    if (protectedPath !== undefined && protectedPath !== source) return null;
+    if (bindMatches(mount, expected.source, expected.destination, true)) {
+        return identity.key === checkout.key && identity.directory ? 'checkout' : null;
+    }
+    const gitSource = path.posix.join(expected.source, '.git');
+    if (bindMatches(mount, gitSource, path.posix.join(expected.destination, '.git'), false)) {
+        return protectedPath === gitSource ? 'git' : null;
+    }
+    // A read-only ancestor is allowed only at its proven canonical identity,
+    // not if its path was replaced during the check.
+    if (within(source, expected.source) && protectedPath !== source) return null;
+    return 'other';
+}
+
 /**
  * The actual created container must have exactly the declared writable checkout
  * bind. Worker-owned Git's exact read-only .git overlay is allowed, as is a
- * separate read-only parent-source mount; neither substitutes for the checkout.
- * Additional bind aliases, writable parent sources or overlapping destinations
- * are ambiguous and cannot support this narrow observation.
+ * separate canonical read-only parent-source mount; neither substitutes for
+ * the checkout. Refuse ambiguous aliases and unknown bind sources rather than
+ * infer overlap from only the lexical paths returned by Docker.
  */
-function exactCheckoutMounts(raw: unknown, expected: StagedCheckoutMount): boolean {
+async function exactCheckoutMounts(raw: unknown, expected: StagedCheckoutMount, checkout: LocalSourceIdentity): Promise<boolean> {
     if (!Array.isArray(raw) || !raw.every(validInspectedMount)) return false;
+    const protectedSources = await protectedCheckoutSources(expected.source, checkout);
+    if (!protectedSources) return false;
     let checkoutCount = 0, gitOverlayCount = 0;
     for (const mount of raw as InspectedMount[]) {
+        const classified = await classifyLocalMount(mount, expected, checkout, protectedSources);
+        if (!classified) return false;
+        if (classified === 'checkout') { checkoutCount++; continue; }
+        if (classified === 'git') { gitOverlayCount++; continue; }
         const { Type, Source, Destination, RW } = mount;
-        if (bindMatches(mount, expected.source, expected.destination, true)) {
-            checkoutCount++;
-            continue;
-        }
-        if (bindMatches(mount, path.posix.join(expected.source, '.git'), path.posix.join(expected.destination, '.git'), false)) {
-            gitOverlayCount++;
-            continue;
-        }
         if (within(expected.destination, Destination) || within(Destination, expected.destination)) return false;
         if (Source && canonicalPosixPath(Source)) {
             if (within(expected.source, Source) || within(Source, expected.source) && (Type !== 'bind' || RW)) return false;
@@ -70,7 +128,10 @@ export async function localDockerStopProbe(launch: StagedLocalDockerLaunch, expe
         { env: client, cwd, timeout: 10_000, maxBuffer: 1024 * 1024 })).stdout.trim();
     try {
         if (!canonicalPosixPath(checkoutMount.source) || !canonicalPosixPath(checkoutMount.destination)
-            || checkoutMount.source === '/' || checkoutMount.destination === '/' || await fs.realpath(checkoutMount.source) !== checkoutMount.source) return null;
+            || checkoutMount.source === '/' || checkoutMount.destination === '/') return null;
+        const checkoutBefore = await canonicalLocalSource(checkoutMount.source);
+        if (!checkoutBefore?.directory) return null;
+        const sameCheckout = async () => (await canonicalLocalSource(checkoutMount.source))?.key === checkoutBefore.key;
         if (environment.DOCKER_CONTEXT && (environment.DOCKER_CONTEXT !== 'default' || environment.DOCKER_HOST)) return null;
         if (environment.DOCKER_TLS_VERIFY || environment.DOCKER_CERT_PATH) return null;
         if (await call(['context', 'show']) !== 'default') return null;
@@ -105,7 +166,7 @@ export async function localDockerStopProbe(launch: StagedLocalDockerLaunch, expe
                     const value = await pinned(['inspect', '--type', 'container', '--format', '{{.Id}} {{.State.Status}}\n{{json .Mounts}}', id]);
                     const separator = value.indexOf('\n');
                     if (separator < 0 || value.slice(0, separator) !== `${id} created`
-                        || !exactCheckoutMounts(JSON.parse(value.slice(separator + 1)), checkoutMount) || !await sameDaemon()) return false;
+                        || !await exactCheckoutMounts(JSON.parse(value.slice(separator + 1)), checkoutMount, checkoutBefore) || !await sameDaemon() || !await sameCheckout()) return false;
                     createdId = id;
                     return true;
                 } catch { return false; }
@@ -115,7 +176,7 @@ export async function localDockerStopProbe(launch: StagedLocalDockerLaunch, expe
                     if (createdId !== id || !await sameDaemon()) return null;
                     // A successful exact inventory query after admission.finish,
                     // not a missing-name/inspect error, proves the known ID absent.
-                    if (await pinned(['ps', '-aq', '--no-trunc', '--filter', `id=${id}`]) !== '' || !await sameDaemon()) return null;
+                    if (await pinned(['ps', '-aq', '--no-trunc', '--filter', `id=${id}`]) !== '' || !await sameDaemon() || !await sameCheckout()) return null;
                     const observation = Object.freeze({ daemonId, containerId: id, checkoutMount, socketIdentity: createHash('sha256').update('propr:local-worktree-socket:v1\0').update(socketBefore).digest('hex') });
                     const proof = Object.freeze({}) as LocalDockerStopProof;
                     proofs.set(proof, Object.freeze({ launch, observation }));
