@@ -86,6 +86,20 @@ function cgroupCorroborates(cgroup: ReturnType<typeof dockerCgroupIds>, workerId
     return cgroup.ids.size === 0 ? cgroup.rootOnly : cgroup.ids.size === 1 && cgroup.ids.has(workerId);
 }
 
+/** A second bind of the same backing filesystem subtree can be reported
+ * by Docker under an unrelated source spelling. The worker's kernel mount
+ * roots reveal that alias even when its destination is outside storageRoot.
+ * The unique ordinary namespace root (target and root both '/') is not a
+ * competing bind; other mounts with overlapping same-device roots are. */
+function exclusiveKernelStorageMount(mounts: MountInfo[], storage: MountInfo): boolean {
+    const namespaceRoots = mounts.filter(mount => mount.target === '/');
+    if (namespaceRoots.length !== 1) return false;
+    const [namespaceRoot] = namespaceRoots;
+    return !mounts.some(mount => mount !== storage && mount.device === storage.device
+        && !(mount === namespaceRoot && mount.root === '/')
+        && (within(storage.root, mount.root) || within(mount.root, storage.root)));
+}
+
 function kernelStorage(evidence: WorkerKernelEvidence, storageRoot: string, socket: SocketEvidence): KernelStorage | null {
     try {
         const mounts = parseMountInfo(evidence.mountinfo);
@@ -98,6 +112,7 @@ function kernelStorage(evidence: WorkerKernelEvidence, storageRoot: string, sock
         const roots = mounts.filter(mount => within(storageRoot, mount.target));
         if (roots.length !== 1 || roots[0].target !== storageRoot || roots[0].root !== storageRoot || !roots[0].writable) return null;
         const mount = roots[0];
+        if (!exclusiveKernelStorageMount(mounts, mount)) return null;
         const socketMounts = mounts.filter(entry => entry.target === socket.client || entry.target === socket.canonical);
         if (socketMounts.length !== 1) return null;
         const [socketMount] = socketMounts;

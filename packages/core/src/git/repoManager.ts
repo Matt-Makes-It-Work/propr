@@ -1,6 +1,7 @@
-import { ensureCommitHistory, fetchWithObjectRecovery, GIT_SHALLOW_CLONE_DEPTH, RepositoryRepairRequiredError } from './objectRecovery.js';
+import { fetchWithObjectRecovery, GIT_SHALLOW_CLONE_DEPTH, RepositoryRepairRequiredError } from './objectRecovery.js';
 import { RepositoryPreparationBusyError, withRepositoryPreparation } from './repositoryPreparation.js';
 import { repositoryStorageLifecycle } from '../storage/lifecycle.js';
+import { assertCloneDestinationAbsent, reserveCloneDestination } from './cloneDestination.js';
 import { registerRepositoryCache } from '../storage/registry.js';
 import { SimpleGit } from 'simple-git';
 import type { Knex } from 'knex';
@@ -26,9 +27,11 @@ import {
 import { configureGitRemoteAuthentication, configureGitAuthentication, setupAuthenticatedRemote, ensureBranchAndPush, pushBranch, redactAuthenticatedGitUrl } from './repoBranching.js';
 import { commitChanges } from './commitOperations.js';
 import { detectDefaultBranch, getRepoConfigKey, listRepositoryBranchConfigurations } from './branchConfig.js';
-import { ensureSeedCommitIfEmpty } from './seedCommit.js';
-import { fetchLatestChanges, FetchLatestChangesOptions, FetchLatestChangesResult } from './fetchOperations.js';
+import { ensureSeedCommitIfEmpty, listRemoteRefs } from './seedCommit.js';
+import { fetchDefaultAfterMissingConfiguredBranch, fetchLatestChanges, FetchLatestChangesOptions, FetchLatestChangesResult } from './fetchOperations.js';
 import { createHooklessGit } from './hooklessGit.js';
+import { fetchReusableBranch, resolveIssueStartPoint } from './issueWorktreeStartPoint.js';
+import { checkoutFetchedDefault, checkoutRequestedBranch } from './requestedBranchCheckout.js';
 export { cleanupClosedPullRequestBranch } from './closedPullRequestBranch.js';
 import { GitLockRetryOptions, isGitLockContentionError, withGitLockRetry } from './configLock.js';
 import {
@@ -129,10 +132,16 @@ async function updateExistingRepo({ localRepoPath, opts }: UpdateExistingRepoPar
             if (!await git.checkIsRepo()) throw new Error('Directory exists but is not a valid git repository');
             await configureGcWorktreePrune(git);
             await setupAuthenticatedRemote(git, repoUrl, authToken, lockRetry);
-            await fetchWithObjectRecovery(git, () => withGitLockRetry('fetching origin', () => git.fetch(['origin', '--prune']), lockRetry),
-                baseBranch === 'HEAD' ? undefined : baseBranch, authToken);
+            let advertisedDefault: string | undefined;
+            try {
+                await fetchWithObjectRecovery(git, () => withGitLockRetry('fetching origin', () => git.fetch(['origin', '--prune']), lockRetry),
+                    baseBranch === 'HEAD' ? undefined : baseBranch, authToken);
+            } catch (error) {
+                if (baseBranch && baseBranch !== 'HEAD') throw error;
+                advertisedDefault = await withGitLockRetry('fetching advertised default', () => fetchDefaultAfterMissingConfiguredBranch(git, error, authToken), lockRetry);
+            }
             refreshed = true;
-            await finishExistingRepoRefresh(git, { localRepoPath, opts });
+            await finishExistingRepoRefresh(git, { localRepoPath, opts }, advertisedDefault);
         });
     } catch (gitError) {
         if (refreshed || gitError instanceof RepositoryRepairRequiredError || gitError instanceof RepositoryPreparationBusyError) throw gitError;
@@ -153,7 +162,7 @@ async function updateExistingRepo({ localRepoPath, opts }: UpdateExistingRepoPar
     }
 }
 
-async function finishExistingRepoRefresh(git: SimpleGit, { localRepoPath, opts }: UpdateExistingRepoParams): Promise<void> {
+async function finishExistingRepoRefresh(git: SimpleGit, { localRepoPath, opts }: UpdateExistingRepoParams, advertisedDefault?: string): Promise<void> {
     const { repoUrl, owner, repoName, authToken, baseBranch } = opts;
     // Treat 'HEAD' as unspecified - use default branch detection
     const effectiveBranch = baseBranch && baseBranch !== 'HEAD' ? baseBranch : undefined;
@@ -161,11 +170,14 @@ async function finishExistingRepoRefresh(git: SimpleGit, { localRepoPath, opts }
     const wasEmpty = await ensureSeedCommitIfEmpty(git, { localRepoPath, owner, repoName, defaultBranch: targetBranch, authToken, repoUrl });
 
     if (!wasEmpty) {
-        if (!effectiveBranch) targetBranch = await detectDefaultBranch(git, owner, repoName);
+        if (!effectiveBranch) targetBranch = advertisedDefault ?? await detectDefaultBranch(git, owner, repoName);
         try {
-            await git.checkout(targetBranch);
+            if (effectiveBranch) await checkoutRequestedBranch(git, effectiveBranch);
+            else if (advertisedDefault) await checkoutFetchedDefault(git, advertisedDefault);
+            else await git.checkout([targetBranch, '--']);
             logger.info({ repo: `${owner}/${repoName}`, branch: targetBranch, isBaseBranch: !!baseBranch }, 'Checked out target branch');
         } catch (checkoutError) {
+            if (effectiveBranch || advertisedDefault) throw checkoutError;
             logger.warn({ repo: `${owner}/${repoName}`, branch: targetBranch, error: (checkoutError as Error).message }, 'Failed to checkout target branch');
         }
     }
@@ -176,32 +188,45 @@ async function cloneNewRepo({ localRepoPath, opts }: UpdateExistingRepoParams): 
     const { repoUrl, owner, repoName, authToken, baseBranch } = opts;
     logger.info({ repo: `${owner}/${repoName}`, path: localRepoPath }, 'Cloning repository...');
 
-    if (await fs.pathExists(localRepoPath)) {
-        throw new Error('Existing repository directory has uncertain ownership; retained for recovery');
-    }
-    await fs.ensureDir(localRepoPath);
+    await assertCloneDestinationAbsent(localRepoPath);
+    await fs.ensureDir(path.dirname(localRepoPath));
 
     const cloneOptions: string[] = [];
     if (GIT_SHALLOW_CLONE_DEPTH) cloneOptions.push(`--depth=${GIT_SHALLOW_CLONE_DEPTH}`);
-    // Skip --branch flag when baseBranch is 'HEAD' since it's not a valid branch name
-    // and git will use the remote's default branch automatically
-    if (baseBranch && baseBranch !== 'HEAD') cloneOptions.push(`--branch=${baseBranch}`);
+    const effectiveBranch = baseBranch && baseBranch !== 'HEAD' ? baseBranch : undefined;
+    // --branch cannot work on a genuinely empty remote. A failed remote probe
+    // is not evidence of emptiness, and tags count as existing refs as well.
+    if (effectiveBranch) {
+        const refs = await listRemoteRefs(repoUrl, authToken);
+        if (refs.size) {
+            if (!refs.has(`refs/heads/${effectiveBranch}`)) throw new Error(`Remote branch ${effectiveBranch} not found in upstream origin`);
+            cloneOptions.push(`--branch=${effectiveBranch}`);
+        }
+    }
 
     const cloneGit = createHooklessGit();
     configureGitAuthentication(cloneGit, authToken);
+    // The exclusive mkdir is the ownership decision, not an earlier lstat.
+    const cleanupFailedClone = await reserveCloneDestination(localRepoPath);
     try {
         await cloneGit.clone(repoUrl, localRepoPath, cloneOptions);
     } catch (error) {
+        await cleanupFailedClone();
         throw new Error(redactAuthenticatedGitUrl((error as Error).message));
     }
 
     const repoGit: SimpleGit = createHooklessGit(localRepoPath);
     configureGitAuthentication(repoGit, authToken);
-    await configureGcWorktreePrune(repoGit);
+    await withRepositoryPreparation(repoGit, () => finishNewRepoClone(repoGit, { localRepoPath, opts }));
+}
 
-    // Treat 'HEAD' as unspecified - use default branch detection
+async function finishNewRepoClone(repoGit: SimpleGit, { localRepoPath, opts }: UpdateExistingRepoParams): Promise<void> {
+    const { repoUrl, owner, repoName, authToken, baseBranch } = opts;
+    await configureGcWorktreePrune(repoGit);
     const effectiveBranch = baseBranch && baseBranch !== 'HEAD' ? baseBranch : undefined;
     let targetBranch = effectiveBranch || 'main';
+    // Recheck local and remote refs under the preparation gate: the remote may
+    // have acquired history since the earlier clone-options probe.
     const wasEmpty = await ensureSeedCommitIfEmpty(repoGit, { localRepoPath, owner, repoName, defaultBranch: targetBranch, authToken, repoUrl });
 
     if (!wasEmpty) {
@@ -212,9 +237,13 @@ async function cloneNewRepo({ localRepoPath, opts }: UpdateExistingRepoParams): 
         }
         if (!effectiveBranch) targetBranch = await detectDefaultBranch(repoGit, owner, repoName);
         try {
-            await repoGit.checkout(targetBranch);
+            if (effectiveBranch) await checkoutRequestedBranch(repoGit, effectiveBranch);
+            else await repoGit.checkout([targetBranch, '--']);
             logger.info({ repo: `${owner}/${repoName}`, branch: targetBranch, isBaseBranch: !!effectiveBranch }, 'Checked out target branch after clone');
         } catch (checkoutError) {
+            // An empty-remote probe may have raced an initial push. Do not
+            // silently return a checkout on the wrong explicit base branch.
+            if (effectiveBranch) throw checkoutError;
             logger.warn({ repo: `${owner}/${repoName}`, branch: targetBranch, error: (checkoutError as Error).message }, 'Failed to checkout target branch after clone');
         }
     }
@@ -270,65 +299,6 @@ export interface WorktreeResult {
 }
 
 export type WorktreeInfo = WorktreeResult;
-
-/**
- * Hooks, instructions and validation were read from `startRevision`. Starting anywhere
- * else would apply that policy to code it was not read from, so a base that moved away
- * from it (force-push, a branch that appeared after the policy fell back to the default
- * branch) stops preparation; a retry reads the policy again from the current base.
- */
-async function resolveIssueStartPoint(
-    git: SimpleGit, issueId: number | string, baseBranch: string, startRevision: CreateWorktreeOptions['startRevision'],
-): Promise<string> {
-    const branchHead = `origin/${baseBranch}`;
-    if (!startRevision) return branchHead;
-    const unusable = (reason: string) => new Error(`Cannot start issue ${issueId} from repository workflow revision ${startRevision.revision} `
-        + `(read from '${startRevision.branch}'): ${reason}. The base branch changed after the workflow policy was read.`);
-    if (startRevision.branch !== baseBranch) throw unusable(`the worktree base branch is '${baseBranch}'`);
-    if (!/^[0-9a-f]{40,64}$/i.test(startRevision.revision)) throw unusable('it is not a commit id');
-    // `merge-base --is-ancestor` reports "no" only through its exit code, which
-    // simple-git does not reject without stderr; compare the merge base instead.
-    let onBranch = false;
-    try {
-        // Pin the fetched head without walking it: the policy commit is the one
-        // checked out, and its closure is verified before the branch is created.
-        const fetched = (await git.raw(['rev-parse', '--verify', '--end-of-options', branchHead])).trim();
-        const provesAncestry = async () => {
-            const commit = (await git.revparse([`${startRevision.revision}^{commit}`])).trim();
-            return (await git.raw(['merge-base', commit, fetched])).trim() === commit;
-        };
-        try {
-            onBranch = await provesAncestry();
-        } catch (error) {
-            // Only commits missing from the branch history prevent the proof.
-            if (!await ensureCommitHistory(git, fetched, `refs/remotes/${branchHead}`)) throw error;
-            onBranch = await provesAncestry();
-        }
-    } catch (error) {
-        if (error instanceof RepositoryRepairRequiredError) throw error;
-        logger.warn({ baseBranch, startRevision: startRevision.revision, error: (error as Error).message }, 'Requested start revision could not be resolved');
-    }
-    if (!onBranch) throw unusable(`it is not on the fetched '${baseBranch}' branch`);
-    return startRevision.revision;
-}
-
-/**
- * Fetches a previously pushed work branch so a replacement attempt continues it.
- * Returns its remote-tracking start point, or null when it cannot be used.
- */
-async function fetchReusableBranch(git: SimpleGit, branch: string): Promise<string | null> {
-    try {
-        await git.raw(['check-ref-format', '--branch', branch]);
-        await configureGitRemoteAuthentication(git);
-        await fetchWithObjectRecovery(git, () => git.raw(['fetch', 'origin', `+refs/heads/${branch}:refs/remotes/origin/${branch}`]), branch);
-        logger.info({ branch }, 'Continuing the pushed work branch of the replaced attempt');
-        return `origin/${branch}`;
-    } catch (error) {
-        if (error instanceof RepositoryRepairRequiredError) throw error;
-        logger.warn({ branch, error: (error as Error).message }, 'Pushed work branch of the replaced attempt is unavailable; starting a fresh branch');
-        return null;
-    }
-}
 
 interface IssueWorktreePlan {
     branchName: string;
