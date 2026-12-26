@@ -76,6 +76,14 @@ export async function isAutoCiFollowupEnabledForRepository(
     return isRepositoryOptionEnabled({ owner, repo, option: 'autoFollowupOnFailedCi', description: 'automatic CI follow-up' }, loadConfiguredRepos);
 }
 
+export async function isAutoUltrafixOnOpenEnabledForRepository(
+    owner: string,
+    repo: string,
+    loadConfiguredRepos: typeof loadMonitoredReposRaw = loadMonitoredReposRaw,
+): Promise<boolean> {
+    return isRepositoryOptionEnabled({ owner, repo, option: 'autoUltrafixOnOpen', description: 'automatic Ultrafix' }, loadConfiguredRepos);
+}
+
 /**
  * Returns whether obsolete pull request validation may be cancelled while a
  * follow-up implementation runs for a repository. Defaults to disabled so CI
@@ -205,7 +213,7 @@ async function isRepositoryOptionEnabled(
     params: {
         owner: string;
         repo: string;
-        option: 'autoFollowupOnFailedCi' | 'cancelCiDuringFollowup';
+        option: 'autoUltrafixOnOpen' | 'autoFollowupOnFailedCi' | 'cancelCiDuringFollowup';
         description: string;
     },
     loadConfiguredRepos: typeof loadMonitoredReposRaw,
@@ -222,6 +230,7 @@ async function isRepositoryOptionEnabled(
         // synchronized on subsequent writes.
         return configuredRepos.some(candidate =>
             candidate.name.trim().toLowerCase() === repository
+            && (option !== 'autoUltrafixOnOpen' || candidate.enabled !== false)
             && candidate[option] === true
         );
     } catch (error) {

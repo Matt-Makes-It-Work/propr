@@ -387,7 +387,7 @@ export async function continueUltrafixLoop(
 
     // 2. Record the completed action
     let updatedState = await recordAction(redisClient, {
-        owner, repo, pr: pullRequestNumber, action: completedAction, workEpoch, publishedFixCommit: params.publishedFixCommit,
+        owner, repo, pr: pullRequestNumber, action: completedAction, workEpoch, reviewedHead: params.reviewedHead, publishedFixCommit: params.publishedFixCommit,
         // Only a fix settles selected findings and only a validation declines open ones; a review ignores them.
         declinedFindings: params.declinedFindings,
         unresolvedFindings: params.unresolvedFindings,
