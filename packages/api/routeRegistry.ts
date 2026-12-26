@@ -1,3 +1,4 @@
+import { repositoryImageSourceRouteEntries } from './repositoryImageSourceRouteRegistry.js';
 import type { createAgentExecutionCapabilityRoutes } from './routes/agentExecutionCapabilityRoutes.js';
 import type { Express, RequestHandler } from 'express';
 import type * as routes from './routes/index.js';
@@ -150,6 +151,7 @@ export function createManagementRouteEntries({
     ['get', '/api/admin/mcp/logs', requireManageSettings, adminMcpRoutes.getLogs],
     ['get', '/api/admin/mcp/logs/stats', requireManageSettings, adminMcpRoutes.getLogStats],
 
+    ...repositoryImageSourceRouteEntries(agentRuntimeRoutes, operatorRateLimiter),
     ['get', '/api/agent-runtime/packages', requireManageRuntime, agentRuntimeRoutes.getRuntimePackages],
     ['get', '/api/agent-runtime/packages/search', requireManageRuntime, agentRuntimeRoutes.searchRuntimePackages],
     ['post', '/api/agent-runtime/packages/validate', requireManageRuntime, agentRuntimeRoutes.validateRuntimePackages],
@@ -285,7 +287,7 @@ export function createOperationalRouteEntries(deps: OperationalRouteDeps): Route
     // Deprecated compatibility alias.
     ['post', '/api/agent-runs/:runId/reject', automationDefinitionRoutes.rejectRun],
     ['get', '/api/status', statusRoutes.getStatus],
-    ['get', '/api/tasks', taskRoutes.getTasks],
+    ['get', '/api/tasks', taskRoutes.getTasks], ['get', '/api/tasks/feed-state', taskRoutes.getFeedStates],
     ['get', '/api/tasks/revert-preview', taskRoutes.getRevertPreview],
     ['post', '/api/tasks/revert', taskRoutes.revertChanges],
     ['post', '/api/tasks/:taskId/followup', taskRoutes.postFollowup],

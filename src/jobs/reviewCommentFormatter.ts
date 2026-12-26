@@ -1,3 +1,4 @@
+import { isSyntheticPoolFailureMessage } from '@propr/core/usage-limits';
 import type { OmittedCoverage } from './epicCoverageOmissions.js';
 /**
  * Review comment formatter helpers.
@@ -12,7 +13,7 @@ import type { OmittedCoverage } from './epicCoverageOmissions.js';
  */
 
 import { getModelName, type AnalysisResult } from '@propr/core';
-import { readDotReviewExecution } from '@propr/shared';
+import { githubTaskNavigation, readDotReviewExecution } from '@propr/shared';
 import { CLAUDE_LOGIN_EXPIRED_FAILURE_SENTENCE, DOT_REVIEW_UNCLAIMED_MESSAGE, formatFixCommand, isClaudeLoginExpiredFailure } from '@propr/shared';
 import { stripUpstreamPageTitles } from './upstreamPageTitle.js';
 import type { ReviewAssignment } from './prReviewRunner.js';
@@ -197,6 +198,13 @@ function formatReviewModelDetails(requested: string, result: AnalysisResult): st
     return `* **Requested model:** ${modelDisplayName}\n* **Worker-reported model:** ${model}\n* **Reasoning effort:** ${reasoningEffort ?? 'Not reported'}\n`;
 }
 
+/** Keep the review title at byte 0 for the structured review parser. The
+ * badge is directly below it; the text fallback stays in Review Details. */
+function reviewNavigation(taskUrl: string | undefined): { header: string; details: string } {
+    const navigation = githubTaskNavigation(taskUrl, 'View Task', 'review');
+    return navigation ? { header: `${navigation.badge}\n\n`, details: `\n${navigation.text}` } : { header: '', details: '' };
+}
+
 export function buildReviewComment(
     assignment: ReviewAssignment,
     analysisResult: AnalysisResult,
@@ -236,7 +244,8 @@ export function buildReviewComment(
         firstSuggestionNumber: options.firstSuggestionNumber,
         changedFilePaths: options.changedFilePaths,
     });
-    let comment = `## 🔍 AI Code Review — ${label}\n\n`;
+    const navigation = reviewNavigation(taskUrl);
+    let comment = `## 🔍 AI Code Review — ${label}\n\n${navigation.header}`;
     comment += publicResponse ?? `⚠️ **Review output was invalid.** ${describeInvalidReviewOutput(sanitizedResponse)}`;
 
     // --- Review Details ---
@@ -263,9 +272,7 @@ export function buildReviewComment(
     if (options.repositoryAccess) {
         comment += `* **Repository access:** ${describeRepositoryAccess(options.repositoryAccess)}\n`;
     }
-    if (taskUrl) {
-        comment += `\n[View Task](${taskUrl})`;
-    }
+    comment += navigation.details;
     comment += coverageLimitations(options.subReviewCoverage);
     if (omittedDiffFiles.length > 0) {
         comment += formatOmittedDiffFilesForComment(omittedDiffFiles, omissionReasons);
@@ -419,6 +426,7 @@ export function reviewFailureDetail(errorMessage: string | undefined): string | 
     const text = errorMessage?.slice(0, 2000).trim();
     if (!text || /^unknown error\.?$/i.test(text)) return undefined;
     if (text === DOT_REVIEW_UNCLAIMED_MESSAGE) return DOT_REVIEW_UNCLAIMED_MESSAGE;
+    if (isSyntheticPoolFailureMessage(text)) return 'The configured agent pool is unavailable; see individual member failures in task logs';
     if (isClaudeLoginExpiredFailure(text)) return CLAUDE_LOGIN_EXPIRED_FAILURE_SENTENCE;
     const status = /\b(?:HTTP|API Error:)\s*(?:HTTP\s+)?([45]\d{2})\b/i.exec(stripUpstreamPageTitles(text))?.[1];
     if (status) return `API Error: HTTP ${status}`;
@@ -432,7 +440,7 @@ export function reviewFailureDetail(errorMessage: string | undefined): string | 
 
 /** One sentence saying why a reviewer call failed; never empty. */
 export function describeReviewFailure(errorMessage: string | undefined): string {
-    if (isClaudeLoginExpiredFailure(errorMessage)) return CLAUDE_LOGIN_EXPIRED_FAILURE_SENTENCE;
+    if (!isSyntheticPoolFailureMessage(errorMessage) && isClaudeLoginExpiredFailure(errorMessage)) return CLAUDE_LOGIN_EXPIRED_FAILURE_SENTENCE;
     const detail = reviewFailureDetail(errorMessage);
     if (!detail) return 'The provider call failed without an error message.';
     return `The provider call failed: ${/[.!?…]$/.test(detail) ? detail : `${detail}.`}`;
