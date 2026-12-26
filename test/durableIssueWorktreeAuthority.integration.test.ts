@@ -26,7 +26,7 @@ import { up as createAuthority } from '../packages/core/src/db/migrations/202612
 import { beginWorktreeOwner, reserveWorktreePath, reserveAdmittedWorktreePath, checkWorktreeOwnerAdmission, confirmExactWorktreeCoverage, transferStoppedWorktreePaths, retireWorktreeOwner, tryClaimLegacyWorktreeRemovalExclusion, type WorktreeOwnerFence } from '../packages/core/src/git/worktreeAttemptAuthority.js';
 
 // Real ledger/authority SQLite and local Git. Mock all external queue/provider boundaries.
-const dir = await fs.realpath(await fs.mkdtemp(path.join(tmpdir(), 'propr-dispatch-worktree-')));
+const dir = await fs.realpath(await fs.mkdtemp(path.join(tmpdir(), 'pdw-')));
 const storageRoot = path.join(dir, 'git-processor');
 const root = path.join(storageRoot, 'worktrees');
 const clones = path.join(storageRoot, 'clones');
@@ -446,7 +446,7 @@ async function alterFixtureRegistration(worktree: string, behavior: string): Pro
 
 async function localRuntimeFixture(lifecycle: IssueExecutionLifecycle, id: string, worktree: string,
     behavior: 'normal' | 'remaining' | 'daemon-changed' | 'query-error' | 'legacy' | 'remote' | 'wrong-created-id' | 'missing-bind' | 'wrong-bind' | 'multiple-binds' | 'readonly-bind' | 'wrong-destination' | 'context-changed' | 'unexpected-context' | 'worker-id-mismatch' | 'worker-wrong-mount' | 'worker-nested-mount' | 'worker-inspect-error' | 'kernel-nested-bind' | 'kernel-missing-id' | 'kernel-conflicting-id' | 'kernel-replaced' | 'checkout-identity-replaced' | 'worker-missing-socket' | 'kernel-missing-socket' | 'kernel-full-id' | 'worker-source-alias' | 'worker-kernel-source-alias' | 'worker-kernel-descendant-alias' | 'worker-kernel-ancestor-alias' | 'worker-kernel-unrelated-bind' | 'worker-malformed-mount' | 'kernel-unknown-path' | 'kernel-truncated-id' | 'kernel-mixed-paths' | 'kernel-incomplete-line' | 'kernel-root-whitespace' | 'child-alias' | 'parent-alias' | 'readonly-parent-alias' | 'missing-source' | 'checkout-replaced-during-storage' | RegistrationFailure) {
-    const socket = path.join(dir, `socket-${id}`, 'docker.sock');
+    const socket = path.join(dir, `s-${id}`, 'docker.sock');
     await fs.ensureDir(path.dirname(socket));
     const state = path.join(dir, `docker-state-${id}`);
     const daemon = path.join(dir, `docker-daemon-${id}`);
