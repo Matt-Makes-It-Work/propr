@@ -1,3 +1,5 @@
+import { usageLimitRetry } from '@propr/core/usage-limits';
+import { taskPageUrl } from './taskPageUrl.js';
 /* eslint-disable max-lines -- admission, execution, failure settlement and handoff ownership share one PR lease lifecycle */
 import { formatGitHubActor, formatTaskTerminalReason, taskRunExtensionRequest } from '@propr/shared';
 import { pluginCommandRequestText, pluginCommandRunExtensionBase } from './pluginCommandTask.js';
@@ -7,7 +9,7 @@ import { Job } from 'bullmq';
 import type { Logger } from 'pino';
 import {
     parentScopeFromCommentJob, runWithAgentAdmissionParent, preventWithdrawnJob, getAuthenticatedOctokit, hashTaskAttemptToken, logger, retryConfigs, runWithExecutionAbortSignal, withRetry,
-    getBotUsername, getStateManager, TaskStates, ensureGitRepository, createLogFiles, UsageLimitError, recordLLMMetrics,
+    getBotUsername, getStateManager, TaskStates, ensureGitRepository, createLogFiles, recordLLMMetrics,
     loadPrimaryProcessingLabels, loadRepositoryVisualPreviewSettings,
     refineWorkflowPreviews, repositoryWorkflowPrompt,
     type CommentJobData, type UnprocessedComment, type JobResult,
@@ -273,10 +275,6 @@ function checkTerminalStateAfterExecution(currentState: { state: string } | null
     }
 }
 
-function getWebUiUrl(): string {
-    return process.env.WEB_UI_URL || process.env.FRONTEND_URL || 'https://gitfix.dev';
-}
-
 async function handleSkippedPRValidation(params: ExecuteProcessingParams, reason: string | undefined): Promise<JobResult> {
     const { context: { pullRequestNumber, correlatedLogger }, taskId, stateManager } = params;
     if (reason === 'pull_request_closed') {
@@ -322,7 +320,7 @@ async function executeProcessing(params: ExecuteProcessingParams): Promise<JobRe
     llm = job.data.ultrafixMeta?.fixModel ?? resolvedLlm;
     const octokit = state.octokit, baseBranch = state.repositoryWorkflowBaseBranch = prData!.data.base.ref;
     const policy = await resolveAttemptRepositoryWorkflow(job.data, baseBranch, () => prepareRepositoryWorkflow({ octokit, repoOwner, repoName, baseBranch, correlationId }));
-    const taskUrl = `${getWebUiUrl()}/tasks/${encodeURIComponent(taskId)}`;
+    const taskUrl = taskPageUrl(taskId);
     // A fix request with nothing selected ends before admission, so it never holds repository capacity.
     const allComments = omitWithdrawnCiReports(await fetchAllComments(octokit, repoOwner, repoName, pullRequestNumber), validation.withdrawnCiIds);
     const { isFixMode, fixSelection, resolution, selectedReviewComments, reviewCommentsSection } = await prepareFixReviewFeedback({
@@ -793,7 +791,7 @@ async function processLockedPRCommentJob(
             });
             if (cancelledState?.state === TaskStates.CANCELLED) return { status: 'cancelled', reason: cancelledState.terminalReason };
             if ((error as Error).message?.includes('aborted by user')) return { status: 'cancelled', reason: 'cancelled_by_user' };
-            if (!(error instanceof UsageLimitError)) throw nonRetryableRepositoryWorkflowError(error);
+            if (!usageLimitRetry(error, true)) throw nonRetryableRepositoryWorkflowError(error);
             return { status: 'requeued', reason: 'usage_limit' };
         } finally {
             await cleanupJob({ releaseLock, stateManager, lockKey, lockToken, taskId, octokit: state.octokit ?? undefined, localRepoPath: state.localRepoPath, worktreeInfo: writerOwnedWorktree(state), disposableWorktree: state.disposableWorktree, repoOwner, repoName, pullRequestNumber, jobBranchName: context.jobBranchName, jobLlm: context.llm, jobUserId: job.data.userId, jobReasoningLevel: job.data.reasoningLevel, correlatedLogger, redisClient, skipPendingCommentFollowup: capacityRefused, success: !executionFailed });
