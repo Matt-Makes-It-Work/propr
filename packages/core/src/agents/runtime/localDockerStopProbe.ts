@@ -3,11 +3,12 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import { observeLocalWorkerStorage, sameLocalWorkerStorage, type LocalWorkerStorageObservation } from '../../git/localWorkerStorageProof.js';
 import type { LocalDockerObservation, StagedLocalDockerLaunch, StagedCheckoutMount } from './stagedWorktreeLocalStop.js';
 
 declare const proofBrand: unique symbol;
 export interface LocalDockerStopProof { readonly [proofBrand]: true }
-const proofs = new WeakMap<LocalDockerStopProof, Readonly<{ launch: StagedLocalDockerLaunch; observation: LocalDockerObservation }>>();
+const proofs = new WeakMap<LocalDockerStopProof, Readonly<{ launch: StagedLocalDockerLaunch; observation: LocalDockerObservation; recheckWorkerStorage?: () => Promise<LocalWorkerStorageObservation | null> }>>();
 export function readLocalDockerStopProof(proof: LocalDockerStopProof) { return proofs.get(proof); }
 
 const exec = promisify(execFile);
@@ -123,7 +124,7 @@ export async function localDockerStopProbe(launch: StagedLocalDockerLaunch, expe
     stopped(id: string): Promise<LocalDockerStopProof | null>;
 } | null> {
     const environment = { ...env };
-    const checkoutMount = Object.freeze({ source: expected.source, destination: expected.destination });
+    const checkoutMount = Object.freeze({ source: expected.source, destination: expected.destination, worktreesRoot: expected.worktreesRoot });
     const call = async (args: string[], client = environment) => (await exec('docker', args,
         { env: client, cwd, timeout: 10_000, maxBuffer: 1024 * 1024 })).stdout.trim();
     try {
@@ -159,27 +160,47 @@ export async function localDockerStopProbe(launch: StagedLocalDockerLaunch, expe
             && await socketIdentity() === socketBefore;
         if (!await sameDaemon()) return null;
         let createdId: string | undefined;
+        let initialStorage: LocalWorkerStorageObservation | null = null;
+        const createdMounts = async (id: string): Promise<boolean> => {
+            const value = await pinned(['inspect', '--type', 'container', '--format', '{{.Id}} {{.State.Status}}\n{{json .Mounts}}', id]);
+            const separator = value.indexOf('\n');
+            return separator >= 0 && value.slice(0, separator) === `${id} created`
+                && await exactCheckoutMounts(JSON.parse(value.slice(separator + 1)), checkoutMount, checkoutBefore);
+        };
+        const absent = async (id: string): Promise<boolean> => await sameDaemon()
+            && await pinned(['ps', '-aq', '--no-trunc', '--filter', `id=${id}`]) === '' && await sameDaemon() && await sameCheckout();
+        const storageStopped = async (id: string): Promise<LocalWorkerStorageObservation | null> => {
+            try {
+                if (!initialStorage || !await absent(id)) return null;
+                const current = await observeLocalWorkerStorage(checkoutMount, socket, pinned);
+                return sameLocalWorkerStorage(initialStorage, current) && await absent(id) ? current : null;
+            } catch { return null; }
+        };
         return {
             async created(id) {
                 try {
                     if (createdId || !immutableId.test(id) || !await sameDaemon()) return false;
-                    const value = await pinned(['inspect', '--type', 'container', '--format', '{{.Id}} {{.State.Status}}\n{{json .Mounts}}', id]);
-                    const separator = value.indexOf('\n');
-                    if (separator < 0 || value.slice(0, separator) !== `${id} created`
-                        || !await exactCheckoutMounts(JSON.parse(value.slice(separator + 1)), checkoutMount, checkoutBefore) || !await sameDaemon() || !await sameCheckout()) return false;
+                    if (!await createdMounts(id) || !await sameDaemon() || !await sameCheckout()) return false;
+                    initialStorage = await observeLocalWorkerStorage(checkoutMount, socket, pinned);
+                    // The optional storage check awaits filesystem and daemon
+                    // I/O even on a miss. Reconfirm exact created-state binds,
+                    // daemon and checkout identity before accepting either
+                    // observation; a replaced checkout is never sufficient.
+                    if (!await createdMounts(id) || !await sameDaemon() || !await sameCheckout()) return false;
                     createdId = id;
                     return true;
                 } catch { return false; }
             },
             async stopped(id) {
                 try {
-                    if (createdId !== id || !await sameDaemon()) return null;
+                    if (createdId !== id || !await absent(id)) return null;
                     // A successful exact inventory query after admission.finish,
                     // not a missing-name/inspect error, proves the known ID absent.
-                    if (await pinned(['ps', '-aq', '--no-trunc', '--filter', `id=${id}`]) !== '' || !await sameDaemon() || !await sameCheckout()) return null;
+                    const storage = await storageStopped(id);
+                    if (!await absent(id)) return null;
                     const observation = Object.freeze({ daemonId, containerId: id, checkoutMount, socketIdentity: createHash('sha256').update('propr:local-worktree-socket:v1\0').update(socketBefore).digest('hex') });
                     const proof = Object.freeze({}) as LocalDockerStopProof;
-                    proofs.set(proof, Object.freeze({ launch, observation }));
+                    proofs.set(proof, Object.freeze({ launch, observation, ...(storage && { recheckWorkerStorage: () => storageStopped(id) }) }));
                     return proof;
                 } catch { return null; }
             },

@@ -14,7 +14,8 @@ const bind = (Source: string, Destination: string, RW: boolean) => ({ Type: 'bin
 
 async function fixture(t: TestContext) {
     const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'propr-local-stop-')));
-    const checkout = path.join(root, 'worktrees', 'owner', 'repo', 'checkout');
+    const worktreesRoot = path.join(root, 'worktrees');
+    const checkout = path.join(worktreesRoot, 'owner', 'repo', 'checkout');
     const ancestor = path.dirname(checkout);
     const child = path.join(checkout, 'child');
     const git = path.join(checkout, '.git');
@@ -64,11 +65,11 @@ else if (args[0] === '--host' && args[1] === endpoint && process.env.DOCKER_HOST
     const env = { PATH: bin + path.delimiter + process.env.PATH, DOCKER_HOST: endpoint };
     async function open(extra: ReturnType<typeof bind>[] = []) {
         await fs.writeFile(mounts, JSON.stringify([bind(checkout, destination, true), ...extra]));
-        const probe = await localDockerStopProbe(launch, { source: checkout, destination }, env);
+        const probe = await localDockerStopProbe(launch, { source: checkout, destination, worktreesRoot }, env);
         assert.ok(probe);
         return probe;
     }
-    return { checkout, ancestor, child, git, unrelated, alias, childAlias, ancestorAlias, gitAlias, missing, dangling, open };
+    return { worktreesRoot, checkout, ancestor, child, git, unrelated, alias, childAlias, ancestorAlias, gitAlias, missing, dangling, open };
 }
 
 const supported = process.platform !== 'win32';
@@ -79,7 +80,7 @@ test('canonical readonly ancestor and Git overlay do not prevent an exact local 
     assert.equal(await probe.created(containerId), true);
     const stop = await probe.stopped(containerId);
     assert.ok(stop);
-    assert.deepEqual(readLocalDockerStopProof(stop)?.observation.checkoutMount, { source: f.checkout, destination });
+    assert.deepEqual(readLocalDockerStopProof(stop)?.observation.checkoutMount, { source: f.checkout, destination, worktreesRoot: f.worktreesRoot });
 });
 
 test('unproven binds and writable overlaps refuse local stop observation', { skip: !supported }, async t => {
