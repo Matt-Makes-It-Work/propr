@@ -16,8 +16,7 @@ import {
 } from './planning/index.js';
 import { getEventPublisher } from '../utils/eventPublisher.js';
 import { runLightweightLLMAnalysis } from '../claude/claudeService.js';
-import { AliasSpecificAgentTankSnapshotProvider } from './syntheticUsageSnapshotProvider.js';
-import { inspectSyntheticUsage } from './syntheticUsageHeadroom.js';
+import { expandSyntheticPoolCandidates, eligiblePanelCandidates } from './syntheticReviewerPool.js';
 import { refinePlan } from './taskPlanning/refinement.js';
 import { loadPrReviewModel, loadUltrafixReviewModels, loadSyntheticAgents, loadSettings } from '../config/configManager.js';
 import { resolveModelAlias } from '../config/modelAliases.js';
@@ -113,22 +112,11 @@ async function loadReviewerCandidates(settings: Awaited<ReturnType<typeof loadSe
   const synthetic = await loadSyntheticAgents();
   const registry = AgentRegistry.getInstance();
   await registry.ensureInitialized();
-  const usageProvider = new AliasSpecificAgentTankSnapshotProvider();
   const expanded = await Promise.allSettled(pool.map(async label => {
-    const [alias, id] = label.trim().split(/[:~]/);
-    const agent = synthetic.find(item => item.alias === alias && item.enabled !== false);
-    if (!agent) {
-      const model = await resolveConfiguredModel(label.trim().replace('~', ':'));
-      return registry.getAgentByAlias(parseRoutingModel(model).requestedAgentAlias)?.config.enabled ? [model] : [];
-    }
-    const model = agent.models.find(item => item.id === id && item.enabled !== false);
-    const members = (model?.members ?? []).filter(member => member.enabled !== false && registry.getAgentByAlias(member.directAgentAlias)?.config.enabled)
-      .sort((a, b) => b.priority - a.priority);
-    const available = await Promise.all(members.map(async member => {
-      if (member.usageLimits && !('headroom' in await inspectSyntheticUsage(member, usageProvider))) return [];
-      return [`${member.directAgentAlias}:${member.model}`];
-    }));
-    return available.flat();
+    const members = expandSyntheticPoolCandidates(label, synthetic, registry);
+    if (members) return (await eligiblePanelCandidates(members)).map(member => member.label);
+    const model = await resolveConfiguredModel(label.trim().replace('~', ':'));
+    return registry.getAgentByAlias(parseRoutingModel(model).requestedAgentAlias)?.config.enabled ? [model] : [];
   }));
   return expanded.flatMap(result => result.status === 'fulfilled' ? result.value : []);
 }
