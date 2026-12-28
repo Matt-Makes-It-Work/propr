@@ -29,8 +29,8 @@ info:
     name: Apache-2.0
     identifier: Apache-2.0
   x-route-coverage:
-    total: 385
-    documented: 145
+    total: 386
+    documented: 146
     undocumented: 240
 servers:
   - url: "{origin}"
@@ -8867,6 +8867,37 @@ paths:
                 $ref: "#/components/schemas/LegacyError"
         "401":
           $ref: "#/components/responses/LegacyUnauthorized"
+        default:
+          $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-auth: member
+      x-legacy-error: true
+  /api/planner/drafts/{id}/peer-review:
+    post:
+      operationId: peerReviewPlan
+      summary: Run a reviewer panel on a plan in review
+      tags:
+        - Planner
+      security:
+        - sessionCookie: []
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: The plan (draft) id.
+          schema:
+            type: string
+      responses:
+        "200":
+          description: The resulting plan and reviewer findings for each cycle.
+        "401":
+          $ref: "#/components/responses/LegacyUnauthorized"
+        "409":
+          description: The draft is outside review or changed during the review.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LegacyError"
         default:
           $ref: "#/components/responses/LegacyUnexpectedError"
       x-propr-auth: member

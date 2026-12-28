@@ -141,6 +141,10 @@ export function useSettingsState() {
         max_provider_replacements: settingsToSave.max_provider_replacements,
         analysis_model_fast: settingsToSave.analysis_model_fast,
         planner_context_model: settingsToSave.planner_context_model,
+        planner_peer_review_enabled: settingsToSave.planner_peer_review_enabled,
+        planner_peer_review_models: settingsToSave.planner_peer_review_models,
+        planner_peer_review_panel_size: settingsToSave.planner_peer_review_panel_size,
+        planner_peer_review_max_cycles: settingsToSave.planner_peer_review_max_cycles,
         planner_generation_model: settingsToSave.planner_generation_model,
         default_agent_alias: settingsToSave.default_agent_alias,
         clean_branch_update_mode: settingsToSave.clean_branch_update_mode,
@@ -303,7 +307,9 @@ export function useSettingsState() {
   }, [settings, saveSettingsOnly]);
 
   const handleModelSelectionChange = useCallback((e: React.ChangeEvent<HTMLSelectElement | HTMLInputElement>) => {
-    const value = e.target instanceof HTMLInputElement && e.target.type === 'checkbox' ? e.target.checked : e.target.value;
+    const value = e.target instanceof HTMLSelectElement && e.target.multiple ? Array.from(e.target.selectedOptions, option => option.value)
+      : ['planner_peer_review_panel_size', 'planner_peer_review_max_cycles'].includes(e.target.name) ? Number(e.target.value)
+      : e.target instanceof HTMLInputElement && e.target.type === 'checkbox' ? e.target.checked : e.target.value;
     const newSettings = { ...settings, [e.target.name]: value };
     setSettings(newSettings);
     saveSettingsOnly(newSettings);
