@@ -204,6 +204,8 @@ export interface MonitoredRepo {
    */
   prTitleStatus?: boolean;
   /** Start Ultrafix automatically on managed pull requests. Defaults to false. */
+  autoPlanOnIntake?: boolean;
+  needsInputLabel?: string;
   autoUltrafixOnOpen?: boolean;
 
   /**
@@ -296,6 +298,8 @@ export interface AddRepoOptions {
   /** The PR state emoji in the title. Omitted keeps the stored repository-wide value (on by default). */
   prTitleStatus?: boolean;
   /** Start Ultrafix automatically on managed pull requests. Defaults to false. */
+  autoPlanOnIntake?: boolean;
+  needsInputLabel?: string;
   autoUltrafixOnOpen?: boolean;
 
   /** Login assigned instead of the issue author. Omitted keeps the stored value; null assigns the issue author. */
@@ -349,6 +353,8 @@ export interface UpdateRepoOptions {
   /** The PR state emoji in the title. Omitted keeps the stored repository-wide value (on by default). */
   prTitleStatus?: boolean;
   /** Start Ultrafix automatically on managed pull requests. Defaults to false. */
+  autoPlanOnIntake?: boolean;
+  needsInputLabel?: string;
   autoUltrafixOnOpen?: boolean;
 
   /** Login assigned instead of the issue author. Omitted keeps the stored value; null assigns the issue author. */
@@ -456,6 +462,8 @@ export async function addRepo(
     ...(options.autoAssignPullRequests !== undefined && { autoAssignPullRequests: options.autoAssignPullRequests }),
     ...(options.autoAssignDefaultAssignee !== undefined && { autoAssignDefaultAssignee: options.autoAssignDefaultAssignee }),
     ...(options.autoAssignRequestReview !== undefined && { autoAssignRequestReview: options.autoAssignRequestReview }),
+    ...(options.autoPlanOnIntake !== undefined && { autoPlanOnIntake: options.autoPlanOnIntake }),
+    ...(options.needsInputLabel !== undefined && { needsInputLabel: options.needsInputLabel }),
     ...(options.autoUltrafixOnOpen !== undefined && { autoUltrafixOnOpen: options.autoUltrafixOnOpen }),
     ...(options.prTitleStatus !== undefined && { prTitleStatus: options.prTitleStatus }),
     visualPreview: options.visualPreview ?? { enabled: false, types: ['image'] },
@@ -530,6 +538,8 @@ export async function updateRepo(
     ...(updates.autoAssignPullRequests !== undefined && { autoAssignPullRequests: updates.autoAssignPullRequests }),
     ...(updates.autoAssignDefaultAssignee !== undefined && { autoAssignDefaultAssignee: updates.autoAssignDefaultAssignee }),
     ...(updates.autoAssignRequestReview !== undefined && { autoAssignRequestReview: updates.autoAssignRequestReview }),
+    ...(updates.autoPlanOnIntake !== undefined && { autoPlanOnIntake: updates.autoPlanOnIntake }),
+    ...(updates.needsInputLabel !== undefined && { needsInputLabel: updates.needsInputLabel }),
     ...(updates.autoUltrafixOnOpen !== undefined && { autoUltrafixOnOpen: updates.autoUltrafixOnOpen }),
     ...(updates.prTitleStatus !== undefined && { prTitleStatus: updates.prTitleStatus }),
     ...(updates.visualPreview !== undefined && {

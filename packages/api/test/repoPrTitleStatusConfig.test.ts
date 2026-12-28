@@ -67,6 +67,10 @@ test('MCP repository configuration sets and reads prTitleStatus', async () => {
       const tool = catalog.find(candidate => candidate.name === name)!;
       return (await executeTool(tool, { ...args, ...(tool.readOnly ? {} : { idempotencyKey: `pr-title-status-${key++}` }) }, principal, deps)).data as Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
     };
+    assert.equal((await call('update_repository_configuration', { repository: 'acme/one', selectBranch: 'main', autoPlanOnIntake: true, needsInputLabel: 'clarify' })).state, 'completed');
+    const intake = await call('get_repository_configuration', { repository: 'acme/one', selectBranch: 'release' });
+    assert.equal(intake.autoPlanOnIntake, true);
+    assert.equal(intake.needsInputLabel, 'clarify');
     const automatic = catalog.find(tool => tool.name === 'update_repository_configuration')!.schema.shape.autoUltrafixOnOpen;
     assert.equal(automatic.safeParse('true').success, false);
     assert.equal((await call('update_repository_configuration', { repository: 'acme/one', selectBranch: 'main', autoUltrafixOnOpen: true })).state, 'completed');
@@ -92,4 +96,17 @@ test('MCP repository configuration sets and reads prTitleStatus', async () => {
     await core.closeConnection();
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test('intake planning settings default off, validate input and survive legacy saves', () => {
+  const legacy = entry('main', 'org/repo');
+  const normalized = normalizeRepoConfig(legacy);
+  assert.ok(normalized.ok);
+  assert.equal(normalized.value.autoPlanOnIntake, false);
+  assert.equal(normalized.value.needsInputLabel, 'human-intervention-needed');
+  assert.equal(normalizeRepoConfig({ ...legacy, autoPlanOnIntake: 'true' }).ok, false);
+  assert.equal(normalizeRepoConfig({ ...legacy, needsInputLabel: ' ' }).ok, false);
+  const [saved] = preserveRepoSettings([{ ...legacy, autoPlanOnIntake: true, needsInputLabel: 'clarify' }], [normalized.value], [legacy]);
+  assert.equal(saved.autoPlanOnIntake, true);
+  assert.equal(saved.needsInputLabel, 'clarify');
 });

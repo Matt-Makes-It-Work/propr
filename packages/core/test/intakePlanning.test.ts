@@ -1,0 +1,85 @@
+import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import type { DetectedIssue } from '../src/webhook/webhookHandler.js';
+
+test('repository intake persists the reviewed specification, replays approvals and stops on blocking questions', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'propr-intake-'));
+    process.env.DB_FILENAME = join(dir, 'test.sqlite');
+    process.env.DATA_DIR = dir;
+    const { db, runMigrations, closeConnection } = await import('../src/db/connection.js');
+    try {
+        await runMigrations();
+        const { saveMonitoredRepos } = await import('../src/config/configManager.js');
+        const { planIssueIntake } = await import('../src/daemon/intakePlanning.js');
+        const { appendRepositoryEvent } = await import('../src/services/repositoryEventJournal.js');
+        const { NotificationService } = await import('../src/services/notificationService.js');
+        const inbox = new NotificationService({ database: db, publishUpdate: async () => undefined });
+        const config = { id: 'entry', name: 'org/repo', enabled: true, baseBranch: 'stable' };
+        await saveMonitoredRepos([config]);
+        const issue: DetectedIssue = { id: 42, number: 1, title: 'Feature', url: '', repoOwner: 'org', repoName: 'repo',
+            createdAt: '', updatedAt: '', labels: ['AI'], triggeredById: '99' };
+        assert.equal(await planIssueIntake(issue, ['AI']), issue);
+        await saveMonitoredRepos([{ ...config, autoPlanOnIntake: true, needsInputLabel: 'clarify' }]);
+        const skipped = { ...issue, labels: ['AI', 'skip-plan'] };
+        assert.equal(await planIssueIntake(skipped, ['AI']), skipped);
+        let labels = ['AI'];
+        const comments = [{ body: 'Use the existing form', user: { login: 'author' } }];
+        const calls: string[] = [];
+        let implementation = 'Reuse the form component.';
+        const github = {
+            paginate: async () => [...comments],
+            request: async (route: string, params: { body: string; labels: string[]; name: string }) => {
+                if (route.startsWith('GET')) return { data: { state: 'open', title: issue.title, body: '## Constraints\nNo dependencies.', labels } };
+                if (route.endsWith('/comments')) comments.push({ body: params.body, user: { login: 'app[bot]' } });
+                if (route.endsWith('/labels')) labels.push(...params.labels);
+                if (route.startsWith('DELETE')) labels = labels.filter(label => label !== params.name);
+            },
+        };
+        const deps = {
+            getAuthenticatedOctokit: async () => github, getGitHubInstallationToken: async () => 'token',
+            detectVerifiedBotUsername: async () => 'app[bot]', ensureRepoCloned: async ({ baseBranch }: {baseBranch: string}) => {
+                assert.equal(baseBranch, 'stable');
+                return dir;
+            },
+            generatePlan: async ({ draftId }: { draftId: string }) => {
+                const draft = await db('task_drafts').where({ draft_id: draftId }).first();
+                assert.equal(JSON.parse(draft.context_config).granularity, 'single');
+                assert.match(draft.initial_prompt, /Use the existing form/);
+                calls.push('generate');
+                const plan = [{ id: 'one', title: 'Implement feature', body: '## Out of scope\nNew forms', implementation }];
+                await db('task_drafts').where({ draft_id: draftId }).update({ plan_json: JSON.stringify(plan), status: 'review' });
+                return plan;
+            },
+            appendRepositoryEvent: (database: typeof db, event: Parameters<typeof appendRepositoryEvent>[1]) => appendRepositoryEvent(database, event, { publish: false }),
+            createNotificationEvent: inbox.createNotificationEvent.bind(inbox),
+        } as unknown as NonNullable<Parameters<typeof planIssueIntake>[2]>;
+        const run = () => planIssueIntake(issue, ['AI'], deps);
+        const approved = await run();
+        assert.match(approved?.approvedIntakeSpecification ?? '', /Reuse the form component/);
+        const { issueUpdateJobFields } = await import('../src/daemon/durableIssueDetection.js');
+        assert.equal(issueUpdateJobFields(approved!, Date.now()).approvedIntakeSpecification, approved!.approvedIntakeSpecification);
+        assert.deepEqual(await run(), approved);
+        assert.deepEqual(calls, ['generate']);
+        assert.equal(comments.filter(comment => comment.body.includes('<details>')).length, 1);
+        const link = await db('plan_issues').where({ issue_number: 1 }).first();
+        const draft = await db('task_drafts').where({ draft_id: link.draft_id }).first();
+        assert.match(draft.initial_prompt, /## Out of scope/);
+        implementation = 'NEEDS_INPUT\nWho can submit the form?';
+        comments.push({ body: 'Change the access policy', user: { login: 'author' } });
+        assert.equal(await run(), null);
+        assert.deepEqual(labels, ['clarify']);
+        assert.equal(await run(), null);
+        assert.deepEqual(calls, ['generate', 'generate']);
+        assert.equal((await db('repository_events').where({ issue_number: 1, type: 'start_refused' })).length, 1);
+        assert.equal((await db('notification_events').where({ kind: 'plan', severity: 'warning' })).length, 1);
+        assert.match(comments.at(-1)!.body, /Who can submit the form/);
+        await db('task_drafts').where({ draft_id: link.draft_id }).update({ context_config: '{}' });
+        assert.equal(await run(), issue);
+    } finally {
+        await closeConnection();
+        await rm(dir, { recursive: true, force: true });
+    }
+});

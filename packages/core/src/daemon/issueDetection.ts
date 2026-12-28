@@ -201,6 +201,12 @@ async function processLegacyDetectedIssue(
     try {
         const receipt = await pollReceipt(redisClient, issue, !!pendingCommand);
         if (!receipt) return { status: 'ignored', reason: 'duplicate_delivery' };
+        if (!pendingCommand) {
+            const { planIssueIntake } = await import('./intakePlanning.js');
+            const planned = await planIssueIntake(issue, primaryProcessingLabels);
+            if (!planned) return { status: 'ignored', reason: 'intake_not_ready' };
+            issue = planned;
+        }
         const timestamp = Date.now();
         const issueJob = {
             ...receipt,

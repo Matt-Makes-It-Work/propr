@@ -477,3 +477,10 @@ export async function reloadConfigs(): Promise<void> {
         loadPrimaryProcessingLabelsFromConfig(),
     ]);
 }
+
+/** Select the enabled branch entry used for issue intake planning. */
+export async function intakePlannerRepository(repository: string) {
+    const entries = await loadMonitoredReposRaw({ fresh: true });
+    return entries.find(entry => entry.enabled !== false && entry.autoPlanOnIntake === true
+        && normalizeRepositoryName(entry.name) === normalizeRepositoryName(repository));
+}

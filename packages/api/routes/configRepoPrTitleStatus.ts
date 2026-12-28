@@ -14,7 +14,7 @@ export function preserveRepositoryBooleanSetting(
   previousRepos: RepoToMonitor[],
   normalizedRepos: RepoToMonitor[],
   incomingRepos: unknown[],
-  field: 'prTitleStatus' | 'autoUltrafixOnOpen' = 'prTitleStatus'
+  field: 'prTitleStatus' | 'autoPlanOnIntake' | 'autoUltrafixOnOpen' = 'prTitleStatus'
 ): RepoToMonitor[] {
   const storedByRepository = new Map<string, boolean>();
   for (const key of new Set(previousRepos.map(repo => repositoryKeyOf(repo.name)))) {

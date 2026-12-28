@@ -44,8 +44,9 @@ export function authorizeTrigger(issue: DetectedIssue, repository: string, log: 
 }
 
 /** The trigger-time body and the boundary after which issue updates go through authorized intake. */
-export function issueUpdateJobFields(issue: DetectedIssue, timestamp: number): Pick<IssueJobData, 'pollingOnly' | 'issueBodySnapshot' | 'issueUpdatesSince'> {
+export function issueUpdateJobFields(issue: DetectedIssue, timestamp: number): Pick<IssueJobData, 'approvedIntakeSpecification' | 'pollingOnly' | 'issueBodySnapshot' | 'issueUpdatesSince'> {
     return {
+        ...(issue.approvedIntakeSpecification && { approvedIntakeSpecification: issue.approvedIntakeSpecification }),
         ...(issue.source === 'polling' ? { pollingOnly: true } : {}),
         ...(issue.issueBodySnapshot ? { issueBodySnapshot: issue.issueBodySnapshot } : {}),
         issueUpdatesSince: Date.parse(issue.updatedAt) || timestamp,
@@ -81,9 +82,8 @@ function verifyLabelApplication(issue: DetectedIssue, evidence: TriggerEvidence)
     return { actor, timelineEvent };
 }
 
-/** The ordinary label path. Mutations of GitHub labels, plans, plugin
- * intents, or submissions belong to an accepted dispatch (never this
- * producer). Paths with their own reservation are not adopted here. */
+/** Verify ordinary trigger intent before intake planning. Explicit submissions
+ * and plugin commands retain their own reservation and dispatch paths. */
 export async function admitDurableDetectedIssue(
     database: Knex,
     redis: Pick<Redis, 'get'>,
@@ -123,6 +123,12 @@ export async function admitDurableDetectedIssue(
     }) : undefined;
     if (retry === null) return noWork('submission_relabel_not_fresh');
 
+    if (!submission) {
+        const { planIssueIntake } = await import('./intakePlanning.js');
+        const planned = await planIssueIntake({ ...issue, triggeredById: actor.userId }, triggers);
+        if (!planned) return noWork('intake_not_ready');
+        issue = planned;
+    }
     const plan = !submission && !BOT_LOGIN_PATTERN.test(actor.login)
         ? await prepareDurableManualPlan(database, { repository: `${repoOwner}/${repoName}`.toLowerCase(), issueNumber: number, labels: current.labels }) : undefined;
     if (plan === null) return noWork('plan_occurrence_ambiguous_or_not_ready');

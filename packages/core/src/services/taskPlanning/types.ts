@@ -50,6 +50,7 @@ export interface EnforceGranularityResult {
 }
 
 export interface GeneratePlanOptions {
+  checkIntakeReadiness?: boolean;
   draftId: string;
   worktreePath?: string;
   githubToken: string;
