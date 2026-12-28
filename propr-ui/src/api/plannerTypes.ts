@@ -238,6 +238,7 @@ export interface PlanGenerationOptions {
   contextLevel?: number;
   compress?: boolean;
   contextRepositories?: ContextRepository[];
+  peerReview?: { enabled?: boolean; panelSize?: number; maxCycles?: number };
   generationModel?: string;
   /** Files manually excluded from context by the user */
   excludedFiles?: string[];
@@ -281,6 +282,7 @@ export interface DraftContextConfig {
   autoFiles?: string[];
   contextRepositories?: ContextRepository[];
   granularityEnforcement?: GranularityEnforcementMetadata;
+  peerReview?: { enabled?: boolean; panelSize?: number; maxCycles?: number };
   generationModel?: string | null;
   /** Files manually excluded from context by the user */
   excludedFiles?: string[];
