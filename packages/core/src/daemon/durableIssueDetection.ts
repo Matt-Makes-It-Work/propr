@@ -82,7 +82,7 @@ function verifyLabelApplication(issue: DetectedIssue, evidence: TriggerEvidence)
     return { actor, timelineEvent };
 }
 
-/** Verify ordinary trigger intent before intake planning. Explicit submissions
+/** Verify ordinary trigger intent and reserve the worker job. Explicit submissions
  * and plugin commands retain their own reservation and dispatch paths. */
 export async function admitDurableDetectedIssue(
     database: Knex,
@@ -123,12 +123,6 @@ export async function admitDurableDetectedIssue(
     }) : undefined;
     if (retry === null) return noWork('submission_relabel_not_fresh');
 
-    if (!submission) {
-        const { planIssueIntake } = await import('./intakePlanning.js');
-        const planned = await planIssueIntake({ ...issue, triggeredById: actor.userId }, triggers);
-        if (!planned) return noWork('intake_not_ready');
-        issue = planned;
-    }
     const plan = !submission && !BOT_LOGIN_PATTERN.test(actor.login)
         ? await prepareDurableManualPlan(database, { repository: `${repoOwner}/${repoName}`.toLowerCase(), issueNumber: number, labels: current.labels }) : undefined;
     if (plan === null) return noWork('plan_occurrence_ambiguous_or_not_ready');
@@ -138,6 +132,7 @@ export async function admitDurableDetectedIssue(
             source: { kind: 'label', timelineEvent },
             data: {
                 ...data, ...issueUpdateJobFields(issue, Date.now()), userId: actor.userId, durableTriggerEventId: timelineEvent,
+                ...(!submission && !plan?.occurrence && { intakePlanning: { issue: { ...issue, triggeredBy: actor.login, triggeredById: actor.userId, renewedTrigger: trigger }, triggers } }),
                 durableTriggerExclusions: exclusions,
                 durableRouteLabels: current.labels.filter(label => !markers.includes(label)),
                 ...(markers.length ? { durableLabels: { add: [], remove: markers } } : {}),

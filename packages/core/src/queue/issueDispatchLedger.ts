@@ -379,5 +379,7 @@ export function issueDispatchLedger(database: Knex, now = Date.now) {
         if (errors.length) throw new AggregateError(errors, 'Could not publish one or more issue dispatch jobs');
     }
 
-    return { readGeneration, reserve, admit, claimDelivery, deferredUntil, beginEffects, runningClaims, markUnresolved, revokeBeforeEffects, recordProjectedLabel, registerChildren, completeParent, saveRuntimePayload, bindTask, recordExecutionStart, recordExecutionStop, finish, recordProviderRetry, pendingProviderRetries, handoffExecution, allowRetry, settle, unsettled, readyForSettlement, publishPending };
+    const ownsJob = async (owner: DispatchOwnership) => Boolean(await ownedJob(database, owner).first('id'));
+
+    return { ownsJob, readGeneration, reserve, admit, claimDelivery, deferredUntil, beginEffects, runningClaims, markUnresolved, revokeBeforeEffects, recordProjectedLabel, registerChildren, completeParent, saveRuntimePayload, bindTask, recordExecutionStart, recordExecutionStop, finish, recordProviderRetry, pendingProviderRetries, handoffExecution, allowRetry, settle, unsettled, readyForSettlement, publishPending };
 }

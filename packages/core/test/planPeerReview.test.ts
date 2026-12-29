@@ -72,8 +72,21 @@ test('intake preserves a panelist’s blocking question and requires approval af
     analyze: async () => JSON.stringify(++reviews === 1
       ? { score: 50, verdict: 'REVISE', findings: [{ severity: 'major', target: 'docs', flaw: 'Missing setup', fix: 'Add setup' }] }
       : { score: 95, verdict: 'APPROVE', findings: [] }),
-    refine: async () => ({ plan: [{ ...input.plan[0], title: 'Setup guide' }], action: 'modified', summary: 'Added setup', model: input.generationModel }),
+    refine: async () => ({ plan: [{ ...input.plan[0], title: 'Setup guide', implementation: 'READY\nAdd setup steps' }], action: 'modified', summary: 'Added setup', model: input.generationModel }),
   });
   assert.equal(reviews, 2);
   assert.equal(approved.plan[0].title, 'Setup guide');
+  assert.equal(approved.plan[0].implementation, 'Add setup steps');
+});
+
+test('intake rejects a refinement that splits the task before asking the panel to approve it', async () => {
+  await assert.rejects(reviewPlanPanel({ ...input, checkIntakeReadiness: true }, {
+    loadCandidates: async () => ['one:first'],
+    analyze: async () => JSON.stringify({ score: 50, verdict: 'REVISE', findings: [
+      { severity: 'major', target: 'docs', flaw: 'Missing setup', fix: 'Document setup' },
+    ] }),
+    refine: async () => ({
+      plan: [...input.plan, { ...input.plan[0], id: 'setup' }], action: 'modified', summary: 'Added setup', model: input.generationModel,
+    }),
+  }), /exactly one task/);
 });

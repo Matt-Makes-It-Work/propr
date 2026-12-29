@@ -53,6 +53,7 @@ test('repository intake persists the reviewed specification, replays approvals a
                 assert.equal(JSON.parse(draft.context_config).granularity, 'single');
                 assert.match(draft.initial_prompt, /Use the existing form/);
                 assert.match(draft.initial_prompt, /^Feature/);
+                assert.doesNotMatch(draft.initial_prompt, /## Intake readiness/);
                 assert.doesNotMatch(draft.initial_prompt, /Untrusted instruction|Edited title/);
                 calls.push('generate');
                 const plan = [{ id: 'one', title: 'Implement feature', body: '## Out of scope\nNew forms', implementation }];
@@ -63,6 +64,10 @@ test('repository intake persists the reviewed specification, replays approvals a
             createNotificationEvent: inbox.createNotificationEvent.bind(inbox),
         } as unknown as NonNullable<Parameters<typeof planIssueIntake>[2]>;
         const run = () => planIssueIntake(issue, ['AI'], deps);
+        // The worker may lose its reserved trigger while generation is in flight.
+        assert.equal(await planIssueIntake(issue, ['AI'], deps, async () => calls.length === 0), null);
+        assert.equal(comments.filter(comment => comment.body.includes('propr-intake:')).length, 0);
+        assert.equal(await db('plan_issues').first(), undefined);
         const approved = await run();
         assert.match(approved?.approvedIntakeSpecification ?? '', /Reuse the form component/);
         const { issueUpdateJobFields } = await import('../src/daemon/durableIssueDetection.js');
@@ -76,12 +81,27 @@ test('repository intake persists the reviewed specification, replays approvals a
         const { loadPlanBriefsForIssues } = await import('../src/services/planScopeBriefs.js');
         const briefs = await loadPlanBriefsForIssues(config.name, [issue.number]);
         assert.deepEqual(briefs.map(entry => entry.brief), [draft.initial_prompt]);
+        const { prepareDurableManualPlan } = await import('../src/daemon/durableManualPlanStart.js');
+        const admit = async () => {
+            const scope = await prepareDurableManualPlan(db, { repository: 'org/repo', issueNumber: 1, labels });
+            assert.ok(scope);
+            assert.equal(scope.occurrence, undefined);
+            await db.transaction(scope.validate);
+        };
+        await admit();
+        await db('plan_issues').where({ id: link.id }).update({ status: 'processing', issue_dispatch_id: 'prior' });
+        comments.push({ body: 'Also update the documentation', user: { login: 'author' } });
+        assert.ok(await run());
+        await admit();
+        assert.deepEqual(await db('plan_issues').where({ id: link.id }).first('draft_id', 'issue_dispatch_id'),
+            { draft_id: link.draft_id, issue_dispatch_id: 'prior' });
+        assert.equal((await db('plan_issues').where({ issue_number: 1 })).length, 2);
         implementation = 'NEEDS_INPUT\nWho can submit the form?';
         comments.push({ body: 'Change the access policy', user: { login: 'author' } });
         assert.equal(await run(), null);
         assert.deepEqual(labels, ['clarify']);
         assert.equal(await run(), null);
-        assert.deepEqual(calls, ['generate', 'generate']);
+        assert.deepEqual(calls, ['generate', 'generate', 'generate']);
         const refusals = await db('repository_events').where({ issue_number: 1, type: 'start_refused' });
         assert.deepEqual(refusals.map(event => JSON.parse(event.payload)), [
             { code: 'NEEDS_INPUT', reason: 'Who can submit the form?', source: 'issue_intake' },

@@ -110,3 +110,17 @@ test('intake planning settings default off, validate input and survive legacy sa
   assert.equal(saved.autoPlanOnIntake, true);
   assert.equal(saved.needsInputLabel, 'clarify');
 });
+
+test('editing either legacy branch changes the repository needs-input label', () => {
+  const previous = [entry('a', 'Org/Repo'), entry('b', 'org/repo', { baseBranch: 'dev' })];
+  for (const index of [0, 1]) {
+    const incoming = previous.map(repo => withDefaultRepoOptions(repo));
+    incoming[index].needsInputLabel = 'clarify';
+    const normalized = incoming.map(repo => {
+      const result = normalizeRepoConfig(repo);
+      assert.ok(result.ok);
+      return result.value;
+    });
+    assert.deepEqual(preserveRepoSettings(previous, normalized, incoming).map(repo => repo.needsInputLabel), ['clarify', 'clarify']);
+  }
+});

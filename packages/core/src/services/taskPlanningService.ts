@@ -222,7 +222,8 @@ export async function reviewPlanPanel(input: {
         break;
       }
       const revised = input.worktreePath ? await PathValidationService.validateAndRepair(input.worktreePath, refined.plan, { correlationId: input.correlationId }) : refined.plan;
-      const validated = validateImportedPlan(revised);
+      const imported = validateImportedPlan(revised);
+      const validated = input.checkIntakeReadiness ? normalizeReviewedIntakePlan(imported) : imported;
       if (JSON.stringify(validated) === JSON.stringify(plan)) break;
       plan = validated;
     }
@@ -237,6 +238,18 @@ export async function reviewPlanPanel(input: {
   }
   return { plan, cycles };
 }
+
+function normalizeReviewedIntakePlan(plan: Plan): Plan {
+  if (plan.length !== 1) throw new PlanningFailedError('Reviewed intake plan requires exactly one task.');
+  const [item] = plan;
+  const implementation = item.implementation.trim().replace(/^READY(?:[^\S\n]*\n|$)/i, '').trim();
+  if (!implementation || /^NEEDS_INPUT\s*$/i.test(implementation)) throw new PlanningFailedError('Reviewed intake plan is empty.');
+  return implementation === item.implementation ? plan : [{ ...item, implementation }];
+}
+
+const readinessInstruction = 'Produce one task. Begin its implementation field with a line containing exactly READY or NEEDS_INPUT. '
+    + 'Use READY followed by the implementation steps when the brief is actionable. '
+    + 'Use NEEDS_INPUT followed by concrete blocking questions if a required product or design decision is missing. Do not invent a decision.';
 
 export async function generatePlan(options: GeneratePlanOptions): Promise<Plan> {
   const { draftId, worktreePath, githubToken, correlationId, runId } = options;
@@ -253,6 +266,10 @@ export async function generatePlan(options: GeneratePlanOptions): Promise<Plan> 
     ? await buildPlanImportSource(draft.initial_prompt, parseAttachments(draft.attachments))
     : undefined;
 
+  const readinessSuffix = '\n\n## Intake readiness\n' + readinessInstruction;
+  if (options.checkIntakeReadiness && draft.initial_prompt.endsWith(readinessSuffix)) {
+    draft.initial_prompt = draft.initial_prompt.slice(0, -readinessSuffix.length);
+  }
   const settings = await loadSettings();
   const requestedGenerationModel = configModelFromDraft(parsedContextConfig) || await resolveConfiguredModel(settings.planner_generation_model);
   const registry = AgentRegistry.getInstance();
@@ -286,7 +303,7 @@ export async function generatePlan(options: GeneratePlanOptions): Promise<Plan> 
     const repairModel = await resolveConfiguredModel();
     const repairRoute = registry.beginRoutingSession(parseRoutingModel(repairModel));
     const result = await callLLMForPlan({
-      ...llmOptions, mode: 'generate', fullContext, worktreePath, tokenLimit: config.tokenLimit,
+      ...llmOptions, mode: 'generate', fullContext: options.checkIntakeReadiness ? fullContext + readinessSuffix : fullContext, checkIntakeReadiness: options.checkIntakeReadiness, worktreePath, tokenLimit: config.tokenLimit,
       granularity: config.granularity, repairModel, repairRoutingSession: repairRoute,
     });
     enforcementMetadata = result.enforcementMetadata;
@@ -329,7 +346,7 @@ export async function generatePlan(options: GeneratePlanOptions): Promise<Plan> 
       brief: draft.initial_prompt, repository: draft.repository, context: fullContext ?? '',
       plan: validatedPlan, settings, overrides, checkIntakeReadiness: options.checkIntakeReadiness,
     });
-    validatedPlan = reviewed.plan;
+    validatedPlan = options.checkIntakeReadiness ? normalizeReviewedIntakePlan(reviewed.plan) : reviewed.plan;
     finalTrace = await updateGenerationTrace(draftId, 'peer_review', 'completed', { runId, data: { generationModel, cycles: reviewed.cycles } });
   }
 

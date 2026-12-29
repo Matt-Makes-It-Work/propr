@@ -469,11 +469,14 @@ export function preserveRepoSettings(
   for (const entry of previousRepos) {
     if (entry.needsInputLabel) labels.set(repositoryKeyOf(entry.name), entry.needsInputLabel);
   }
+  const changed = new Set<string>();
   for (const [index, entry] of normalizedRepos.entries()) {
+    const key = repositoryKeyOf(entry.name);
     const incoming = incomingRepos[index] as Partial<RepoToMonitor>;
     const previous = previousRepos.find(repo => repo.id === entry.id);
-    if (incoming.needsInputLabel !== undefined && entry.needsInputLabel && previous?.needsInputLabel !== entry.needsInputLabel) {
-      labels.set(repositoryKeyOf(entry.name), entry.needsInputLabel);
+    if (!changed.has(key) && incoming.needsInputLabel !== undefined && entry.needsInputLabel && (previous?.needsInputLabel ?? labels.get(key) ?? 'human-intervention-needed') !== entry.needsInputLabel) {
+      changed.add(key);
+      labels.set(key, entry.needsInputLabel);
     }
   }
   const withLabels = normalizedRepos.map(repo => ({ ...repo, needsInputLabel: labels.get(repositoryKeyOf(repo.name)) ?? 'human-intervention-needed' }));
