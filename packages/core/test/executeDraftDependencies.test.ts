@@ -26,6 +26,7 @@ const octokit = {
       nextIssue += 1;
       return { data: { id: nextIssue * 1000, number: nextIssue, html_url: `https://github.com/acme/repo/issues/${nextIssue}`, title: args.title } };
     }
+    if (route === 'GET /repos/{owner}/{repo}/issues/{issue_number}') return { data: { id: Number(args.issue_number) * 1000 } };
     if (route.includes('/dependencies/blocked_by') && dependencyFailure) throw dependencyFailure;
     if (route === 'GET /repos/{owner}/{repo}/issues/{issue_number}/dependencies/blocked_by') return { data: [] };
     if (route === 'POST /repos/{owner}/{repo}/issues/{issue_number}/dependencies/blocked_by') {
@@ -158,5 +159,24 @@ test('publication creates a tracking issue only for Epic batches', async () => {
     const before = nextIssue;
     await executeDraft(draftId, 'user-1');
     assert.equal(nextIssue - before, useEpic ? 3 : 2);
+  }
+});
+
+test('REST commits publication completion with the Epic hierarchy already processed', async () => {
+  await database('system_configs').insert({ key: 'epic_tracking_issue_enabled', value: 'true' }).onConflict('key').merge();
+  for (const prelinked of [false, true]) {
+    const draftId = prelinked ? 'rest-existing-epic' : 'rest-new-epic';
+    await insertDraft(draftId, [task('First'), task('Second')]);
+    await database('task_drafts').where({ draft_id: draftId }).update({
+      context_config: JSON.stringify({ useEpic: true, ...(prelinked && { epicTrackingIssue: 90 }) }),
+    });
+    await database.raw(`CREATE TRIGGER require_epic_before_completion BEFORE UPDATE OF status ON task_drafts
+      WHEN NEW.status = 'executed' AND json_array_length(NEW.context_config, '$.epicTrackingIssueSubIssues') IS NOT 2
+      BEGIN SELECT RAISE(ABORT, 'Missing Epic attachments at completion'); END`);
+    try {
+      assert.equal((await executeDraft(draftId, 'user-1')).success, true);
+    } finally {
+      await database.raw('DROP TRIGGER require_epic_before_completion');
+    }
   }
 });

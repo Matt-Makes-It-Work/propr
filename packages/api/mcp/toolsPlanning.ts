@@ -81,7 +81,7 @@ export function addPlanningTools(tools: McpTool[], deps: ToolDeps, planner: Retu
       const revisions = await listPlanRevisions(db, args.planId);
       return ok({ ...draft, generation_trace: undefined, peerReview: context.peerReview,
         peerReviewHistory: parseGenerationTrace(draft.generation_trace).steps.filter(step => step.name === 'peer_review').map(step => step.data),
-        context_config: undefined, plan_cause: undefined, landed_at: undefined, landedAt: draft.landed_at ?? null, epicTrackingIssue: storedEpicTrackingIssue(context), baseBranch: typeof context.baseBranch === 'string' && context.baseBranch.trim() ? context.baseBranch.trim() : null, epicOnComplete: resolveEpicOnComplete(context.epicOnComplete), publication: publicationSummary(context.publication), dependencyLinks: summarizePlanDependencyLinks(context.dependencyLinks),
+        context_config: undefined, plan_cause: undefined, landed_at: undefined, landedAt: draft.landed_at ?? null, epicTrackingIssue: storedEpicTrackingIssue(context), baseBranch: typeof context.baseBranch === 'string' && context.baseBranch.trim() ? context.baseBranch.trim() : null, epicOnComplete: resolveEpicOnComplete(context.epicOnComplete), publication: context.pendingPublicationEpic ? { state: 'pending_epic' } : publicationSummary(context.publication), dependencyLinks: summarizePlanDependencyLinks(context.dependencyLinks),
         // Whether graph epics schedule by the GitHub "blocked by" links (read back) or by the stored copy, and why.
         dependencyLinksReadback: await readPlanDependencyReadbackSummary(args.planId, draft.context_config, db),
         attachments: attachments.map(({ id, originalName, mimeType, size }: Record<string, unknown>) => ({ id, originalName, mimeType, size })),
@@ -207,6 +207,40 @@ export function addPlanningTools(tools: McpTool[], deps: ToolDeps, planner: Retu
       // issue records one, so an interrupted attempt's resume reads the same ids.
       const storedTasks = validatePublicationPlan(draft.plan_json, publicationPlan);
       const tasks = publicationPlanItems(storedTasks);
+      const [owner, repo] = args.repository.split('/');
+      // Epic helpers update the context themselves. Compare the current snapshot
+      // when releasing the obligation so a concurrent change cannot be erased.
+      const finishEpic = async (token: string, children: number[]) => {
+        const pending = () => db('task_drafts').where({ draft_id: args.planId, repository: args.repository, status: 'executed' })
+          .whereRaw("json_extract(context_config, '$.pendingPublicationEpic') = ?", [token]);
+        const snapshot = await pending().first('context_config');
+        if (!snapshot) throw new McpError('PRECONDITION_FAILED', 'Epic publication state changed.', 409);
+        const trackingDeps = { database: db, request: async (route: string, params: Record<string, unknown>) => {
+          const before = await pending().first('context_config');
+          await policy.repository(principal, args.repository, !route.startsWith('GET '));
+          if (!before || !await pending().where({ context_config: before.context_config }).first('draft_id')) throw new McpError('PRECONDITION_FAILED', 'Epic publication state changed.', 409);
+          return principal.github.request(route, params);
+        } };
+        let trackingIssue = storedEpicTrackingIssue(snapshot.context_config);
+        if (trackingIssue === null) {
+          trackingIssue = await ensureEpicTrackingIssue({ draftId: args.planId, owner, repo, publication: true }, { ...trackingDeps, enabled: true });
+        } else {
+          await syncEpicTrackingIssue(args.planId, trackingDeps);
+        }
+        const latest = await pending().first('context_config');
+        const context = parseContextConfig(latest?.context_config);
+        const attached = context.epicTrackingIssueSubIssues;
+        if (trackingIssue !== null && storedEpicTrackingIssue(context) === trackingIssue && Array.isArray(attached) && children.every(number => attached.includes(number))) {
+          delete context.pendingPublicationEpic;
+          return Boolean(await pending().where({ context_config: latest.context_config }).update({ context_config: JSON.stringify(context) }));
+        }
+        return false;
+      };
+      if (args.resume && draft.status === 'executed' && typeof initialContext.pendingPublicationEpic === 'string') {
+        const issues = storedTasks.map(task => ({ number: Number(task.issue_number), url: task.issue_url, title: task.title }));
+        const finished = await finishEpic(initialContext.pendingPublicationEpic, issues.map(issue => issue.number));
+        return ok({ planId: args.planId, issues, resumed: true, adopted: [], ...(!finished && { pendingEpicSetup: true }), dependencyLinks: initialContext.dependencyLinks });
+      }
       const assignedItemIds = tasks.some((task, index) => task.id !== storedTasks[index]?.id);
       const partial = args.resume ? partialPublication(initialContext.publication) : undefined;
       const active = args.resume ? parseActivePublication(initialContext.publication) : undefined;
@@ -256,7 +290,6 @@ export function addPlanningTools(tools: McpTool[], deps: ToolDeps, planner: Retu
       if (!claimed) throw new McpError('PRECONDITION_FAILED', args.resume
         ? 'Plan is no longer available to resume. Read it again and confirm its publication is still recoverable.'
         : 'Plan is already published or busy.', 409);
-      const [owner, repo] = args.repository.split('/');
       const created = new Map<number, PublishedIssue>((priorPublication?.created ?? []).map(issue => [issue.index, issue]));
       const adopted: number[] = [];
 
@@ -439,6 +472,9 @@ export function addPlanningTools(tools: McpTool[], deps: ToolDeps, planner: Retu
       if (dependencyLinks) finalContext.dependencyLinks = dependencyLinks; else delete finalContext.dependencyLinks;
       const linkedTasks = tasks.map((task, index) => ({ ...task,
         issue_number: created.get(index)!.number, issue_url: created.get(index)!.url }));
+      const needsEpic = storedEpicTrackingIssue(finalContext) !== null || (tasks.length > 1 && finalContext.useEpic === true
+        && await loadEpicTrackingIssueEnabled((key, fallback) => getConfigWithClient(key, fallback, db)));
+      if (needsEpic) finalContext.pendingPublicationEpic = activePublication.attemptId;
       const completed = await (async () => {
         try {
           return await db('task_drafts').where({ draft_id: args.planId, status: 'executing',
@@ -451,17 +487,8 @@ export function addPlanningTools(tools: McpTool[], deps: ToolDeps, planner: Retu
         }
       })();
       if (!completed) await requireClaim({ index: tasks.length - 1, title: String(tasks.at(-1)?.title || `Task ${tasks.length}`) });
-      const trackingDeps = { database: db, request: async (route: string, params: Record<string, unknown>) => {
-        await policy.repository(principal, args.repository, !route.startsWith('GET '));
-        return principal.github.request(route, params);
-      } };
-      if (completed && tasks.length > 1 && finalContext.useEpic === true && storedEpicTrackingIssue(finalContext) === null) {
-        const enabled = await loadEpicTrackingIssueEnabled((key, fallback) => getConfigWithClient(key, fallback, db));
-        await ensureEpicTrackingIssue({ draftId: args.planId, owner, repo, publication: true }, { ...trackingDeps, enabled });
-      } else if (completed) {
-        await syncEpicTrackingIssue(args.planId, trackingDeps);
-      }
-      return ok({ planId: args.planId, issues, resumed: Boolean(args.resume), adopted, ...(dependencyLinks ? { dependencyLinks } : {}) });
+      const finished = !needsEpic || await finishEpic(activePublication.attemptId, issues.map(issue => issue.number));
+      return ok({ planId: args.planId, issues, resumed: Boolean(args.resume), adopted, ...(!finished && { pendingEpicSetup: true }), ...(dependencyLinks ? { dependencyLinks } : {}) });
     } });
 
   addPlanImplementationTool(tools, deps, planner, target);

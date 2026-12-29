@@ -894,11 +894,13 @@ test('losing the draft claim during issue creation prevents the old publisher fr
   assert.deepEqual(await db('plan_issues').where({ draft_id: id }), []);
 });
 
-for (const { prelinked, revoke } of [
+for (const { prelinked, revoke, interrupt, refused } of [
   { prelinked: false, revoke: false }, { prelinked: true, revoke: false },
+  { prelinked: true, refused: true },
+  { prelinked: false, interrupt: true }, { prelinked: true, interrupt: true },
   { prelinked: false, revoke: true }, { prelinked: true, revoke: true },
 ]) {
-  const outcome = revoke ? 'blocks writes after revocation' : 'attaches every child';
+  const outcome = refused ? 'retains unverified attachments' : interrupt ? 'resumes after children commit' : revoke ? 'blocks writes after revocation' : 'attaches every child';
   test(`publish_plan ${outcome} for a ${prelinked ? 'pre-linked' : 'new'} Epic`, async t => {
     const id = '10000000-0000-4000-8000-000000000001';
     const db = await setup(t, id, tasks.slice(0, 2));
@@ -916,19 +918,46 @@ for (const { prelinked, revoke } of [
         const number = args.type === 'Epic' ? 90 : ++child;
         return { data: { number, title: args.title, html_url: `https://github.com/acme/repo/issues/${number}` } };
       }
-      if (route.endsWith('/sub_issues')) attachments.push([args.issue_number, args.sub_issue_id]);
+      if (route.endsWith('/sub_issues')) {
+        attachments.push([args.issue_number, args.sub_issue_id]);
+        if (refused) throw Object.assign(new Error('Attachment refused'), { status: 422 });
+      }
+      if (route.endsWith('/parent')) {
+        const number = args.issue_number === 1 ? 90 : 91;
+        return { data: { number, url: `https://api.github.com/repos/acme/repo/issues/${number}` } };
+      }
       return { data: { id: Number(args.issue_number) + 100 } };
     }) as McpPrincipal['github']['request'];
     const draft = await db('task_drafts').where({ draft_id: id }).first();
     let denials = 0;
-    await tools(db, request, async (_principal, _repository, write) => {
+    const publisher = tools(db, request, async (_principal, _repository, write) => {
       if (write && revoke && child === 2) {
         denials++;
         throw new McpError('REPOSITORY_FORBIDDEN', 'Write access revoked', 403);
       }
-    }).callPublish(id, draft.mcp_revision, 'publish-epic');
+    });
+    if (interrupt) {
+      const stop = (_result: unknown, query: { sql: string; bindings: unknown[] }) => {
+        if (query.sql.startsWith('update `task_drafts`') && query.bindings.includes('executed')) {
+          db.off('query-response', stop);
+          throw new Error('Interrupted after commit');
+        }
+      };
+      db.on('query-response', stop);
+      await assert.rejects(publisher.callPublish(id, draft.mcp_revision, 'publish-epic'));
+      const saved = await db('task_drafts').where({ draft_id: id }).first();
+      assert.equal(saved.status, 'executed');
+      assert.equal(epics, 0);
+      assert.deepEqual(attachments, []);
+      await publisher.callPublish(id, saved.mcp_revision, 'resume-epic', true);
+    } else {
+      await publisher.callPublish(id, draft.mcp_revision, 'publish-epic');
+    }
+    const saved = await db('task_drafts').where({ draft_id: id }).first();
+    assert.equal(Boolean(JSON.parse(saved.context_config).pendingPublicationEpic), Boolean(revoke || refused));
+    if (refused) assert.deepEqual(JSON.parse(saved.context_config).epicTrackingIssueSubIssues, [1]);
     assert.equal(child, 2);
-    assert.equal(denials > 0, revoke);
+    assert.equal(denials > 0, Boolean(revoke));
     assert.equal(epics, revoke || prelinked ? 0 : 1);
     assert.deepEqual(attachments, revoke ? [] : [[90, 101], [90, 102]]);
   });

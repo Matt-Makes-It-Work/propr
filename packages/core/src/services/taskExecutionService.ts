@@ -296,9 +296,22 @@ export async function executeDraft(draftId: string, userId: string, correlationI
     correlatedLogger.warn({ draftId, err: (linkError as Error).message }, 'Failed to sync GitHub dependency links');
   }
 
+  // Multi-issue epic batches create/reuse their typed Epic tracking issue on publish when
+  // `epic_tracking_issue_enabled` is on; plans that already have a tracking issue sync new issues.
+  if (results.length > 0) {
+    const current = await db!('task_drafts').where({ draft_id: draftId }).first('context_config');
+    const publishedConfig = parseContextConfig(current?.context_config ?? '{}');
+    const githubRequest = (route: string, parameters: Record<string, unknown>) => octokit.request(route, parameters);
+    if (planJson.length > 1 && publishedConfig.useEpic === true && storedEpicTrackingIssue(publishedConfig) === null) {
+      await ensureEpicTrackingIssue({ draftId, owner, repo: repoName, publication: true }, { request: githubRequest, log: correlatedLogger });
+    } else {
+      await syncEpicTrackingIssue(draftId, { request: githubRequest, log: correlatedLogger });
+    }
+  }
+
   // The context was read when the publication began: a deferred-generation setting saved meanwhile
   // (turning the automation off) and the chain's marker are kept as they are now, not restored from it.
-  const publishedConfig = await db!.transaction(async trx => {
+  await db!.transaction(async trx => {
     const current = await lockPlanRow<{ context_config: string | TaskExecutionContextConfig }>(trx, draftId, ['context_config']);
     const updatedConfig = buildExecutionContextConfig(parseContextConfig(current?.context_config ?? '{}'), results, failures);
     delete updatedConfig[DEPENDENCY_LINKS_READBACK_KEY];
@@ -312,19 +325,7 @@ export async function executeDraft(draftId: string, userId: string, correlationI
         context_config: JSON.stringify(updatedConfig),
         updated_at: trx.fn.now()
       });
-    return updatedConfig;
   });
-
-  // Multi-issue epic batches create/reuse their typed Epic tracking issue on publish when
-  // `epic_tracking_issue_enabled` is on; plans that already have a tracking issue sync new issues.
-  if (results.length > 0) {
-    const githubRequest = (route: string, parameters: Record<string, unknown>) => octokit.request(route, parameters);
-    if (planJson.length > 1 && publishedConfig.useEpic === true && storedEpicTrackingIssue(publishedConfig) === null) {
-      await ensureEpicTrackingIssue({ draftId, owner, repo: repoName, publication: true }, { request: githubRequest, log: correlatedLogger });
-    } else {
-      await syncEpicTrackingIssue(draftId, { request: githubRequest, log: correlatedLogger });
-    }
-  }
 
   // Emit completion event
   await eventPublisher.publishDraftUpdate({

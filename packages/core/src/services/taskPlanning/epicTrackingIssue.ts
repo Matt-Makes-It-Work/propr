@@ -125,9 +125,15 @@ export async function attachEpicSubIssues(
                 return { attached, unavailable: true };
             }
             if (status === 422) {
-                // Already attached (a retry), or the issue already has another parent: either way not retried.
-                log.debug({ owner, repo, trackingIssue, issueNumber, error: (error as Error)?.message }, 'Sub-issue not attached: GitHub refused it as already linked');
-                attached.push(issueNumber);
+                // A refused attachment can also mean the child belongs to another parent.
+                try {
+                    const parent = await request('GET /repos/{owner}/{repo}/issues/{issue_number}/parent', { owner, repo, issue_number: issueNumber });
+                    const { url } = parent.data as { url?: unknown };
+                    const expectedPath = `/repos/${owner}/${repo}/issues/${trackingIssue}`.toLowerCase();
+                    if (typeof url === 'string' && new URL(url).pathname.toLowerCase().endsWith(expectedPath)) attached.push(issueNumber);
+                } catch (readError) {
+                    log.debug({ trackingIssue, issueNumber, error: (readError as Error)?.message }, 'Could not verify the current parent');
+                }
                 continue;
             }
             log.warn({ owner, repo, trackingIssue, issueNumber, status, error: (error as Error)?.message }, 'Could not attach a plan issue as a sub-issue of the epic tracking issue');
@@ -385,9 +391,9 @@ async function releaseClaim(database: Knex, draftId: string, token: string, { se
     }
 }
 
-async function storeAttached(database: Knex, draftId: string, attached: readonly number[], log: Log): Promise<void> {
+async function storeAttached(database: Knex, draftId: string, trackingIssue: number, attached: readonly number[], log: Log): Promise<void> {
     try {
-        await updateContext(database, draftId, context => ({ ...context, [SUB_ISSUES_KEY]: [...new Set([...storedSubIssues(context), ...attached])] }));
+        await updateContext(database, draftId, context => storedEpicTrackingIssue(context) !== trackingIssue ? null : ({ ...context, [SUB_ISSUES_KEY]: [...new Set([...storedSubIssues(context), ...attached])] }));
     } catch (error) {
         log.debug({ draftId, error: (error as Error)?.message }, 'Could not record the attached sub-issues');
     }
@@ -410,7 +416,7 @@ async function attachMissingSubIssues(
     const missing = issues.map(issue => issue.number).filter(number => !known.has(number));
     if (!missing.length) return;
     const { attached } = await attachEpicSubIssues(request, { owner, repo, trackingIssue, issueNumbers: missing }, log);
-    if (attached.length) await storeAttached(database, draftId, attached, log);
+    if (attached.length) await storeAttached(database, draftId, trackingIssue, attached, log);
 }
 
 /**
