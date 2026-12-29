@@ -39,7 +39,7 @@ async function setup(t: { after: (fn: () => Promise<void>) => void }, id: string
   return db;
 }
 
-function tools(db: Knex, request: McpPrincipal['github']['request'], authorize: () => Promise<void> = async () => {}) {
+function tools(db: Knex, request: McpPrincipal['github']['request'], authorize: (principal: McpPrincipal, repository: string, write?: boolean) => Promise<void> = async () => {}) {
   const principal = { user: { id: userId }, grant: { id: 'grant-1' }, github: { request } } as unknown as McpPrincipal;
   const deps: ToolDeps = { db, policy: { repository: authorize } as unknown as McpPolicy,
     taskQueue: {} as never, redisClient: {} as never, runtimeBuildQueue: {} as never };
@@ -894,8 +894,12 @@ test('losing the draft claim during issue creation prevents the old publisher fr
   assert.deepEqual(await db('plan_issues').where({ draft_id: id }), []);
 });
 
-for (const prelinked of [false, true]) {
-  test(`publish_plan attaches every child to a ${prelinked ? 'pre-linked' : 'new'} Epic`, async t => {
+for (const { prelinked, revoke } of [
+  { prelinked: false, revoke: false }, { prelinked: true, revoke: false },
+  { prelinked: false, revoke: true }, { prelinked: true, revoke: true },
+]) {
+  const outcome = revoke ? 'blocks writes after revocation' : 'attaches every child';
+  test(`publish_plan ${outcome} for a ${prelinked ? 'pre-linked' : 'new'} Epic`, async t => {
     const id = '10000000-0000-4000-8000-000000000001';
     const db = await setup(t, id, tasks.slice(0, 2));
     await db('system_configs').insert({ key: 'epic_tracking_issue_enabled', value: 'true' })
@@ -916,8 +920,16 @@ for (const prelinked of [false, true]) {
       return { data: { id: Number(args.issue_number) + 100 } };
     }) as McpPrincipal['github']['request'];
     const draft = await db('task_drafts').where({ draft_id: id }).first();
-    await tools(db, request).callPublish(id, draft.mcp_revision, 'publish-epic');
-    assert.equal(epics, prelinked ? 0 : 1);
-    assert.deepEqual(attachments, [[90, 101], [90, 102]]);
+    let denials = 0;
+    await tools(db, request, async (_principal, _repository, write) => {
+      if (write && revoke && child === 2) {
+        denials++;
+        throw new McpError('REPOSITORY_FORBIDDEN', 'Write access revoked', 403);
+      }
+    }).callPublish(id, draft.mcp_revision, 'publish-epic');
+    assert.equal(child, 2);
+    assert.equal(denials > 0, revoke);
+    assert.equal(epics, revoke || prelinked ? 0 : 1);
+    assert.deepEqual(attachments, revoke ? [] : [[90, 101], [90, 102]]);
   });
 }

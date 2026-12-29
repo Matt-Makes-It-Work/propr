@@ -85,7 +85,7 @@ export async function recordPublishedDependencies(db: Knex, claim: PublicationCl
  * failures are returned per link and never thrown; only a claim error is.
  */
 export async function linkPublishedDependencies(options: {
-  authorizeRepository: (repository: string) => Promise<void>;
+  authorizeRepository: (repository: string, write: boolean) => Promise<void>;
   principal: McpPrincipal; repository: string; tasks: unknown[];
   issues: ReadonlyMap<number, { number: number; id?: number }>;
   leaseDeadline: () => number; renewClaim: () => Promise<void>;
@@ -94,7 +94,8 @@ export async function linkPublishedDependencies(options: {
   const issues = [...options.issues.values()];
   const request: GitHubRequest = async (route, parameters) => {
     const target = `${parameters.owner}/${parameters.repo}`;
-    if (target.toLowerCase() !== options.repository.toLowerCase()) await options.authorizeRepository(target);
+    const write = !route.startsWith('GET ');
+    if (write || target.toLowerCase() !== options.repository.toLowerCase()) await options.authorizeRepository(target, write);
     return withinPublicationLease(options.leaseDeadline(), signal =>
       options.principal.github.request(route, { ...parameters, request: { signal } }));
   };

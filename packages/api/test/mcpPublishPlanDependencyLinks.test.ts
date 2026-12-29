@@ -70,9 +70,9 @@ function fakeGitHub(options: FakeOptions = {}) {
   return { request, calls, links, remote };
 }
 
-function tools(db: Knex, request: McpPrincipal['github']['request']) {
+function tools(db: Knex, request: McpPrincipal['github']['request'], authorize: (principal: McpPrincipal, repository: string, write?: boolean) => Promise<void> = async () => {}) {
   const principal = { user: { id: userId }, grant: { id: 'grant-1' }, github: { request } } as unknown as McpPrincipal;
-  const deps: ToolDeps = { db, policy: { repository: async () => {} } as unknown as McpPolicy,
+  const deps: ToolDeps = { db, policy: { repository: authorize } as unknown as McpPolicy,
     taskQueue: {} as never, redisClient: {} as never, runtimeBuildQueue: {} as never };
   const catalog = createToolCatalog(deps);
   const publish = catalog.find(tool => tool.name === 'publish_plan')!;
@@ -204,4 +204,16 @@ test('a plan without dependencies makes no additional GitHub calls', async t => 
   assert.equal(result.dependencyLinks, undefined);
   assert.deepEqual(github.calls, ['POST /repos/{owner}/{repo}/issues', 'POST /repos/{owner}/{repo}/issues']);
   assert.equal((await callGet(id)).dependencyLinks, null);
+});
+
+test('revoking write access after listing blockers prevents attachment', async t => {
+  const id = '30000000-0000-4000-8000-000000000001';
+  const db = await setup(t, id, [task('api'), task('ui', ['api'])]);
+  const github = fakeGitHub();
+  const { callPublish, callGet } = tools(db, github.request, async (_principal, _repository, write) => {
+    if (write && github.calls.includes(LIST)) throw new McpError('REPOSITORY_FORBIDDEN', 'Write access revoked', 403);
+  });
+  await callPublish(id, await revision(db, id), 'revoked');
+  assert.equal(github.calls.includes(ADD), false);
+  assert.equal((await callGet(id)).dependencyLinks?.failed.length, 1);
 });

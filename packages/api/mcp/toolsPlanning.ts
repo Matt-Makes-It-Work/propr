@@ -428,7 +428,7 @@ export function addPlanningTools(tools: McpTool[], deps: ToolDeps, planner: Retu
       }
       // Second pass, once every issue exists: GitHub "blocked by" links. Best
       // effort; only losing the claim (or failing to renew it) stops publication.
-      const dependencyLinks = await linkPublishedDependencies({ principal, authorizeRepository: repository => policy.repository(principal, repository), repository: args.repository, tasks, issues: created, leaseDeadline: () => leaseDeadline,
+      const dependencyLinks = await linkPublishedDependencies({ principal, authorizeRepository: (repository, write) => policy.repository(principal, repository, write), repository: args.repository, tasks, issues: created, leaseDeadline: () => leaseDeadline,
         renewClaim: () => requireClaim({ index: tasks.length - 1, title: String(tasks.at(-1)?.title || `Task ${tasks.length}`) }, true) });
       const issues = tasks.map((task, index) => ({ ...created.get(index)!, title: String(task.title) }))
         .map(({ number, url, title }) => ({ number, url, title }));
@@ -452,7 +452,7 @@ export function addPlanningTools(tools: McpTool[], deps: ToolDeps, planner: Retu
       })();
       if (!completed) await requireClaim({ index: tasks.length - 1, title: String(tasks.at(-1)?.title || `Task ${tasks.length}`) });
       const trackingDeps = { database: db, request: async (route: string, params: Record<string, unknown>) => {
-        await policy.repository(principal, args.repository);
+        await policy.repository(principal, args.repository, !route.startsWith('GET '));
         return principal.github.request(route, params);
       } };
       if (completed && tasks.length > 1 && finalContext.useEpic === true && storedEpicTrackingIssue(finalContext) === null) {
