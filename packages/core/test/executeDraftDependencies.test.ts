@@ -16,10 +16,15 @@ const blockedBy: string[] = [];
 let dependencyFailure: Error | undefined;
 // Issue creation for this title fails, as an external GitHub failure would.
 let failingTitle: string | undefined;
+let refusedChild: number | undefined;
 const octokit = {
   request: async (route: string, args: Record<string, unknown>) => {
     posted.push(route);
-    if (route === 'POST /repos/{owner}/{repo}/issues' && args.title === failingTitle) {
+    if (route.endsWith('/sub_issues') && args.sub_issue_id === Number(refusedChild) * 1000) {
+      throw Object.assign(new Error('Already parented'), { status: 422 });
+    }
+    if (route.endsWith('/parent')) return { data: { url: 'https://api.github.com/repos/acme/repo/issues/99' } };
+    if (route === 'POST /repos/{owner}/{repo}/issues' && (args.title === failingTitle || (failingTitle && args.title === `[Epic] ${failingTitle}`))) {
       throw Object.assign(new Error('Validation Failed'), { status: 422 });
     }
     if (route === 'POST /repos/{owner}/{repo}/issues') {
@@ -178,5 +183,38 @@ test('REST commits publication completion with the Epic hierarchy already proces
     } finally {
       await database.raw('DROP TRIGGER require_epic_before_completion');
     }
+  }
+});
+
+test('REST retries incomplete Epic setup using the published issues', async () => {
+  for (const creationFailure of [false, true]) {
+    const draftId = `rest-retry-epic-${creationFailure}`;
+    await database('system_configs').insert({ key: 'epic_tracking_issue_enabled', value: 'true' }).onConflict('key').merge();
+    await insertDraft(draftId, [task('First'), task('Second')]);
+    const draft = () => database('task_drafts').where({ draft_id: draftId });
+    await draft().update({ context_config: JSON.stringify({ useEpic: true, ...(!creationFailure && { epicTrackingIssue: 90 }) }) });
+    const children = [nextIssue + 1, nextIssue + 2];
+    if (creationFailure) failingTitle = 'Plan';
+    else refusedChild = children[1];
+    try {
+      const result = await executeDraft(draftId, 'user-1');
+      assert.equal(result.success, false);
+      assert.equal(result.pendingEpicSetup, true);
+      const stored = await draft().first();
+      assert.equal(stored.status, 'failed');
+      const config = JSON.parse(stored.context_config);
+      assert.equal(config.pendingEpicSetup, true);
+      if (!creationFailure) assert.deepEqual(config.epicTrackingIssueSubIssues, children.slice(0, 1));
+    } finally {
+      refusedChild = undefined;
+      failingTitle = undefined;
+    }
+    const result = await executeDraft(draftId, 'user-1');
+    assert.equal(result.success, true);
+    assert.deepEqual(result.results?.map(issue => issue.number), children);
+    assert.equal(nextIssue, children[1] + Number(creationFailure));
+    const stored = await draft().first();
+    assert.equal(stored.status, 'executed');
+    assert.deepEqual(JSON.parse(stored.context_config).epicTrackingIssueSubIssues, children);
   }
 });

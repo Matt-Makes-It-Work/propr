@@ -1,3 +1,4 @@
+import { loadEpicTrackingIssueEnabled } from '../config/configManagerEpicTrackingIssue.js';
 import { db } from '../db/connection.js';
 import { getAuthenticatedOctokit } from '../auth/githubAuth.js';
 import logger, { type EnhancedLogger } from '../utils/logger.js';
@@ -33,6 +34,7 @@ export type { CreatedIssue as IssueLink } from './githubIssueService.js';
 
 export interface ExecutionResult {
   success: boolean;
+  pendingEpicSetup?: boolean;
   alreadyExecuted?: boolean;
   results?: CreatedIssue[];
 }
@@ -56,8 +58,10 @@ type TaskExecutionContextConfig = Partial<TaskDraftConfig> & {
   runUltrafix?: boolean;
   ultrafixGoal?: number | null;
   ultrafixMaxCycles?: number | null;
+  epicTrackingIssueSubIssues?: number[];
   executionResults?: CreatedIssue[];
   executionFailures?: Array<{ taskIndex: number; title: string; error: string }>;
+  pendingEpicSetup?: boolean;
   executedAt?: string;
   /** GitHub "blocked by" links of the last publication; absent for a plan without dependencies. */
   dependencyLinks?: PlanDependencyLinksResult;
@@ -136,10 +140,11 @@ async function validateAndPrepareDraft(
     throw new Error('Unauthorized');
   }
 
-  const isReFinalization = RE_FINALIZABLE_STATUSES.includes(draft.status);
+  const contextConfig = parseContextConfig(draft.context_config);
+  const isReFinalization = !contextConfig.pendingEpicSetup && RE_FINALIZABLE_STATUSES.includes(draft.status);
   // 'executing' status means the handler already validated and set the status atomically
   // This is the normal execution flow, not a re-finalization
-  const isNormalExecution = draft.status === 'review' || draft.status === 'executing';
+  const isNormalExecution = (draft.status === 'failed' && contextConfig.pendingEpicSetup) || draft.status === 'review' || draft.status === 'executing';
 
   if (!isNormalExecution && !isReFinalization) {
     throw new Error(`Draft must be in 'review' status to execute. Current status: ${draft.status}`);
@@ -180,8 +185,6 @@ async function validateAndPrepareDraft(
   if (!owner || !repoName) {
     throw new Error(`Invalid repository format: ${draft.repository}`);
   }
-
-  const contextConfig = parseContextConfig(draft.context_config);
 
   return {
     draft,
@@ -247,63 +250,68 @@ export async function executeDraft(draftId: string, userId: string, correlationI
     }
   });
 
-  try {
-    const summarizationSettings = await loadSummarizationSettings();
-    const titleGenerationModel = await resolveConfiguredModel(
-      resolveEpicTitleGenerationModel(summarizationSettings.agent_alias),
-    );
-    await generateAndSaveTaskTitle({
-      draftId,
-      planJson,
-      model: titleGenerationModel,
-      owner,
-      repoName,
-      oldName: draft.name,
-      correlationId,
-      db
-    });
-  } catch (err) {
-    correlatedLogger.warn({ err: (err as Error).message }, 'Failed to generate task title, keeping original name');
-  }
-
   const octokit = await getAuthenticatedOctokit();
-  const results: CreatedIssue[] = [];
-  const failures: PublishFailure[] = [];
-
-  correlatedLogger.info({ draftId, taskCount: planJson.length }, 'Creating GitHub issues');
-
-  await publishPlanTasks({
-    octokit, owner, repoName, draftId, repository: draft.repository, contextConfig, planJson, totalCount,
-    results, failures, eventPublisher, correlatedLogger, correlationId,
-  });
-
-  await recordPlanIssueDependencies(draftId, planJson);
-
-  // Second pass: link each issue on GitHub as blocked by its prerequisites.
-  // Best effort; failures are recorded per link and never fail the publication.
+  const retry = contextConfig.pendingEpicSetup === true;
+  const results: CreatedIssue[] = retry ? contextConfig.executionResults ?? [] : [];
+  const failures: PublishFailure[] = retry ? contextConfig.executionFailures ?? [] : [];
   let dependencyLinks: PlanDependencyLinksResult | null | undefined;
-  try {
-    dependencyLinks = await syncPlanDependencyLinks({
-      request: (route, parameters) => octokit.request(route, parameters),
-      owner,
-      repo: repoName,
-      plan: planJson,
-      issueNumbers: planJson.map(task => task.issue_number),
-      issueIds: new Map(results.flatMap(issue => issue.id === undefined ? [] : [[issue.number, issue.id] as [number, number]])),
-      logger: correlatedLogger,
+  if (!retry) {
+    try {
+      const summarizationSettings = await loadSummarizationSettings();
+      const titleGenerationModel = await resolveConfiguredModel(
+        resolveEpicTitleGenerationModel(summarizationSettings.agent_alias),
+      );
+      await generateAndSaveTaskTitle({
+        draftId,
+        planJson,
+        model: titleGenerationModel,
+        owner,
+        repoName,
+        oldName: draft.name,
+        correlationId,
+        db
+      });
+    } catch (err) {
+      correlatedLogger.warn({ err: (err as Error).message }, 'Failed to generate task title, keeping original name');
+    }
+
+    correlatedLogger.info({ draftId, taskCount: planJson.length }, 'Creating GitHub issues');
+
+    await publishPlanTasks({
+      octokit, owner, repoName, draftId, repository: draft.repository, contextConfig, planJson, totalCount,
+      results, failures, eventPublisher, correlatedLogger, correlationId,
     });
-  } catch (linkError) {
-    correlatedLogger.warn({ draftId, err: (linkError as Error).message }, 'Failed to sync GitHub dependency links');
+
+    await recordPlanIssueDependencies(draftId, planJson);
+
+    // Second pass: link each issue on GitHub as blocked by its prerequisites.
+    // Best effort; failures are recorded per link and never fail the publication.
+    try {
+      dependencyLinks = await syncPlanDependencyLinks({
+        request: (route, parameters) => octokit.request(route, parameters),
+        owner,
+        repo: repoName,
+        plan: planJson,
+        issueNumbers: planJson.map(task => task.issue_number),
+        issueIds: new Map(results.flatMap(issue => issue.id === undefined ? [] : [[issue.number, issue.id] as [number, number]])),
+        logger: correlatedLogger,
+      });
+    } catch (linkError) {
+      correlatedLogger.warn({ draftId, err: (linkError as Error).message }, 'Failed to sync GitHub dependency links');
+    }
   }
 
+  let trackingIssue: number | null = null;
+  const creationEnabled = results.length > 0 && planJson.length > 1 && (retry || await loadEpicTrackingIssueEnabled());
   // Multi-issue epic batches create/reuse their typed Epic tracking issue on publish when
   // `epic_tracking_issue_enabled` is on; plans that already have a tracking issue sync new issues.
   if (results.length > 0) {
     const current = await db!('task_drafts').where({ draft_id: draftId }).first('context_config');
     const publishedConfig = parseContextConfig(current?.context_config ?? '{}');
     const githubRequest = (route: string, parameters: Record<string, unknown>) => octokit.request(route, parameters);
-    if (planJson.length > 1 && publishedConfig.useEpic === true && storedEpicTrackingIssue(publishedConfig) === null) {
-      await ensureEpicTrackingIssue({ draftId, owner, repo: repoName, publication: true }, { request: githubRequest, log: correlatedLogger });
+    trackingIssue = storedEpicTrackingIssue(publishedConfig);
+    if (creationEnabled && publishedConfig.useEpic === true && trackingIssue === null) {
+      trackingIssue = await ensureEpicTrackingIssue({ draftId, owner, repo: repoName, publication: true }, { enabled: true, request: githubRequest, log: correlatedLogger });
     } else {
       await syncEpicTrackingIssue(draftId, { request: githubRequest, log: correlatedLogger });
     }
@@ -311,28 +319,36 @@ export async function executeDraft(draftId: string, userId: string, correlationI
 
   // The context was read when the publication began: a deferred-generation setting saved meanwhile
   // (turning the automation off) and the chain's marker are kept as they are now, not restored from it.
-  await db!.transaction(async trx => {
+  const pendingEpicSetup = await db!.transaction(async trx => {
     const current = await lockPlanRow<{ context_config: string | TaskExecutionContextConfig }>(trx, draftId, ['context_config']);
     const updatedConfig = buildExecutionContextConfig(parseContextConfig(current?.context_config ?? '{}'), results, failures);
+    const attached = updatedConfig.epicTrackingIssueSubIssues;
+    const required = storedEpicTrackingIssue(updatedConfig) !== null || (creationEnabled && updatedConfig.useEpic === true);
+    const pending = required && results.length > 0 &&
+      (trackingIssue === null || trackingIssue !== storedEpicTrackingIssue(updatedConfig) || !Array.isArray(attached) || !results.every(issue => attached.includes(issue.number)));
+    if (pending) updatedConfig.pendingEpicSetup = true;
+    else delete updatedConfig.pendingEpicSetup;
     delete updatedConfig[DEPENDENCY_LINKS_READBACK_KEY];
     if (dependencyLinks) updatedConfig.dependencyLinks = dependencyLinks;
     else if (dependencyLinks === null) delete updatedConfig.dependencyLinks;
     await trx('task_drafts')
       .where({ draft_id: draftId })
       .update({
-        status: 'executed',
+        status: pending ? 'failed' : 'executed',
         plan_json: JSON.stringify(planJson),
         context_config: JSON.stringify(updatedConfig),
         updated_at: trx.fn.now()
       });
+    return pending;
   });
 
   // Emit completion event
   await eventPublisher.publishDraftUpdate({
     draftId,
     step: 'execution',
-    status: failures.length === totalCount ? 'failed' : 'completed',
+    status: pendingEpicSetup || failures.length === totalCount ? 'failed' : 'completed',
     data: {
+      ...(pendingEpicSetup && { pendingEpicSetup, error: 'Epic setup is incomplete. Retry finalize to attach the published issues.' }),
       createdCount: results.length,
       totalCount,
       failedCount: failures.length,
@@ -348,7 +364,7 @@ export async function executeDraft(draftId: string, userId: string, correlationI
     draftId,
     issuesCreated: results.length,
     issuesFailed: failures.length
-  }, 'Draft execution completed');
+  }, pendingEpicSetup ? 'Draft publication awaits Epic setup' : 'Draft execution completed');
 
-  return { success: results.length > 0, results };
+  return { success: !pendingEpicSetup && results.length > 0, results, ...(pendingEpicSetup && { pendingEpicSetup }) };
 }
