@@ -27,21 +27,22 @@ const services = { getAuthenticatedOctokit, getGitHubInstallationToken, detectVe
 
 export async function planIssueIntake(issue: DetectedIssue, triggers: string[], deps = services): Promise<DetectedIssue | null> {
     if (issue.labels.some(label => label.toLowerCase() === 'skip-plan')) return issue;
-    const repository = (issue.repoOwner + '/' + issue.repoName).toLowerCase();
-    const config = await intakePlannerRepository(repository);
+    const config = await intakePlannerRepository(issue.repoOwner + '/' + issue.repoName);
     if (!config) return issue;
     const release = await acquireDispatchLock(db, 'intake-' + issue.id);
     if (!release) throw new Error('Issue intake planning is already running');
     try {
-        return await prepareIntakePlan(issue, triggers, repository, config, deps);
+        return await prepareIntakePlan(issue, triggers, config, deps);
     } finally {
         await release();
     }
 }
 
-async function prepareIntakePlan(issue: DetectedIssue, triggers: string[], repository: string, config: RepoToMonitor, deps: typeof services): Promise<DetectedIssue | null> {
+async function prepareIntakePlan(issue: DetectedIssue, triggers: string[], config: RepoToMonitor, deps: typeof services): Promise<DetectedIssue | null> {
+    const repository = config.name;
+    const repositoryKey = repository.toLowerCase();
     const identity = { repository, issue_number: issue.number };
-    const links = await db('plan_issues').whereRaw('lower(plan_issues.repository) = ?', [repository]).where({ issue_number: issue.number }).join('task_drafts', 'task_drafts.draft_id', 'plan_issues.draft_id')
+    const links = await db('plan_issues').whereRaw('lower(plan_issues.repository) = ?', [repositoryKey]).where({ issue_number: issue.number }).join('task_drafts', 'task_drafts.draft_id', 'plan_issues.draft_id')
         .select('plan_issues.id', 'task_drafts.draft_id', 'task_drafts.context_config');
     if (links.some(link => !parseContextConfigRecord(link.context_config).intakeRevision)) return issue;
     const octokit = await deps.getAuthenticatedOctokit();
@@ -61,7 +62,7 @@ async function prepareIntakePlan(issue: DetectedIssue, triggers: string[], repos
     const selectedBranch = baseLabel?.slice('base-'.length) || config.baseBranch;
     const baseBranch = selectedBranch && selectedBranch !== 'HEAD' ? selectedBranch : await readVerifiedRepositoryDefaultBranch(octokit, params);
     if (baseBranch.startsWith('-') || !isValidGitBranchName(baseBranch)) throw new Error('Invalid intake base branch');
-    const revision = createHash('sha256').update(JSON.stringify([repository, issue.number, brief, baseBranch])).digest('hex');
+    const revision = createHash('sha256').update(JSON.stringify([repositoryKey, issue.number, brief, baseBranch])).digest('hex');
     const draftId = uuidv5('propr:issue-intake:' + revision, uuidv5.URL);
     const userId = issue.triggeredBy?.endsWith('[bot]') && current.user?.id
         ? String(current.user.id) : issue.triggeredById || String(current.user?.id ?? 'system');
@@ -90,7 +91,7 @@ async function prepareIntakePlan(issue: DetectedIssue, triggers: string[], repos
         const key = 'intake-needs-input:' + revision;
         const occurredAt = new Date().toISOString();
         const result = await deps.appendRepositoryEvent(db, { repository, domain: 'plan', type: 'start_refused', entityId: draftId, planId: draftId, issueNumber: issue.number,
-            payload: { reason: 'needs_input', questions: questions.slice(0, 500) }, occurredAt, dedupeKey: key });
+            payload: { code: 'NEEDS_INPUT', reason: questions.slice(0, 500), source: 'issue_intake' }, occurredAt, dedupeKey: key });
         if (result.status === 'failed') throw new Error('Could not journal intake questions');
         await deps.createNotificationEvent({ deduplicationKey: key, kind: 'plan', severity: 'warning', title: 'Issue needs clarification',
             body: questions.slice(0, 500), target: { type: 'plan', repository, draftId }, actions: ['dismiss'], occurredAt }, [userId]);
@@ -110,7 +111,7 @@ async function prepareIntakePlan(issue: DetectedIssue, triggers: string[], repos
         });
         const previous = links.find(link => link.draft_id !== draftId);
         if (previous) {
-            await trx('plan_issues').where({ id: previous.id, draft_id: previous.draft_id }).update({ draft_id: draftId, plan_item_id: item.id });
+            await trx('plan_issues').where({ id: previous.id, draft_id: previous.draft_id }).update({ repository, draft_id: draftId, plan_item_id: item.id });
         } else {
             await trx('plan_issues').insert({ ...identity, draft_id: draftId, plan_item_id: item.id }).onConflict(['draft_id','issue_number']).ignore();
         }

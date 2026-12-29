@@ -17,7 +17,7 @@ test('repository intake persists the reviewed specification, replays approvals a
         const { appendRepositoryEvent } = await import('../src/services/repositoryEventJournal.js');
         const { NotificationService } = await import('../src/services/notificationService.js');
         const inbox = new NotificationService({ database: db, publishUpdate: async () => undefined });
-        const config = { id: 'entry', name: 'org/repo', enabled: true, baseBranch: 'stable' };
+        const config = { id: 'entry', name: 'Org/Repo', enabled: true, baseBranch: 'stable' };
         await saveMonitoredRepos([config]);
         const issue: DetectedIssue = { id: 42, number: 1, title: 'Feature', url: '', repoOwner: 'org', repoName: 'repo',
             createdAt: '', updatedAt: '', labels: ['AI'], triggeredById: '99' };
@@ -67,13 +67,19 @@ test('repository intake persists the reviewed specification, replays approvals a
         const link = await db('plan_issues').where({ issue_number: 1 }).first();
         const draft = await db('task_drafts').where({ draft_id: link.draft_id }).first();
         assert.match(draft.initial_prompt, /## Out of scope/);
+        const { loadPlanBriefsForIssues } = await import('../src/services/planScopeBriefs.js');
+        const briefs = await loadPlanBriefsForIssues(config.name, [issue.number]);
+        assert.deepEqual(briefs.map(entry => entry.brief), [draft.initial_prompt]);
         implementation = 'NEEDS_INPUT\nWho can submit the form?';
         comments.push({ body: 'Change the access policy', user: { login: 'author' } });
         assert.equal(await run(), null);
         assert.deepEqual(labels, ['clarify']);
         assert.equal(await run(), null);
         assert.deepEqual(calls, ['generate', 'generate']);
-        assert.equal((await db('repository_events').where({ issue_number: 1, type: 'start_refused' })).length, 1);
+        const refusals = await db('repository_events').where({ issue_number: 1, type: 'start_refused' });
+        assert.deepEqual(refusals.map(event => JSON.parse(event.payload)), [
+            { code: 'NEEDS_INPUT', reason: 'Who can submit the form?', source: 'issue_intake' },
+        ]);
         assert.equal((await db('notification_events').where({ kind: 'plan', severity: 'warning' })).length, 1);
         assert.match(comments.at(-1)!.body, /Who can submit the form/);
         await db('task_drafts').where({ draft_id: link.draft_id }).update({ context_config: '{}' });
