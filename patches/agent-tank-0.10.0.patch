@@ -125,7 +125,7 @@ index 0000000..5be2e0e
 +
 +module.exports = { readRecentFableAllowance };
 diff --git a/src/agents/claude.js b/src/agents/claude.js
-index 0390da1..293c351 100644
+index 0390da1..1a9909e 100644
 --- a/src/agents/claude.js
 +++ b/src/agents/claude.js
 @@ -4,11 +4,12 @@ const { BaseAgent } = require('./base.js');
@@ -150,7 +150,14 @@ index 0390da1..293c351 100644
      this.useApi = options.useApi || false;
      this._apiResponse = null; // Stores the API response when using direct API
      // PTY default: 600s (10 minutes), API mode: 60s (1 minute)
-@@ -77,7 +79,7 @@ class ClaudeAgent extends BaseAgent {
+@@ -71,13 +73,13 @@ class ClaudeAgent extends BaseAgent {
+           'Authorization': `Bearer ${token}`,
+           'anthropic-beta': 'oauth-2025-04-20',
+           'Content-Type': 'application/json',
+-          'User-Agent': 'agent-tank/1.0',
++          'User-Agent': 'claude-code/2.1.0',
+         },
+         timeout,
        }, (res) => {
          let data = '';
          res.on('data', (chunk) => { data += chunk; });
@@ -159,22 +166,192 @@ index 0390da1..293c351 100644
        });
        req.on('error', (err) => resolve({ statusCode: 0, body: err.message }));
        req.on('timeout', () => { req.destroy(); resolve({ statusCode: 0, body: 'timeout' }); });
-@@ -118,6 +120,14 @@ class ClaudeAgent extends BaseAgent {
+@@ -85,9 +87,126 @@ class ClaudeAgent extends BaseAgent {
+     });
+   }
+ 
++  /**
++   * Check whether a /api/oauth/usage failure is due to a token lacking user:profile scope
++   * (e.g. a `claude setup-token` with user:inference only).
++   * @param {{ statusCode?: number, body?: string }} result
++   * @returns {boolean}
++   */
++  _isInsufficientScopeError(result) {
++    if (result?.statusCode !== 403) return false;
++    const body = String(result.body || '');
++    try {
++      const parsed = JSON.parse(body);
++      const code = parsed?.error?.details?.error_code || parsed?.error?.code;
++      if (code) {
++        return code === 'oauth_scope_insufficient';
++      }
++      const message = String(parsed?.error?.message || '');
++      return /does not meet scope requirement\b.*\buser:profile/i.test(message);
++    } catch {
++      return body.includes('oauth_scope_insufficient')
++        || /does not meet scope requirement\b.*\buser:profile/i.test(body);
++    }
++  }
++
++  /**
++   * Record and log an HTTP 429 rate-limit error.
++   * @param {string|undefined} retryAfter
++   */
++  _recordRateLimitError(retryAfter) {
++    const retrySec = Number.parseInt(String(retryAfter || ''), 10);
++    const detail = Number.isFinite(retrySec) && retrySec > 0 ? ` (HTTP 429, retry after ${retrySec}s)` : ' (HTTP 429)';
++    this._lastApiRateLimitError = `Claude usage API rate limited${detail}`;
++    logger.agent(this.name, this._lastApiRateLimitError);
++  }
++
++  /**
++   * Fallback probe against POST /v1/messages to read unified rate-limit response headers
++   * for inference-only OAuth tokens (e.g. `claude setup-token`).
++   * @param {string} token - OAuth access token
++   * @param {number} timeout - Request timeout in milliseconds
++   * @returns {Promise<{ statusCode: number, headers: Object, body: string, retryAfter?: string }>}
++   */
++  _fetchUsageFromMessagesHeaders(token, timeout) {
++    const payload = JSON.stringify({
++      model: 'claude-haiku-4-5-20251001',
++      max_tokens: 1,
++      messages: [{ role: 'user', content: 'hi' }],
++    });
++
++    return new Promise((resolve) => {
++      let settled = false;
++      const finish = (value) => {
++        if (settled) return;
++        settled = true;
++        resolve(value);
++      };
++
++      const req = https.request('https://api.anthropic.com/v1/messages', {
++        method: 'POST',
++        headers: {
++          'Authorization': `Bearer ${token}`,
++          'anthropic-version': '2023-06-01',
++          'anthropic-beta': 'oauth-2025-04-20',
++          'Content-Type': 'application/json',
++          'Content-Length': Buffer.byteLength(payload),
++          'User-Agent': 'claude-cli/2.1.0 (external, cli)',
++        },
++        timeout,
++      }, (res) => {
++        res.resume();
++        finish({
++          statusCode: res.statusCode,
++          headers: res.headers || {},
++          body: '',
++          retryAfter: res.headers?.['retry-after'],
++        });
++      });
++      req.on('error', (err) => finish({ statusCode: 0, headers: {}, body: err.message }));
++      req.on('timeout', () => { req.destroy(); finish({ statusCode: 0, headers: {}, body: 'timeout' }); });
++      req.end(payload);
++    });
++  }
++
++  /**
++   * Convert Anthropic unified rate-limit headers into the /api/oauth/usage schema
++   * expected by normalizeOAuthResponse.
++   * @param {Object} headers - Lowercased HTTP response headers
++   * @returns {Object|null}
++   */
++  _parseUnifiedRateLimitHeaders(headers) {
++    if (!headers || typeof headers !== 'object') return null;
++
++    const parseWindow = (utilKey, resetKey) => {
++      const rawUtil = Number.parseFloat(headers[utilKey]);
++      if (!Number.isFinite(rawUtil)) return null;
++      const utilization = Math.min(100, Math.max(0, rawUtil * 100));
++      const resetEpoch = Number.parseInt(String(headers?.[resetKey] || ''), 10);
++      let resetsAt = null;
++      if (Number.isFinite(resetEpoch) && resetEpoch > 0) {
++        const d = new Date(resetEpoch * 1000);
++        if (Number.isFinite(d.getTime())) {
++          resetsAt = d.toISOString();
++        }
++      }
++      return { utilization, resets_at: resetsAt };
++    };
++
++    const fiveHour = parseWindow('anthropic-ratelimit-unified-5h-utilization', 'anthropic-ratelimit-unified-5h-reset');
++    const sevenDay = parseWindow('anthropic-ratelimit-unified-7d-utilization', 'anthropic-ratelimit-unified-7d-reset');
++    if (!fiveHour && !sevenDay) return null;
++
++    const payload = {};
++    if (fiveHour) payload.five_hour = fiveHour;
++    if (sevenDay) payload.seven_day = sevenDay;
++    return payload;
++  }
++
+   /**
+    * Fetch usage data directly from the Anthropic OAuth usage API.
+    * On 401, attempts a token refresh and retries once.
++   * On 403 oauth_scope_insufficient (setup-token), falls back to /v1/messages headers.
+    * @param {number} timeout - Request timeout in milliseconds
+    * @returns {Promise<Object|null>} The API response or null on failure
+    */
+@@ -98,23 +217,46 @@ class ClaudeAgent extends BaseAgent {
        return null;
      }
  
-+    if (result.statusCode === 429) {
-+      const retrySec = Number.parseInt(String(result.retryAfter || ''), 10);
-+      const detail = Number.isFinite(retrySec) && retrySec > 0 ? ` (HTTP 429, retry after ${retrySec}s)` : ' (HTTP 429)';
-+      this._lastApiRateLimitError = `Claude usage API rate limited${detail}`;
-+      logger.agent(this.name, this._lastApiRateLimitError);
+-    const result = await this._fetchUsageApi(token, timeout);
+-
+-    if (result.statusCode === 200) {
+-      return this._parseUsageResponse(result.body);
+-    }
++    let activeToken = token;
++    let result = await this._fetchUsageApi(activeToken, timeout);
+ 
+     // On 401, try refreshing the token and retry once
+     if (result.statusCode === 401) {
+       logger.agent(this.name, 'API returned 401, attempting token refresh...');
+       const refreshedToken = await this._refreshAndGetToken();
+-      if (refreshedToken) {
+-        const retry = await this._fetchUsageApi(refreshedToken, timeout);
+-        if (retry.statusCode === 200) {
+-          return this._parseUsageResponse(retry.body);
+-        }
+-        logger.agent(this.name, `API retry failed (${retry.statusCode})`);
++      if (!refreshedToken) {
++        return null;
++      }
++      activeToken = refreshedToken;
++      result = await this._fetchUsageApi(activeToken, timeout);
++    }
++
++    if (result.statusCode === 200) {
++      return this._parseUsageResponse(result.body);
++    }
++
++    if (this._isInsufficientScopeError(result)) {
++      logger.agent(this.name, 'OAuth token lacks user:profile scope; falling back to /v1/messages rate-limit headers');
++      const msgResult = await this._fetchUsageFromMessagesHeaders(activeToken, timeout);
++      if (msgResult.statusCode === 429) {
++        this._recordRateLimitError(msgResult.retryAfter);
++        return null;
++      }
++      if (msgResult.statusCode !== 200) {
++        logger.agent(this.name, `Messages header fallback failed with status ${msgResult.statusCode}`);
++        return null;
+       }
++      const headerPayload = this._parseUnifiedRateLimitHeaders(msgResult.headers);
++      if (headerPayload) {
++        logger.agent(this.name, 'Unified rate-limit headers received from /v1/messages');
++        return headerPayload;
++      }
++      logger.agent(this.name, `Messages header fallback failed with status ${msgResult.statusCode}`);
 +      return null;
 +    }
 +
-     if (result.statusCode === 0) {
-       logger.agent(this.name, 'API request error:', result.body);
-     } else {
-@@ -176,6 +186,8 @@ class ClaudeAgent extends BaseAgent {
++    if (result.statusCode === 429) {
++      this._recordRateLimitError(result.retryAfter);
+       return null;
+     }
+ 
+@@ -176,6 +318,8 @@ class ClaudeAgent extends BaseAgent {
     * Falls back to PTY if API fails
     */
    async runCommand() {
@@ -183,7 +360,7 @@ index 0390da1..293c351 100644
      if (this.useApi) {
        logger.agent(this.name, 'Attempting direct API fetch...');
        const apiResponse = await this._runWithApi();
-@@ -183,13 +195,26 @@ class ClaudeAgent extends BaseAgent {
+@@ -183,13 +327,26 @@ class ClaudeAgent extends BaseAgent {
          this._apiResponse = apiResponse;
          return API_RESPONSE_SENTINEL;
        }
@@ -211,7 +388,7 @@ index 0390da1..293c351 100644
    }
  
    getTimeout() { return 30000; }
-@@ -202,11 +227,36 @@ class ClaudeAgent extends BaseAgent {
+@@ -202,11 +359,36 @@ class ClaudeAgent extends BaseAgent {
  
    isReadyForCommands(output) {
      const clean = this.stripAnsi(output);
@@ -248,7 +425,7 @@ index 0390da1..293c351 100644
      const patterns = ['Do you trust', 'trust the files', 'trust this folder', 'Trust this workspace', 'allow access'];
      if (!patterns.some(p => output.toLowerCase().includes(p.toLowerCase()))) return false;
      logger.agent(this.name, 'Detected trust prompt, auto-accepting...');
-@@ -355,7 +405,10 @@ class ClaudeAgent extends BaseAgent {
+@@ -355,7 +537,10 @@ class ClaudeAgent extends BaseAgent {
      }
  
      // Delegate to PTY output parser module
@@ -1124,6 +1301,183 @@ index 570f93b..471f90a 100644
    normalizePace,
    normalizeContextWindow,
    resolveResetsAt,
+diff --git a/test/unit/claude-setup-token.test.cjs b/test/unit/claude-setup-token.test.cjs
+new file mode 100644
+index 0000000..ed70a96
+--- /dev/null
++++ b/test/unit/claude-setup-token.test.cjs
+@@ -0,0 +1,171 @@
++const { test } = require('node:test');
++const assert = require('node:assert/strict');
++const { ClaudeAgent } = require('../../src/agents/claude.js');
++
++test('Claude setup-token falls back to /v1/messages unified rate-limit headers on 403 oauth_scope_insufficient', async () => {
++  const agent = new ClaudeAgent({ useApi: true });
++  agent.fetchMetadata = async () => null;
++  agent._getAuthToken = async () => 'setup-token';
++  agent._fetchUsageApi = async () => ({
++    statusCode: 403,
++    body: JSON.stringify({
++      error: {
++        type: 'permission_error',
++        message: 'OAuth token does not meet scope requirement user:profile',
++        details: { error_code: 'oauth_scope_insufficient' },
++      },
++    }),
++  });
++  agent._fetchUsageFromMessagesHeaders = async () => ({
++    statusCode: 200,
++    headers: {
++      'anthropic-ratelimit-unified-5h-utilization': '0.12',
++      'anthropic-ratelimit-unified-5h-reset': '1798581600',
++      'anthropic-ratelimit-unified-7d-utilization': '0.03',
++      'anthropic-ratelimit-unified-7d-reset': '1798786800',
++    },
++    body: '{}',
++  });
++  agent.spawnProcess = async () => {
++    throw new Error('PTY fallback should not run when messages headers succeed');
++  };
++
++  await agent.refresh();
++
++  assert.equal(agent.error, null);
++  assert.equal(agent.usage.session.percent, 12);
++  assert.equal(agent.usage.session.resetsAt, new Date(1798581600 * 1000).toISOString());
++  assert.equal(agent.usage.weeklyAll.percent, 3);
++  assert.equal(agent.usage.weeklyAll.resetsAt, new Date(1798786800 * 1000).toISOString());
++});
++
++test('Claude setup-token propagates 429 before reading unified headers and skips PTY', async () => {
++  const agent = new ClaudeAgent({ useApi: true });
++  agent.fetchMetadata = async () => null;
++  agent._getAuthToken = async () => 'setup-token';
++  agent._fetchUsageApi = async () => ({
++    statusCode: 403,
++    body: '{"error":{"details":{"error_code":"oauth_scope_insufficient"}}}',
++  });
++  agent._fetchUsageFromMessagesHeaders = async () => ({
++    statusCode: 429,
++    headers: {
++      'anthropic-ratelimit-unified-5h-utilization': '1',
++      'anthropic-ratelimit-unified-5h-reset': '1798581600',
++    },
++    body: '{}',
++    retryAfter: '120',
++  });
++  let spawned = false;
++  agent.spawnProcess = async () => {
++    spawned = true;
++  };
++
++  await agent.refresh();
++
++  assert.equal(agent.error, 'Claude usage API rate limited (HTTP 429, retry after 120s)');
++  assert.equal(spawned, false);
++});
++
++test('Claude does not invoke /v1/messages probe on unrelated 403 mentioning user:profile', async () => {
++  const agent = new ClaudeAgent({ useApi: true });
++  agent.fetchMetadata = async () => null;
++  agent._getAuthToken = async () => 'setup-token';
++  agent._fetchUsageApi = async () => ({
++    statusCode: 403,
++    body: JSON.stringify({
++      error: {
++        code: 'access_denied',
++        message: 'Access denied despite user:profile grant',
++      },
++    }),
++  });
++  let probed = false;
++  agent._fetchUsageFromMessagesHeaders = async () => {
++    probed = true;
++    return { statusCode: 200, headers: {}, body: '{}' };
++  };
++  agent.spawnProcess = async () => {
++    throw new Error('PTY unavailable');
++  };
++
++  await agent.refresh();
++
++  assert.equal(probed, false);
++});
++
++test('Claude rejects non-200 messages fallback even if rate-limit headers are present', async () => {
++  const agent = new ClaudeAgent({ useApi: true });
++  agent.fetchMetadata = async () => null;
++  agent._getAuthToken = async () => 'setup-token';
++  agent._fetchUsageApi = async () => ({
++    statusCode: 403,
++    body: '{"error":{"details":{"error_code":"oauth_scope_insufficient"}}}',
++  });
++  agent._fetchUsageFromMessagesHeaders = async () => ({
++    statusCode: 500,
++    headers: {
++      'anthropic-ratelimit-unified-5h-utilization': '0.12',
++      'anthropic-ratelimit-unified-5h-reset': '1798581600',
++    },
++    body: '{}',
++  });
++  agent.spawnProcess = async () => {
++    throw new Error('PTY fallback attempted');
++  };
++
++  await agent.refresh();
++
++  assert.equal(agent.usage, null);
++  assert.equal(agent.error, 'PTY fallback attempted');
++});
++
++test('Claude sends claude-code/2.1.0 GET and claude-cli/2.1.0 POST haiku probe via https', async () => {
++  const https = require('node:https');
++  const { EventEmitter } = require('node:events');
++  const origRequest = https.request;
++  const requests = [];
++
++  https.request = (url, options, cb) => {
++    const req = new EventEmitter();
++    let reqBody = '';
++    req.write = (chunk) => { reqBody += chunk; };
++    req.end = (chunk) => {
++      if (chunk) reqBody += chunk;
++      requests.push({ url, options, body: reqBody });
++      const res = new EventEmitter();
++      res.resume = () => {};
++      res.statusCode = url.includes('/api/oauth/usage') ? 403 : 200;
++      res.headers = url.includes('/api/oauth/usage')
++        ? {}
++        : { 'anthropic-ratelimit-unified-5h-utilization': '0.05', 'anthropic-ratelimit-unified-5h-reset': '1798581600' };
++      cb(res);
++      res.emit('data', JSON.stringify({ error: { details: { error_code: 'oauth_scope_insufficient' } } }));
++      res.emit('end');
++    };
++    req.destroy = () => {};
++    return req;
++  };
++
++  try {
++    const agent = new ClaudeAgent({ useApi: true });
++    agent._getAuthToken = async () => 'setup-token';
++    const result = await agent._runWithApi(5000);
++
++    assert.equal(requests.length, 2);
++    assert.equal(requests[0].url, 'https://api.anthropic.com/api/oauth/usage');
++    assert.equal(requests[0].options.method, 'GET');
++    assert.equal(requests[0].options.headers['User-Agent'], 'claude-code/2.1.0');
++    assert.equal(requests[1].url, 'https://api.anthropic.com/v1/messages');
++    assert.equal(requests[1].options.method, 'POST');
++    assert.equal(requests[1].options.headers['User-Agent'], 'claude-cli/2.1.0 (external, cli)');
++    assert.deepEqual(JSON.parse(requests[1].body), {
++      model: 'claude-haiku-4-5-20251001',
++      max_tokens: 1,
++      messages: [{ role: 'user', content: 'hi' }],
++    });
++    assert.equal(result.five_hour.utilization, 5);
++  } finally {
++    https.request = origRequest;
++  }
++});
 diff --git a/test/unit/grok-billing.test.cjs b/test/unit/grok-billing.test.cjs
 new file mode 100644
 index 0000000..2461b0c
