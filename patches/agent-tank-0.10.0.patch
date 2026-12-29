@@ -125,7 +125,7 @@ index 0000000..5be2e0e
 +
 +module.exports = { readRecentFableAllowance };
 diff --git a/src/agents/claude.js b/src/agents/claude.js
-index 0390da1..e9d2508 100644
+index 0390da1..1a9909e 100644
 --- a/src/agents/claude.js
 +++ b/src/agents/claude.js
 @@ -4,11 +4,12 @@ const { BaseAgent } = require('./base.js');
@@ -166,7 +166,7 @@ index 0390da1..e9d2508 100644
        });
        req.on('error', (err) => resolve({ statusCode: 0, body: err.message }));
        req.on('timeout', () => { req.destroy(); resolve({ statusCode: 0, body: 'timeout' }); });
-@@ -85,9 +87,116 @@ class ClaudeAgent extends BaseAgent {
+@@ -85,9 +87,126 @@ class ClaudeAgent extends BaseAgent {
      });
    }
  
@@ -219,6 +219,13 @@ index 0390da1..e9d2508 100644
 +    });
 +
 +    return new Promise((resolve) => {
++      let settled = false;
++      const finish = (value) => {
++        if (settled) return;
++        settled = true;
++        resolve(value);
++      };
++
 +      const req = https.request('https://api.anthropic.com/v1/messages', {
 +        method: 'POST',
 +        headers: {
@@ -231,17 +238,16 @@ index 0390da1..e9d2508 100644
 +        },
 +        timeout,
 +      }, (res) => {
-+        let data = '';
-+        res.on('data', (chunk) => { data += chunk; });
-+        res.on('end', () => resolve({
++        res.resume();
++        finish({
 +          statusCode: res.statusCode,
 +          headers: res.headers || {},
-+          body: data,
-+          retryAfter: res.headers['retry-after'],
-+        }));
++          body: '',
++          retryAfter: res.headers?.['retry-after'],
++        });
 +      });
-+      req.on('error', (err) => resolve({ statusCode: 0, headers: {}, body: err.message }));
-+      req.on('timeout', () => { req.destroy(); resolve({ statusCode: 0, headers: {}, body: 'timeout' }); });
++      req.on('error', (err) => finish({ statusCode: 0, headers: {}, body: err.message }));
++      req.on('timeout', () => { req.destroy(); finish({ statusCode: 0, headers: {}, body: 'timeout' }); });
 +      req.end(payload);
 +    });
 +  }
@@ -259,10 +265,14 @@ index 0390da1..e9d2508 100644
 +      const rawUtil = Number.parseFloat(headers[utilKey]);
 +      if (!Number.isFinite(rawUtil)) return null;
 +      const utilization = Math.min(100, Math.max(0, rawUtil * 100));
-+      const resetEpoch = Number.parseInt(String(headers[resetKey] || ''), 10);
-+      const resetsAt = Number.isFinite(resetEpoch) && resetEpoch > 0
-+        ? new Date(resetEpoch * 1000).toISOString()
-+        : null;
++      const resetEpoch = Number.parseInt(String(headers?.[resetKey] || ''), 10);
++      let resetsAt = null;
++      if (Number.isFinite(resetEpoch) && resetEpoch > 0) {
++        const d = new Date(resetEpoch * 1000);
++        if (Number.isFinite(d.getTime())) {
++          resetsAt = d.toISOString();
++        }
++      }
 +      return { utilization, resets_at: resetsAt };
 +    };
 +
@@ -283,7 +293,7 @@ index 0390da1..e9d2508 100644
     * @param {number} timeout - Request timeout in milliseconds
     * @returns {Promise<Object|null>} The API response or null on failure
     */
-@@ -98,23 +207,42 @@ class ClaudeAgent extends BaseAgent {
+@@ -98,23 +217,46 @@ class ClaudeAgent extends BaseAgent {
        return null;
      }
  
@@ -307,7 +317,7 @@ index 0390da1..e9d2508 100644
 -        logger.agent(this.name, `API retry failed (${retry.statusCode})`);
 +      if (!refreshedToken) {
 +        return null;
-       }
++      }
 +      activeToken = refreshedToken;
 +      result = await this._fetchUsageApi(activeToken, timeout);
 +    }
@@ -323,6 +333,10 @@ index 0390da1..e9d2508 100644
 +        this._recordRateLimitError(msgResult.retryAfter);
 +        return null;
 +      }
++      if (msgResult.statusCode !== 200) {
++        logger.agent(this.name, `Messages header fallback failed with status ${msgResult.statusCode}`);
++        return null;
+       }
 +      const headerPayload = this._parseUnifiedRateLimitHeaders(msgResult.headers);
 +      if (headerPayload) {
 +        logger.agent(this.name, 'Unified rate-limit headers received from /v1/messages');
@@ -337,7 +351,7 @@ index 0390da1..e9d2508 100644
        return null;
      }
  
-@@ -176,6 +304,8 @@ class ClaudeAgent extends BaseAgent {
+@@ -176,6 +318,8 @@ class ClaudeAgent extends BaseAgent {
     * Falls back to PTY if API fails
     */
    async runCommand() {
@@ -346,7 +360,7 @@ index 0390da1..e9d2508 100644
      if (this.useApi) {
        logger.agent(this.name, 'Attempting direct API fetch...');
        const apiResponse = await this._runWithApi();
-@@ -183,13 +313,26 @@ class ClaudeAgent extends BaseAgent {
+@@ -183,13 +327,26 @@ class ClaudeAgent extends BaseAgent {
          this._apiResponse = apiResponse;
          return API_RESPONSE_SENTINEL;
        }
@@ -374,7 +388,7 @@ index 0390da1..e9d2508 100644
    }
  
    getTimeout() { return 30000; }
-@@ -202,11 +345,36 @@ class ClaudeAgent extends BaseAgent {
+@@ -202,11 +359,36 @@ class ClaudeAgent extends BaseAgent {
  
    isReadyForCommands(output) {
      const clean = this.stripAnsi(output);
@@ -411,7 +425,7 @@ index 0390da1..e9d2508 100644
      const patterns = ['Do you trust', 'trust the files', 'trust this folder', 'Trust this workspace', 'allow access'];
      if (!patterns.some(p => output.toLowerCase().includes(p.toLowerCase()))) return false;
      logger.agent(this.name, 'Detected trust prompt, auto-accepting...');
-@@ -355,7 +523,10 @@ class ClaudeAgent extends BaseAgent {
+@@ -355,7 +537,10 @@ class ClaudeAgent extends BaseAgent {
      }
  
      // Delegate to PTY output parser module
@@ -1289,10 +1303,10 @@ index 570f93b..471f90a 100644
    resolveResetsAt,
 diff --git a/test/unit/claude-setup-token.test.cjs b/test/unit/claude-setup-token.test.cjs
 new file mode 100644
-index 0000000..de1386d
+index 0000000..ed70a96
 --- /dev/null
 +++ b/test/unit/claude-setup-token.test.cjs
-@@ -0,0 +1,95 @@
+@@ -0,0 +1,171 @@
 +const { test } = require('node:test');
 +const assert = require('node:assert/strict');
 +const { ClaudeAgent } = require('../../src/agents/claude.js');
@@ -1387,6 +1401,82 @@ index 0000000..de1386d
 +  await agent.refresh();
 +
 +  assert.equal(probed, false);
++});
++
++test('Claude rejects non-200 messages fallback even if rate-limit headers are present', async () => {
++  const agent = new ClaudeAgent({ useApi: true });
++  agent.fetchMetadata = async () => null;
++  agent._getAuthToken = async () => 'setup-token';
++  agent._fetchUsageApi = async () => ({
++    statusCode: 403,
++    body: '{"error":{"details":{"error_code":"oauth_scope_insufficient"}}}',
++  });
++  agent._fetchUsageFromMessagesHeaders = async () => ({
++    statusCode: 500,
++    headers: {
++      'anthropic-ratelimit-unified-5h-utilization': '0.12',
++      'anthropic-ratelimit-unified-5h-reset': '1798581600',
++    },
++    body: '{}',
++  });
++  agent.spawnProcess = async () => {
++    throw new Error('PTY fallback attempted');
++  };
++
++  await agent.refresh();
++
++  assert.equal(agent.usage, null);
++  assert.equal(agent.error, 'PTY fallback attempted');
++});
++
++test('Claude sends claude-code/2.1.0 GET and claude-cli/2.1.0 POST haiku probe via https', async () => {
++  const https = require('node:https');
++  const { EventEmitter } = require('node:events');
++  const origRequest = https.request;
++  const requests = [];
++
++  https.request = (url, options, cb) => {
++    const req = new EventEmitter();
++    let reqBody = '';
++    req.write = (chunk) => { reqBody += chunk; };
++    req.end = (chunk) => {
++      if (chunk) reqBody += chunk;
++      requests.push({ url, options, body: reqBody });
++      const res = new EventEmitter();
++      res.resume = () => {};
++      res.statusCode = url.includes('/api/oauth/usage') ? 403 : 200;
++      res.headers = url.includes('/api/oauth/usage')
++        ? {}
++        : { 'anthropic-ratelimit-unified-5h-utilization': '0.05', 'anthropic-ratelimit-unified-5h-reset': '1798581600' };
++      cb(res);
++      res.emit('data', JSON.stringify({ error: { details: { error_code: 'oauth_scope_insufficient' } } }));
++      res.emit('end');
++    };
++    req.destroy = () => {};
++    return req;
++  };
++
++  try {
++    const agent = new ClaudeAgent({ useApi: true });
++    agent._getAuthToken = async () => 'setup-token';
++    const result = await agent._runWithApi(5000);
++
++    assert.equal(requests.length, 2);
++    assert.equal(requests[0].url, 'https://api.anthropic.com/api/oauth/usage');
++    assert.equal(requests[0].options.method, 'GET');
++    assert.equal(requests[0].options.headers['User-Agent'], 'claude-code/2.1.0');
++    assert.equal(requests[1].url, 'https://api.anthropic.com/v1/messages');
++    assert.equal(requests[1].options.method, 'POST');
++    assert.equal(requests[1].options.headers['User-Agent'], 'claude-cli/2.1.0 (external, cli)');
++    assert.deepEqual(JSON.parse(requests[1].body), {
++      model: 'claude-haiku-4-5-20251001',
++      max_tokens: 1,
++      messages: [{ role: 'user', content: 'hi' }],
++    });
++    assert.equal(result.five_hour.utilization, 5);
++  } finally {
++    https.request = origRequest;
++  }
 +});
 diff --git a/test/unit/grok-billing.test.cjs b/test/unit/grok-billing.test.cjs
 new file mode 100644
