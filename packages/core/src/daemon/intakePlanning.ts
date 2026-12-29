@@ -1,3 +1,5 @@
+import { isAuthorizedIssueTriggerActor } from './issueTriggerAuthorization.js';
+import { repositoryNotificationsEnabled } from '../services/taskPlanning/epicQueueBlockedNotify.js';
 import { parseContextConfigRecord } from '../services/taskPlanning/planSpendCeiling.js';
 import { v5 as uuidv5 } from 'uuid';
 import { createHash, randomUUID } from 'node:crypto';
@@ -55,9 +57,10 @@ async function prepareIntakePlan(issue: DetectedIssue, triggers: string[], confi
     const bot = (await deps.detectVerifiedBotUsername()).toLowerCase();
     const isOwn = (login?: string) => login?.toLowerCase() === bot;
     const body = issue.issueBodySnapshot ? issue.issueBodySnapshot.body : current.body;
-    const sourceComments = (list: typeof comments) => list.filter(c => !(isOwn(c.user?.login) && c.body?.startsWith('<!-- propr-intake:'))).map(c => c.body);
+    const sourceComments = (list: typeof comments) => list.filter(c => c.user?.login && isAuthorizedIssueTriggerActor(c.user.login)
+        && !(isOwn(c.user?.login) && c.body?.startsWith('<!-- propr-intake:'))).map(c => c.body);
     const discussion = sourceComments(comments);
-    const brief = [current.title, body, ...(discussion.length ? ['## Issue comments', ...discussion] : [])].filter(Boolean).join('\n\n');
+    const brief = [issue.title, body, ...(discussion.length ? ['## Issue comments', ...discussion] : [])].filter(Boolean).join('\n\n');
     const baseLabel = labels.find(label => label?.startsWith('base-'));
     const selectedBranch = baseLabel?.slice('base-'.length) || config.baseBranch;
     const baseBranch = selectedBranch && selectedBranch !== 'HEAD' ? selectedBranch : await readVerifiedRepositoryDefaultBranch(octokit, params);
@@ -80,7 +83,7 @@ async function prepareIntakePlan(issue: DetectedIssue, triggers: string[], confi
     if (latest.state !== 'open' || !triggers.some(label => latestLabels.includes(label) && issue.labels.includes(label))) return null;
     if (latestLabels.some(label => label?.toLowerCase() === 'skip-plan')) return issue;
     const latestComments = await octokit.paginate('GET /repos/{owner}/{repo}/issues/{issue_number}/comments', { ...params, per_page: 100 });
-    if (baseLabel !== latestLabels.find(label => label?.startsWith('base-')) || current.title !== latest.title || current.body !== latest.body || JSON.stringify(sourceComments(latestComments)) !== JSON.stringify(sourceComments(comments))) {
+    if (baseLabel !== latestLabels.find(label => label?.startsWith('base-')) || current.title !== latest.title || current.body !== latest.body || JSON.stringify(sourceComments(latestComments)) !== JSON.stringify(discussion)) {
         throw new Error('Issue changed during intake planning');
     }
     if (!latestComments.some(c => isOwn(c.user?.login) && c.body?.includes(marker))) {
@@ -93,8 +96,10 @@ async function prepareIntakePlan(issue: DetectedIssue, triggers: string[], confi
         const result = await deps.appendRepositoryEvent(db, { repository, domain: 'plan', type: 'start_refused', entityId: draftId, planId: draftId, issueNumber: issue.number,
             payload: { code: 'NEEDS_INPUT', reason: questions.slice(0, 500), source: 'issue_intake' }, occurredAt, dedupeKey: key });
         if (result.status === 'failed') throw new Error('Could not journal intake questions');
-        await deps.createNotificationEvent({ deduplicationKey: key, kind: 'plan', severity: 'warning', title: 'Issue needs clarification',
-            body: questions.slice(0, 500), target: { type: 'plan', repository, draftId }, actions: ['dismiss'], occurredAt }, [userId]);
+        if (await repositoryNotificationsEnabled(repository)) {
+            await deps.createNotificationEvent({ deduplicationKey: key, kind: 'plan', severity: 'warning', title: 'Issue needs clarification',
+                body: questions.slice(0, 500), target: { type: 'plan', repository, draftId }, actions: ['dismiss'], occurredAt }, [userId]);
+        }
         await octokit.request('POST /repos/{owner}/{repo}/issues/{issue_number}/labels', { ...params, labels: [config.needsInputLabel || 'human-intervention-needed'] });
         // Keep a trigger until every processing marker is cleared, so interrupted cleanup can resume.
         for (const name of [...triggers.map(label => label + '-processing'), ...triggers].filter(label => latestLabels.includes(label))) {

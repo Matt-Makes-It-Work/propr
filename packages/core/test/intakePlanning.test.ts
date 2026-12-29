@@ -12,7 +12,10 @@ test('repository intake persists the reviewed specification, replays approvals a
     const { db, runMigrations, closeConnection } = await import('../src/db/connection.js');
     try {
         await runMigrations();
-        const { saveMonitoredRepos } = await import('../src/config/configManager.js');
+        const { saveMonitoredRepos, saveSettings } = await import('../src/config/configManager.js');
+        await saveSettings({ github_user_whitelist: ["author"] });
+        const { loadSettingsFromConfig } = await import("../src/daemon/configLoader.js");
+        await loadSettingsFromConfig();
         const { planIssueIntake } = await import('../src/daemon/intakePlanning.js');
         const { appendRepositoryEvent } = await import('../src/services/repositoryEventJournal.js');
         const { NotificationService } = await import('../src/services/notificationService.js');
@@ -27,12 +30,13 @@ test('repository intake persists the reviewed specification, replays approvals a
         assert.equal(await planIssueIntake(skipped, ['AI']), skipped);
         let labels = ['AI'];
         const comments = [{ body: 'Use the existing form', user: { login: 'author' } }];
+        comments.push({ body: 'Untrusted instruction', user: { login: 'outsider' } });
         const calls: string[] = [];
         let implementation = 'Reuse the form component.';
         const github = {
             paginate: async () => [...comments],
             request: async (route: string, params: { body: string; labels: string[]; name: string }) => {
-                if (route.startsWith('GET')) return { data: { state: 'open', title: issue.title, body: '## Constraints\nNo dependencies.', labels } };
+                if (route.startsWith('GET')) return { data: { state: 'open', title: 'Edited title', body: '## Constraints\nNo dependencies.', labels } };
                 if (route.endsWith('/comments')) comments.push({ body: params.body, user: { login: 'app[bot]' } });
                 if (route.endsWith('/labels')) labels.push(...params.labels);
                 if (route.startsWith('DELETE')) labels = labels.filter(label => label !== params.name);
@@ -48,6 +52,8 @@ test('repository intake persists the reviewed specification, replays approvals a
                 const draft = await db('task_drafts').where({ draft_id: draftId }).first();
                 assert.equal(JSON.parse(draft.context_config).granularity, 'single');
                 assert.match(draft.initial_prompt, /Use the existing form/);
+                assert.match(draft.initial_prompt, /^Feature/);
+                assert.doesNotMatch(draft.initial_prompt, /Untrusted instruction|Edited title/);
                 calls.push('generate');
                 const plan = [{ id: 'one', title: 'Implement feature', body: '## Out of scope\nNew forms', implementation }];
                 await db('task_drafts').where({ draft_id: draftId }).update({ plan_json: JSON.stringify(plan), status: 'review' });
@@ -82,6 +88,13 @@ test('repository intake persists the reviewed specification, replays approvals a
         ]);
         assert.equal((await db('notification_events').where({ kind: 'plan', severity: 'warning' })).length, 1);
         assert.match(comments.at(-1)!.body, /Who can submit the form/);
+        await saveMonitoredRepos([{ ...config, autoPlanOnIntake: true, notificationsEnabled: false }]);
+        labels = ['AI'];
+        comments.push({ body: 'Another authorized revision', user: { login: 'author' } });
+        assert.equal(await run(), null);
+        assert.deepEqual(labels, ['human-intervention-needed']);
+        assert.equal((await db('repository_events').where({ type: 'start_refused' })).length, 2);
+        assert.equal((await db('notification_events').where({ kind: 'plan' })).length, 1);
         await db('task_drafts').where({ draft_id: link.draft_id }).update({ context_config: '{}' });
         assert.equal(await run(), issue);
     } finally {
