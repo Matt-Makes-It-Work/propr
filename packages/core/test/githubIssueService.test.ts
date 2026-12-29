@@ -41,27 +41,29 @@ test('createGitHubIssue sets native issue type defaulting to Task and honours ex
   assert.equal(calls[1].params.type, 'Feature');
 });
 
-test('createGitHubIssue retries without type when GitHub rejects Issue Types with 422', async () => {
-  const calls: Array<{ route: string; params: Record<string, unknown> }> = [];
-  const octokit = {
-    request: async (route: string, params: Record<string, unknown>) => {
-      calls.push({ route, params });
-      if (params.type) throw Object.assign(new Error('Validation Failed: type'), { status: 422 });
-      return { data: { number: 42, html_url: 'https://github.com/acme/repo/issues/42', title: params.title, id: 4200 } };
-    },
-  } as never;
+for (const status of [404, 422]) {
+  test(`createGitHubIssue retries without type when GitHub rejects Issue Types with ${status}`, async () => {
+    const calls: Array<{ route: string; params: Record<string, unknown> }> = [];
+    const octokit = {
+      request: async (route: string, params: Record<string, unknown>) => {
+        calls.push({ route, params });
+        if (params.type) throw Object.assign(new Error('Validation Failed: type'), { status });
+        return { data: { number: 42, html_url: 'https://github.com/acme/repo/issues/42', title: params.title, id: 4200 } };
+      },
+    } as never;
 
-  const created = await createGitHubIssue({
-    octokit,
-    owner: 'acme',
-    repoName: 'repo',
-    draftId: 'draft-2',
-    correlatedLogger: noopLogger,
-    task: { title: 'Fix token refresh', body: 'Details', implementation: 'Code', issueType: 'Bug' },
+    const created = await createGitHubIssue({
+      octokit,
+      owner: 'acme',
+      repoName: 'repo',
+      draftId: 'draft-2',
+      correlatedLogger: noopLogger,
+      task: { title: 'Fix token refresh', body: 'Details', implementation: 'Code', issueType: 'Bug' },
+    });
+
+    assert.equal(created.number, 42);
+    assert.equal(calls.length, 2);
+    assert.equal(calls[0].params.type, 'Bug');
+    assert.equal('type' in calls[1].params, false);
   });
-
-  assert.equal(created.number, 42);
-  assert.equal(calls.length, 2);
-  assert.equal(calls[0].params.type, 'Bug');
-  assert.equal('type' in calls[1].params, false);
-});
+}

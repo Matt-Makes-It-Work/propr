@@ -148,7 +148,7 @@ test('a plan without dependencies makes no GitHub calls', async () => {
 });
 
 
-test('links cross-batch external blockedByIssues (same-repo and cross-repo) and explicit body blocked-by mentions', async () => {
+test('links cross-batch external blockedByIssues (same-repo and cross-repo)', async () => {
   const github = fakeGitHub();
   const plan = [
     item('a'),
@@ -172,10 +172,9 @@ test('links cross-batch external blockedByIssues (same-repo and cross-repo) and 
     { issue: 71, blockedBy: 70, status: 'created' },
     { issue: 71, blockedBy: 2377, status: 'created' },
     { issue: 71, blockedBy: 9, blockedByRepository: 'other/infra', status: 'created' },
-    { issue: 71, blockedBy: 2376, status: 'created' },
   ]);
   const lookedUp = github.calls.filter(call => call.route === ISSUE).map(call => `${call.args.owner}/${call.args.repo}#${call.args.issue_number}`);
-  assert.deepEqual(lookedUp, ['acme/repo#2377', 'other/infra#9', 'acme/repo#2376']);
+  assert.deepEqual(lookedUp, ['acme/repo#2377', 'other/infra#9']);
 });
 
 test('failure summaries distinguish blockers sharing a number across repositories', async () => {
@@ -186,4 +185,11 @@ test('failure summaries distinguish blockers sharing a number across repositorie
     syncedAt: result?.syncedAt, created: 1, existing: 0,
     failed: [{ issue: 71, blockedBy: 9, blockedByRepository: 'beta/infra', error: 'Denied' }],
   });
+});
+
+test('historical blocker prose makes no GitHub requests', async () => {
+  const github = fakeGitHub();
+  await syncPlanDependencyLinks({ ...base, request: github.request, issueNumbers: [71],
+    plan: [{ ...item('a'), blockedByIssues: [], body: 'The previous release was blocked by #42.' }] });
+  assert.deepEqual(github.calls, []);
 });

@@ -469,54 +469,9 @@ export function parseExternalIssueRef(value: unknown, defaultOwner: string, defa
   return null;
 }
 
-const BLOCKER_DECLARATION = /(?:\*\*)?\bblocked[ _-]+by\b(?:\*\*)?\s*:?(?:\*\*)?\s*/gi;
-const BLOCKER_REFERENCE = /^(?:https?:\/\/github\.com\/[\w.-]+\/[\w.-]+\/issues\/|(?:[\w.-]+\/[\w.-]+)?#)[1-9]\d*\b/i;
-const LIST_SEPARATOR = /^(?:\s*,\s*(?:and\s+)?|\s+and\s+)/i;
-
-/**
- * Extracts explicit "blocked by ..." cross-batch issue references mentioned in issue body text
- * so dependencies written in prose still become native GitHub `blocked_by` links.
- */
-export function extractBodyBlockedByRefs(body: unknown, defaultOwner: string, defaultRepo: string): ExternalIssueRef[] {
-  if (typeof body !== 'string' || !body.trim()) return [];
-  const refs: ExternalIssueRef[] = [];
-  let fence = '';
-  let excludedDepth = 0;
-  for (const line of body.split(/\r?\n/)) {
-    const marker = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
-    if (fence) {
-      if (marker && marker[1].startsWith(fence) && !marker[2].trim()) fence = '';
-      continue;
-    }
-    if (marker) {
-      fence = marker[1];
-      continue;
-    }
-    const heading = /^ {0,3}(#{1,6})\s+(.+?)\s*$/.exec(line);
-    if (heading && (!excludedDepth || heading[1].length <= excludedDepth)) {
-      excludedDepth = /^out of scope\s*#*$/i.test(heading[2]) ? heading[1].length : 0;
-    }
-    if (excludedDepth) continue;
-    for (const match of line.matchAll(BLOCKER_DECLARATION)) {
-      if (/\b(?:not|never|no longer|\w+n['’]t)(?:\s+\w+){0,2}\s+$/i.test(line.slice(0, match.index))) continue;
-      let rest = line.slice(match.index + match[0].length);
-      let reference;
-      while ((reference = BLOCKER_REFERENCE.exec(rest))) {
-        const ref = parseExternalIssueRef(reference[0], defaultOwner, defaultRepo);
-        if (ref) refs.push(ref);
-        rest = rest.slice(reference[0].length);
-        const separator = LIST_SEPARATOR.exec(rest);
-        if (!separator) break;
-        rest = rest.slice(separator[0].length);
-      }
-    }
-  }
-  return refs;
-}
-
 /**
  * All cross-batch external blockers declared on a plan item: structured `blockedByIssues`
- * entries plus any explicit `blocked by` issue references in `body`, deduplicated in order.
+ * entries, deduplicated in order.
  */
 export function planItemExternalBlockers(item: unknown, defaultOwner: string, defaultRepo: string): ExternalIssueRef[] {
   const record = asRecord(item);
@@ -526,9 +481,6 @@ export function planItemExternalBlockers(item: unknown, defaultOwner: string, de
   for (const entry of rawList) {
     const ref = parseExternalIssueRef(entry, defaultOwner, defaultRepo);
     if (ref) parsed.push(ref);
-  }
-  for (const ref of extractBodyBlockedByRefs(record.body, defaultOwner, defaultRepo)) {
-    parsed.push(ref);
   }
   const seen = new Set<string>();
   return parsed.filter(ref => {

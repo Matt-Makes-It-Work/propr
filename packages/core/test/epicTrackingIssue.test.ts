@@ -667,27 +667,29 @@ test('the body shortens the brief to one paragraph and lists the issues', () => 
 });
 
 
-test('falls back to untyped [Epic] title when GitHub rejects native issue type with 422', async () => {
-    let attempts = 0;
-    respond = (route, parameters) => {
-        if (route === 'POST /repos/{owner}/{repo}/issues') {
-            attempts += 1;
-            if (parameters.type) return Promise.reject(httpError(422));
-            return Promise.resolve({ data: { number: TRACKING, id: 9000 } });
-        }
-        return defaultResponder(route, parameters);
-    };
+for (const status of [404, 422]) {
+  test(`falls back to untyped [Epic] title when GitHub rejects native issue type with ${status}`, async () => {
+      let attempts = 0;
+      respond = (route, parameters) => {
+          if (route === 'POST /repos/{owner}/{repo}/issues') {
+              attempts += 1;
+              if (parameters.type) return Promise.reject(httpError(status));
+              return Promise.resolve({ data: { number: TRACKING, id: 9000 } });
+          }
+          return defaultResponder(route, parameters);
+      };
 
-    const number = await ensureEpicTrackingIssue(target, { database, request, log, enabled: true });
+      const number = await ensureEpicTrackingIssue(target, { database, request, log, enabled: true });
 
-    assert.equal(number, TRACKING);
-    assert.equal(attempts, 2);
-    const createdCalls = routes('POST /repos/{owner}/{repo}/issues');
-    assert.equal(createdCalls[0].parameters.type, 'Epic');
-    assert.equal(createdCalls[0].parameters.title, 'Checkout revamp');
-    assert.equal(createdCalls[1].parameters.type, undefined);
-    assert.equal(createdCalls[1].parameters.title, '[Epic] Checkout revamp');
-});
+      assert.equal(number, TRACKING);
+      assert.equal(attempts, 2);
+      const createdCalls = routes('POST /repos/{owner}/{repo}/issues');
+      assert.equal(createdCalls[0].parameters.type, 'Epic');
+      assert.equal(createdCalls[0].parameters.title, 'Checkout revamp');
+      assert.equal(createdCalls[1].parameters.type, undefined);
+      assert.equal(createdCalls[1].parameters.title, '[Epic] Checkout revamp');
+  });
+}
 
 test('reusing a pre-linked Epic tracking issue attaches missing child sub-issues without creating a duplicate', async () => {
     await database('task_drafts').where({ draft_id: PLAN }).update({

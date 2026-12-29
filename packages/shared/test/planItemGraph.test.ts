@@ -4,7 +4,7 @@ import {
   assignPlanItemIds, normalizePlanItems, parseDependsOnIssues, preparePlanItemsFromModel,
   reducePlanItemDependencies, resolvePlanItemIssueDependencies, validatePlanItemGraph, withPlanIssueDependencies,
   parseUnresolvedDependsOn, serializeDependsOnIssues, duplicatePlanItemIdErrors, PlanItemIdConflictError,
-  planItemIssueType, parseExternalIssueRef, extractBodyBlockedByRefs, planItemExternalBlockers,
+  planItemIssueType, parseExternalIssueRef, planItemExternalBlockers,
 } from '../src/planItemGraph.js';
 
 const item = (id: string | undefined, dependsOn?: unknown, title = id ? id.toUpperCase() : 'Untitled') =>
@@ -167,7 +167,7 @@ test('parseExternalIssueRef parses same-repo, qualified, and URL issue reference
   assert.equal(parseExternalIssueRef(0, 'HerculeanApp', 'herculean'), null);
 });
 
-test('planItemExternalBlockers combines blockedByIssues and explicit body blocked-by lines without duplicates', () => {
+test('planItemExternalBlockers uses only structured blockedByIssues', () => {
   const blockers = planItemExternalBlockers({
     title: 'Guarded auto-merge',
     blockedByIssues: ['#2377', 'other/repo#12'],
@@ -177,24 +177,5 @@ test('planItemExternalBlockers combines blockedByIssues and explicit body blocke
   assert.deepEqual(blockers, [
     { owner: 'HerculeanApp', repo: 'herculean', number: 2377 },
     { owner: 'other', repo: 'repo', number: 12 },
-    { owner: 'HerculeanApp', repo: 'herculean', number: 2375 },
-    { owner: 'org', repo: 'infra', number: 8 },
-  ]);
-  assert.deepEqual(extractBodyBlockedByRefs('Relates to #100 only.', 'HerculeanApp', 'herculean'), []);
-});
-
-test('body declarations consume only affirmed references in scope', () => {
-  const body = [
-    'This is not blocked by #34.', "We aren’t blocked by #34.", 'Never blocked by #34.',
-    'No longer blocked by #34.', '## Out of scope', '- Work blocked by #34',
-    '### Details', 'Blocked by #34', '## Dependencies',
-    '```js', 'blocked_by #34', '```', '~~~', 'blocked_by #34', '~~~',
-    'Not **blocked by:** #34.', '**Blocked by:** #12', '- **Blocked by**: #13 and #14. See #34 for context.',
-    'Blocked by https://github.com/other/infra/issues/9',
-  ].join('\n');
-  assert.deepEqual(extractBodyBlockedByRefs(body, 'acme', 'repo'), [
-    { owner: 'acme', repo: 'repo', number: 12 }, { owner: 'acme', repo: 'repo', number: 13 },
-    { owner: 'acme', repo: 'repo', number: 14 },
-    { owner: 'other', repo: 'infra', number: 9 },
   ]);
 });

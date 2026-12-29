@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { parseGenerationTrace, DEPENDENCY_LINKS_READBACK_KEY, listPlanPrerequisites, readPlanWaitingState, getEpicExecutionQueue, readPlanDependencyReadbackSummary, readPlanPreflight, summarizeEpicQueue, storedEpicTrackingIssue, summarizePlanDependencyLinks } from '@propr/core';
+import { ensureEpicTrackingIssue, syncEpicTrackingIssue, loadEpicTrackingIssueEnabled, getConfigWithClient, parseGenerationTrace, DEPENDENCY_LINKS_READBACK_KEY, listPlanPrerequisites, readPlanWaitingState, getEpicExecutionQueue, readPlanDependencyReadbackSummary, readPlanPreflight, summarizeEpicQueue, storedEpicTrackingIssue, summarizePlanDependencyLinks } from '@propr/core';
 import { planItemIssueType, resolveEpicOnComplete, withPlanIssueDependencies } from '@propr/shared';
 import type { createPlannerRoutes } from '../routes/plannerRoutes.js';
 import { McpError } from './config.js';
@@ -451,6 +451,16 @@ export function addPlanningTools(tools: McpTool[], deps: ToolDeps, planner: Retu
         }
       })();
       if (!completed) await requireClaim({ index: tasks.length - 1, title: String(tasks.at(-1)?.title || `Task ${tasks.length}`) });
+      const trackingDeps = { database: db, request: async (route: string, params: Record<string, unknown>) => {
+        await policy.repository(principal, args.repository);
+        return principal.github.request(route, params);
+      } };
+      if (completed && tasks.length > 1 && finalContext.useEpic === true && storedEpicTrackingIssue(finalContext) === null) {
+        const enabled = await loadEpicTrackingIssueEnabled((key, fallback) => getConfigWithClient(key, fallback, db));
+        await ensureEpicTrackingIssue({ draftId: args.planId, owner, repo, publication: true }, { ...trackingDeps, enabled });
+      } else if (completed) {
+        await syncEpicTrackingIssue(args.planId, trackingDeps);
+      }
       return ok({ planId: args.planId, issues, resumed: Boolean(args.resume), adopted, ...(dependencyLinks ? { dependencyLinks } : {}) });
     } });
 

@@ -893,3 +893,31 @@ test('losing the draft claim during issue creation prevents the old publisher fr
   assert.deepEqual(await db('task_drafts').where({ draft_id: id }).first(), replacement);
   assert.deepEqual(await db('plan_issues').where({ draft_id: id }), []);
 });
+
+for (const prelinked of [false, true]) {
+  test(`publish_plan attaches every child to a ${prelinked ? 'pre-linked' : 'new'} Epic`, async t => {
+    const id = '10000000-0000-4000-8000-000000000001';
+    const db = await setup(t, id, tasks.slice(0, 2));
+    await db('system_configs').insert({ key: 'epic_tracking_issue_enabled', value: 'true' })
+      .onConflict('key').merge();
+    await db('task_drafts').where({ draft_id: id }).update({
+      context_config: JSON.stringify({ useEpic: true, ...(prelinked && { epicTrackingIssue: 90 }) }),
+    });
+    let child = 0;
+    let epics = 0;
+    const attachments: unknown[][] = [];
+    const request = (async (route: string, args: Record<string, unknown>) => {
+      if (route === 'POST /repos/{owner}/{repo}/issues') {
+        if (args.type === 'Epic') epics++;
+        const number = args.type === 'Epic' ? 90 : ++child;
+        return { data: { number, title: args.title, html_url: `https://github.com/acme/repo/issues/${number}` } };
+      }
+      if (route.endsWith('/sub_issues')) attachments.push([args.issue_number, args.sub_issue_id]);
+      return { data: { id: Number(args.issue_number) + 100 } };
+    }) as McpPrincipal['github']['request'];
+    const draft = await db('task_drafts').where({ draft_id: id }).first();
+    await tools(db, request).callPublish(id, draft.mcp_revision, 'publish-epic');
+    assert.equal(epics, prelinked ? 0 : 1);
+    assert.deepEqual(attachments, [[90, 101], [90, 102]]);
+  });
+}
