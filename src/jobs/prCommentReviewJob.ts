@@ -466,12 +466,17 @@ export async function executeReviewProcessing(params: ExecuteReviewParams): Prom
     });
 
     correlatedLogger.info({ pullRequestNumber, successCount, failCount, totalReviews: assignments.length }, 'Review processing completed');
+    const unmatchedResults = [...reviewResults];
     const currentReviewCommentIds = assignments.flatMap(assignment => {
-        const result = reviewResults.find(({ assignment: actual }) =>
+        const index = unmatchedResults.findIndex(({ assignment: actual }) =>
             actual.agentAlias === assignment.agentAlias && actual.model === assignment.model);
-        return result?.analysisResult.success && result.commentId !== undefined ? [result.commentId] : [];
+        if (index < 0) return [];
+        const [result] = unmatchedResults.splice(index, 1);
+        return result.analysisResult.success && result.commentId !== undefined ? [result.commentId] : [];
     });
-    await handleUltrafixContinuation('review', { job, stateManager, taskId, redisClient, repoOwner, repoName, pullRequestNumber, correlatedLogger, correlationId, reviewedHead: prData!.data.head.sha, currentReviewCommentIds, currentReviewResultCount: Math.max(requiredPanelSize, assignments.length),
+    await handleUltrafixContinuation('review', { job, stateManager, taskId, redisClient, repoOwner, repoName, pullRequestNumber, correlatedLogger, correlationId, reviewedHead: currentReviewCommentIds.length === assignments.length && unmatchedResults.length === 0
+            && new Set(currentReviewCommentIds).size === currentReviewCommentIds.length ? prData!.data.head.sha : undefined,
+        currentReviewCommentIds, currentReviewResultCount: Math.max(requiredPanelSize, assignments.length),
         epicIncomplete: partialEpicCounts(epicProgress) });
 
     return { status: 'complete', pullRequestNumber, reviewsPosted: successCount, reviewsFailed: failCount };
