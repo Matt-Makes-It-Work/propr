@@ -112,6 +112,11 @@ export async function finishUltrafixLoop(input: {
             finalScore: latestScore,
             workEpoch,
             outcome,
+            ...(completedAction === 'review' && {
+                reviewedHead: params.reviewedHead,
+                reviewTaskId: params.reviewTaskId,
+                requiredReviewerCount: params.currentReviewResultCount,
+            }),
             // A blocked fix never completed, so the loop stopped in that fix's cycle.
             ...(blocked ? { endedOn: { action: 'fix' as const, completed: false } } : {}),
         });

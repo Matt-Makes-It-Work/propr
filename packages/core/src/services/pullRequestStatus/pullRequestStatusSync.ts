@@ -1,3 +1,4 @@
+import { reconcileUltrafixQa } from '../ultrafixQaHandoff.js';
 import type { Redis } from 'ioredis';
 import { hasStatusSlot, PR_BODY_MAX_LENGTH, readStatusSlot } from '@propr/shared';
 import { GitHubRateLimitError, withGitHubCaller } from '../../auth/githubRateLimit.js';
@@ -247,6 +248,7 @@ async function statusForLatestPull(
 async function syncPullRequestStatusOnce(
     repository: string, prNumber: number, overrides: Partial<PullRequestStatusSyncDeps>,
 ): Promise<SyncOutcome> {
+    await reconcileUltrafixQa(repository, prNumber).catch(error => logger.warn({ repository, prNumber, error }, "UltraFix QA handoff deferred"));
     const resolved = resolveDeps(overrides);
     // The installation's rate limit budget, as this update's own requests report it.
     const budget = observeRateBudget(await resolved.github());

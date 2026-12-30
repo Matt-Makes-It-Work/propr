@@ -164,3 +164,17 @@ The daemon's hourly maintenance sweep (the same one that reclaims stale draft co
 A reader holding cursor `c` for a repository may have missed pruned events when `c < floor_seq - 1`. Unexpired events below the floor stay readable. A `fromStart` read pages through them with cursors that also carry the repository's retention generation (a digest of its `repository_event_floors` rows); such a cursor stays valid below the floor until retention next prunes the repository, which rewrites `pruned_at` even when the floor does not move. This tells an expired cursor apart from an empty result. A repository that has never been pruned has floor `1`.
 
 Sequence numbers are assigned independently by every ProPR instance, so two instances that journal the same repository have overlapping `seq` ranges. Each database therefore has a durable journal identity (`repository_event_journal_identity`, created once by migration), and every cursor carries it. A cursor issued by another journal is rejected with `CURSOR_INVALID` before its position is checked, even when its repository and `seq` fall inside this journal's range, so resuming on the wrong instance never silently skips unread events.
+
+### UltraFix preview and QA handoff
+
+Set `PROPR_ULTRAFIX_QA_REPOSITORIES` in the status maintenance process to a JSON object keyed by lowercase repository name. For example:
+
+```json
+{"herculeanapp/herculean":{"label":"preview","login":"DS-Matt","minimumScore":9}}
+```
+
+An absent entry disables dispatch. Configure the existing preview label and a human login. The latest native loop event must be `ultrafix_ended` with `outcome=goal_reached`, the current work epoch, and the exact GitHub PR head in `reviewedHead`. Its `reviewTaskId` selects the score rows and `requiredReviewerCount` specifies the full panel size. Each row must record a complete successful UltraFix verdict for that head, zero blockers and a score meeting both goals. Older events without this evidence cannot trigger dispatch.
+
+The existing status synchronization rechecks open, non-draft PRs on CI updates. Dispatch requires passing CI and successful required status checks on the target branch. Unreadable rules, absent required checks and workflow rules without verifiable check identities defer the handoff.
+
+A preview consumer should re-read the open PR, require the configured label, and check the successful commit status named `ProPR/QA handoff #<pr-number>` on the **current head SHA**, published by its trusted ProPR GitHub identity. Build that exact SHA and check it again before publishing. A push invalidates the head binding immediately. Reconciliation removes the label added by the handoff on the previous head. Assignment is additive. Merge approval stays with the repository's existing review policy.

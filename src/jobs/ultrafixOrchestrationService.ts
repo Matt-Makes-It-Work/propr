@@ -545,6 +545,9 @@ export async function completeLoop(
         completionReason: string;
         finalScore: number | null; // the loop's last review score when null
         workEpoch?: number;
+        reviewedHead?: string;
+        reviewTaskId?: string;
+        requiredReviewerCount?: number;
         /** Coded outcome; derived from the status and reason when omitted. */
         outcome?: UltrafixOutcome;
         /** Step the loop stopped on, for its cycle: the last completed one unless given (a blocked fix, a review held back by CI). */
@@ -564,7 +567,8 @@ export async function completeLoop(
     state.completedAt = new Date().toISOString();
 
     if (!await saveOwnedState(redis, state, params.workEpoch)) return null;
-    await journal(ultrafixEndedEvent(state, { finalScore: state.finalScore, reason: params.completionReason,
+    await journal(ultrafixEndedEvent(state, { reviewedHead: params.reviewedHead, reviewTaskId: params.reviewTaskId, requiredReviewerCount: params.requiredReviewerCount, finalScore: state.finalScore, reason: params.completionReason,
         outcome: params.outcome ?? ultrafixOutcomeFromCompletion(params.completionStatus, params.completionReason) }));
+    signalPullRequestStatus(`${state.owner}/${state.repo}`, state.pr);
     return state;
 }
