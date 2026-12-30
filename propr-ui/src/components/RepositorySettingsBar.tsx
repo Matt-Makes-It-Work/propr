@@ -219,6 +219,8 @@ interface RepositorySettingsBarProps {
   onReindex: (repoName: string, baseBranch?: string) => void;
   onToggleStar: (repoId: string) => void;
   onToggleHidden: (repoId: string) => void;
+  onUpdateNeedsInputLabel?: (id: string, label: string) => void;
+  onToggleAutoPlanOnIntake?: (id: string) => void;
   onToggleAutoUltrafixOnOpen?: (repoId: string) => void;
   onToggleAutoCiFollowup: (repoId: string) => void;
   onToggleCancelCiDuringFollowup: (repoId: string) => void;
@@ -236,7 +238,7 @@ const branchOverrideValue = (value: boolean | null | undefined) => String(value 
 
 export const RepositorySettingsBar: React.FC<RepositorySettingsBarProps> = ({
   repo, indexingStatus, onToggle, onRemove, onStopIndexing, onReindex,
-  onToggleStar, onToggleHidden, onToggleAutoUltrafixOnOpen, onToggleAutoCiFollowup, onToggleCancelCiDuringFollowup, onUpdateCancelCiWorkflows, onUpdateNonBlockingChecks,
+  onToggleStar, onToggleHidden, onToggleAutoPlanOnIntake, onUpdateNeedsInputLabel, onToggleAutoUltrafixOnOpen, onToggleAutoCiFollowup, onToggleCancelCiDuringFollowup, onUpdateCancelCiWorkflows, onUpdateNonBlockingChecks,
   onToggleNotifications, onUpdateBranchOverride, autoAssignHandlers, onTogglePrTitleStatus, onUpdateVisualPreview, isReadOnly,
 }) => {
   const { isDemoMode } = useDemoMode();
@@ -301,6 +303,19 @@ export const RepositorySettingsBar: React.FC<RepositorySettingsBarProps> = ({
           <div className="mt-8 border-t border-slate-200 pt-6">
             <h3 className="mb-2 text-[10px] uppercase font-bold tracking-widest text-slate-500">Automation</h3>
             <div className="flex flex-col">
+              {onToggleAutoPlanOnIntake && <label className="flex items-center justify-between gap-4 py-2 text-xs text-slate-600">
+                Plan labeled issues before coding
+                <input type="checkbox" checked={repo.autoPlanOnIntake === true} onChange={() => onToggleAutoPlanOnIntake(repo.id)} />
+              </label>}
+              {repo.autoPlanOnIntake && onUpdateNeedsInputLabel && <label className="flex items-center justify-between gap-4 py-2 text-xs text-slate-600">
+                Needs-input label
+                <input key={repo.id + repo.needsInputLabel} defaultValue={repo.needsInputLabel ?? 'human-intervention-needed'} maxLength={50}
+                  onBlur={event => {
+                    const label = event.currentTarget.value.trim() || 'human-intervention-needed';
+                    event.currentTarget.value = label;
+                    if (label !== (repo.needsInputLabel ?? 'human-intervention-needed')) onUpdateNeedsInputLabel(repo.id, label);
+                  }} />
+              </label>}
               {onToggleAutoUltrafixOnOpen && <label className="flex items-center justify-between gap-4 py-2 text-xs text-slate-600">
                 Start Ultrafix on new pull requests
                 <input type="checkbox" checked={repo.autoUltrafixOnOpen === true} disabled={isReadOnly} onChange={() => onToggleAutoUltrafixOnOpen(repo.id)} />

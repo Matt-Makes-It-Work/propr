@@ -55,3 +55,38 @@ test('unavailable or author-only panels preserve the valid plan', async () => {
     assert.equal(result.cycles.length, 1);
   }
 });
+
+test('intake preserves a panelist’s blocking question and requires approval after refinement', async () => {
+  const automatic = { ...input, checkIntakeReadiness: true };
+  const blocked = await reviewPlanPanel(automatic, {
+    loadCandidates: async () => ['one:first'],
+    analyze: async () => JSON.stringify({ score: 30, verdict: 'NEEDS_INPUT', findings: [
+      { severity: 'blocker', target: 'docs', flaw: 'Audience unknown', fix: 'Who is the intended audience?' },
+    ] }),
+    refine: async () => assert.fail('Only the author can decide the audience'),
+  });
+  assert.equal(blocked.plan[0].implementation, 'NEEDS_INPUT\nWho is the intended audience?');
+  let reviews = 0;
+  const approved = await reviewPlanPanel({ ...automatic, overrides: { maxCycles: 1 } }, {
+    loadCandidates: async () => ['one:first'],
+    analyze: async () => JSON.stringify(++reviews === 1
+      ? { score: 50, verdict: 'REVISE', findings: [{ severity: 'major', target: 'docs', flaw: 'Missing setup', fix: 'Add setup' }] }
+      : { score: 95, verdict: 'APPROVE', findings: [] }),
+    refine: async () => ({ plan: [{ ...input.plan[0], title: 'Setup guide', implementation: 'READY\nAdd setup steps' }], action: 'modified', summary: 'Added setup', model: input.generationModel }),
+  });
+  assert.equal(reviews, 2);
+  assert.equal(approved.plan[0].title, 'Setup guide');
+  assert.equal(approved.plan[0].implementation, 'Add setup steps');
+});
+
+test('intake rejects a refinement that splits the task before asking the panel to approve it', async () => {
+  await assert.rejects(reviewPlanPanel({ ...input, checkIntakeReadiness: true }, {
+    loadCandidates: async () => ['one:first'],
+    analyze: async () => JSON.stringify({ score: 50, verdict: 'REVISE', findings: [
+      { severity: 'major', target: 'docs', flaw: 'Missing setup', fix: 'Document setup' },
+    ] }),
+    refine: async () => ({
+      plan: [...input.plan, { ...input.plan[0], id: 'setup' }], action: 'modified', summary: 'Added setup', model: input.generationModel,
+    }),
+  }), /exactly one task/);
+});

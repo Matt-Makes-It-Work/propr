@@ -170,7 +170,7 @@ export async function executeAgentAndRecordMetrics(executionParams: ExecutionPar
       ...extensions,
       worktreePath: worktreeInfo.worktreePath,
       issueRef: agentIssueRef,
-      prompt: [prompt, commandPrompt, workflowPrompt, issueUpdatePrompt].filter(Boolean).join('\n\n'),
+      prompt: [prompt, issueRef.approvedIntakeSpecification && ('## Approved implementation specification\n' + issueRef.approvedIntakeSpecification), commandPrompt, workflowPrompt, issueUpdatePrompt].filter(Boolean).join('\n\n'),
       model: modelName,
       githubToken: githubToken.token,
       branchName: worktreeInfo.branchName,

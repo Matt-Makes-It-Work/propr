@@ -79,6 +79,8 @@ export function withDefaultRepoOptions(repo: RepoToMonitor): RepoToMonitor {
     nonBlockingChecks: normalizeStoredWorkflowSelection(repo.nonBlockingChecks),
     notificationsEnabled: repo.notificationsEnabled !== false,
     githubPrTemplateFallback: repo.githubPrTemplateFallback !== false,
+    autoPlanOnIntake: repo.autoPlanOnIntake === true,
+    needsInputLabel: repo.needsInputLabel ?? 'human-intervention-needed',
     autoUltrafixOnOpen: repo.autoUltrafixOnOpen === true,
     prTitleStatus: repo.prTitleStatus !== false,
     visualPreview: normalizeStoredVisualPreviewSettings(repo.visualPreview)
@@ -369,7 +371,7 @@ function normalizeNonBlockingChecks(value: unknown, repoName: string): Validatio
 }
 
 /** Optional booleans that are rejected when present with a non-boolean value. */
-const OPTIONAL_BOOLEAN_FIELDS = ['autoUltrafixOnOpen', 'autoFollowupOnFailedCi', 'cancelCiDuringFollowup', 'notificationsEnabled', 'githubPrTemplateFallback', 'autoAssignPullRequests', 'autoAssignRequestReview', 'prTitleStatus'] as const;
+const OPTIONAL_BOOLEAN_FIELDS = ['autoPlanOnIntake', 'autoUltrafixOnOpen', 'autoFollowupOnFailedCi', 'cancelCiDuringFollowup', 'notificationsEnabled', 'githubPrTemplateFallback', 'autoAssignPullRequests', 'autoAssignRequestReview', 'prTitleStatus'] as const;
 
 function validateOptionalBooleans(candidate: Partial<RepoToMonitor>, repoName: string): ValidationResult<undefined> {
   for (const field of OPTIONAL_BOOLEAN_FIELDS) {
@@ -393,6 +395,7 @@ export function normalizeRepoConfig(repo: unknown): ValidationResult<RepoToMonit
   if (candidate.id !== undefined && (typeof candidate.id !== 'string' || !candidate.id.trim())) {
     return failure(`Invalid id format for ${name}: must be a non-empty string`);
   }
+  if (candidate.needsInputLabel !== undefined && (typeof candidate.needsInputLabel !== 'string' || !candidate.needsInputLabel.trim() || candidate.needsInputLabel.trim().length > 50)) return failure('needsInputLabel must contain 1 to 50 characters');
   const alias = normalizeOptionalString(candidate.alias, 'alias', name);
   if (!alias.ok) return alias;
   const baseBranch = normalizeOptionalBranchName(candidate.baseBranch, 'baseBranch', name);
@@ -424,6 +427,8 @@ export function normalizeRepoConfig(repo: unknown): ValidationResult<RepoToMonit
     nonBlockingChecks: nonBlockingChecks.value,
     notificationsEnabled: candidate.notificationsEnabled !== false,
     githubPrTemplateFallback: candidate.githubPrTemplateFallback !== false,
+    autoPlanOnIntake: candidate.autoPlanOnIntake ?? false,
+    needsInputLabel: candidate.needsInputLabel?.trim() ?? 'human-intervention-needed',
     autoUltrafixOnOpen: candidate.autoUltrafixOnOpen ?? false,
     prTitleStatus: candidate.prTitleStatus !== false,
     visualPreview: visualPreview.value,
@@ -460,7 +465,22 @@ export function preserveRepoSettings(
   normalizedRepos: RepoToMonitor[],
   incomingRepos: unknown[]
 ): RepoToMonitor[] {
-  const withContext = normalizedRepos.map((repo, index): RepoToMonitor => {
+  const labels = new Map<string, string>();
+  for (const entry of previousRepos) {
+    if (entry.needsInputLabel) labels.set(repositoryKeyOf(entry.name), entry.needsInputLabel);
+  }
+  const changed = new Set<string>();
+  for (const [index, entry] of normalizedRepos.entries()) {
+    const key = repositoryKeyOf(entry.name);
+    const incoming = incomingRepos[index] as Partial<RepoToMonitor>;
+    const previous = previousRepos.find(repo => repo.id === entry.id);
+    if (!changed.has(key) && incoming.needsInputLabel !== undefined && entry.needsInputLabel && (previous?.needsInputLabel ?? labels.get(key) ?? 'human-intervention-needed') !== entry.needsInputLabel) {
+      changed.add(key);
+      labels.set(key, entry.needsInputLabel);
+    }
+  }
+  const withLabels = normalizedRepos.map(repo => ({ ...repo, needsInputLabel: labels.get(repositoryKeyOf(repo.name)) ?? 'human-intervention-needed' }));
+  const withContext = withLabels.map((repo, index): RepoToMonitor => {
     if ((incomingRepos[index] as Partial<RepoToMonitor>).contextRepositories !== undefined) return repo;
     const previous = previousRepos.find(candidate => candidate.id === repo.id);
     const matches = previousRepos.filter(candidate => repositoryKeyOf(candidate.name) === repositoryKeyOf(repo.name));
@@ -480,6 +500,7 @@ export function preserveRepoSettings(
   repos = preserveRepoNonBlockingChecks(previousRepos, repos, incomingRepos);
   repos = preserveRepoBranchOverride(previousRepos, repos, incomingRepos, 'autoUpdateCleanBranches');
   repos = preserveRepoBranchOverride(previousRepos, preserveRepoNotifications(previousRepos, repos, incomingRepos), incomingRepos);
+  repos = preserveRepositoryBooleanSetting(previousRepos, repos, incomingRepos, 'autoPlanOnIntake');
   repos = preserveRepositoryBooleanSetting(previousRepos, repos, incomingRepos, 'autoUltrafixOnOpen');
   repos = preserveRepoAutoAssign(previousRepos, preserveRepoGitHubPrTemplateFallback(previousRepos, repos, incomingRepos), incomingRepos);
   repos = preserveRepositoryBooleanSetting(previousRepos, repos, incomingRepos);

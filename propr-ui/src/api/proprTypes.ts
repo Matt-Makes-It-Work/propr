@@ -136,6 +136,8 @@ export interface MonitoredRepo {
   enabled: boolean;
   /** Whether failed CI triggers an automatic follow-up. Missing legacy values are off. */
   autoFollowupOnFailedCi?: boolean;
+  autoPlanOnIntake?: boolean;
+  needsInputLabel?: string;
   autoUltrafixOnOpen?: boolean;
   /** Whether obsolete PR checks are cancelled while a follow-up implements. Missing legacy values are off. */
   cancelCiDuringFollowup?: boolean;

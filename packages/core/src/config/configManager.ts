@@ -31,6 +31,8 @@ export interface RepoToMonitor {
     enabled: boolean;
     /** Agent context reads: installation-wide (default), task only, or an explicit list. */
     contextRepositories?: 'all' | 'none' | string[];
+    autoPlanOnIntake?: boolean;
+    needsInputLabel?: string;
     autoUltrafixOnOpen?: boolean;
     autoFollowupOnFailedCi?: boolean; // Defaults to false for legacy configurations
     cancelCiDuringFollowup?: boolean; // Defaults to false; cancels obsolete PR validation while a follow-up implements

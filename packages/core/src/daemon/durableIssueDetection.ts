@@ -44,8 +44,9 @@ export function authorizeTrigger(issue: DetectedIssue, repository: string, log: 
 }
 
 /** The trigger-time body and the boundary after which issue updates go through authorized intake. */
-export function issueUpdateJobFields(issue: DetectedIssue, timestamp: number): Pick<IssueJobData, 'pollingOnly' | 'issueBodySnapshot' | 'issueUpdatesSince'> {
+export function issueUpdateJobFields(issue: DetectedIssue, timestamp: number): Pick<IssueJobData, 'approvedIntakeSpecification' | 'pollingOnly' | 'issueBodySnapshot' | 'issueUpdatesSince'> {
     return {
+        ...(issue.approvedIntakeSpecification && { approvedIntakeSpecification: issue.approvedIntakeSpecification }),
         ...(issue.source === 'polling' ? { pollingOnly: true } : {}),
         ...(issue.issueBodySnapshot ? { issueBodySnapshot: issue.issueBodySnapshot } : {}),
         issueUpdatesSince: Date.parse(issue.updatedAt) || timestamp,
@@ -81,9 +82,8 @@ function verifyLabelApplication(issue: DetectedIssue, evidence: TriggerEvidence)
     return { actor, timelineEvent };
 }
 
-/** The ordinary label path. Mutations of GitHub labels, plans, plugin
- * intents, or submissions belong to an accepted dispatch (never this
- * producer). Paths with their own reservation are not adopted here. */
+/** Verify ordinary trigger intent and reserve the worker job. Explicit submissions
+ * and plugin commands retain their own reservation and dispatch paths. */
 export async function admitDurableDetectedIssue(
     database: Knex,
     redis: Pick<Redis, 'get'>,
@@ -132,6 +132,7 @@ export async function admitDurableDetectedIssue(
             source: { kind: 'label', timelineEvent },
             data: {
                 ...data, ...issueUpdateJobFields(issue, Date.now()), userId: actor.userId, durableTriggerEventId: timelineEvent,
+                ...(!submission && !plan?.occurrence && { intakePlanning: { issue: { ...issue, triggeredBy: actor.login, triggeredById: actor.userId, renewedTrigger: trigger }, triggers } }),
                 durableTriggerExclusions: exclusions,
                 durableRouteLabels: current.labels.filter(label => !markers.includes(label)),
                 ...(markers.length ? { durableLabels: { add: [], remove: markers } } : {}),

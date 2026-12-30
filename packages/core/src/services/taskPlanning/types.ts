@@ -50,6 +50,7 @@ export interface EnforceGranularityResult {
 }
 
 export interface GeneratePlanOptions {
+  checkIntakeReadiness?: boolean;
   draftId: string;
   worktreePath?: string;
   githubToken: string;
@@ -166,6 +167,7 @@ export type CallLLMOptions = BaseCallLLMOptions & ({
   mode: 'import';
 } | {
   mode?: 'generate';
+  checkIntakeReadiness?: boolean;
   worktreePath: string;
   /** Configured default coding model used to repair malformed planner JSON. */
   repairModel: string;
