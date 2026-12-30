@@ -954,3 +954,5 @@ export { readIssueUpdates, orderIssueUpdates, resolveIssueUpdateOrder, isAuthori
 export { sweepCleanBranchUpdates } from './webhook/cleanBranchUpdate.js';
 
 export * from './services/syntheticReviewerPool.js';
+
+export { updateUltrafixHandoffLabel } from './services/ultrafixHandoffLabel.js';

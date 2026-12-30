@@ -164,6 +164,7 @@ export async function getCancelCiDuringFollowupWorkflowsForRepository(
 
 /** The effective automatic pull request assignment settings for a repository. */
 export interface RepositoryAutoAssignment {
+    label?: string;
     afterUltrafix?: boolean;
     enabled: boolean;
     /** GitHub login assigned instead of the issue author; null assigns the issue author. */
@@ -190,6 +191,7 @@ export async function resolveRepositoryAutoAssignment(
 
     try {
         const entries = (await loadConfiguredRepos()).filter(candidate => candidate.name.trim().toLowerCase() === repository);
+        const label = entries.map(entry => typeof entry.autoAssignLabel === 'string' ? entry.autoAssignLabel.trim() : '').find(Boolean);
         let defaultAssignee: string | null = null;
         for (const entry of entries) {
             const login = typeof entry.autoAssignDefaultAssignee === 'string' ? entry.autoAssignDefaultAssignee.trim().replace(/^@/, '') : '';
@@ -201,6 +203,7 @@ export async function resolveRepositoryAutoAssignment(
         return {
             enabled: entries.some(entry => entry.autoAssignPullRequests === true),
             defaultAssignee,
+            ...(label && { label }),
             ...(entries.some(entry => entry.autoAssignAfterUltrafix === true) && { afterUltrafix: true }),
             requestReview: entries.some(entry => entry.autoAssignRequestReview === true),
         };
