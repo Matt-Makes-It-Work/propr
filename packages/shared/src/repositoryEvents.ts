@@ -112,10 +112,6 @@ export interface UltrafixStartedEventPayload {
 
 /** Payload of `pull_request` / `ultrafix_ended`. */
 export interface UltrafixEndedEventPayload {
-  reviewedHead?: string;
-  goal?: number;
-  reviewTaskId?: string;
-  requiredReviewerCount?: number;
   outcome: UltrafixOutcome;
   finalScore: number | null;
   /** The loop's own short completion reason, capped in length. */

@@ -138,9 +138,8 @@ async function handleUltrafixContinuation(
             owner: repoOwner, repo: repoName, pullRequestNumber, completedAction: action, userId: job.data.userId,
             ultrafixMeta: job.data.ultrafixMeta!, redisClient, correlatedLogger, correlationId,
             currentJobId: job.id,
-            reviewedHead: params.reviewedHead,
-            reviewTaskId: new Set(params.currentReviewCommentIds).size === params.currentReviewResultCount ? params.taskId : undefined,
-            currentReviewCommentIds: params.currentReviewCommentIds, currentReviewResultCount: params.currentReviewResultCount,
+            reviewTaskId: params.currentReviewResultCount > 0 && new Set(params.currentReviewCommentIds).size === params.currentReviewResultCount ? taskId : undefined,
+            reviewedHead: params.reviewedHead, currentReviewCommentIds: params.currentReviewCommentIds, currentReviewResultCount: params.currentReviewResultCount,
             ...(params.epicIncomplete && { epicIncomplete: params.epicIncomplete }),
         });
         correlatedLogger.info({ pullRequestNumber, ...continuationResult }, `Ultrafix loop continuation after ${action}`);
@@ -466,17 +465,12 @@ export async function executeReviewProcessing(params: ExecuteReviewParams): Prom
     });
 
     correlatedLogger.info({ pullRequestNumber, successCount, failCount, totalReviews: assignments.length }, 'Review processing completed');
-    const unmatchedResults = [...reviewResults];
     const currentReviewCommentIds = assignments.flatMap(assignment => {
-        const index = unmatchedResults.findIndex(({ assignment: actual }) =>
+        const result = reviewResults.find(({ assignment: actual }) =>
             actual.agentAlias === assignment.agentAlias && actual.model === assignment.model);
-        if (index < 0) return [];
-        const [result] = unmatchedResults.splice(index, 1);
-        return result.analysisResult.success && result.commentId !== undefined ? [result.commentId] : [];
+        return result?.analysisResult.success && result.commentId !== undefined ? [result.commentId] : [];
     });
-    await handleUltrafixContinuation('review', { job, stateManager, taskId, redisClient, repoOwner, repoName, pullRequestNumber, correlatedLogger, correlationId, reviewedHead: currentReviewCommentIds.length === assignments.length && unmatchedResults.length === 0
-            && new Set(currentReviewCommentIds).size === currentReviewCommentIds.length ? prData!.data.head.sha : undefined,
-        currentReviewCommentIds, currentReviewResultCount: Math.max(requiredPanelSize, assignments.length),
+    await handleUltrafixContinuation('review', { job, stateManager, taskId, redisClient, repoOwner, repoName, pullRequestNumber, correlatedLogger, correlationId, reviewedHead: prData!.data.head.sha, currentReviewCommentIds, currentReviewResultCount: Math.max(requiredPanelSize, assignments.length),
         epicIncomplete: partialEpicCounts(epicProgress) });
 
     return { status: 'complete', pullRequestNumber, reviewsPosted: successCount, reviewsFailed: failCount };

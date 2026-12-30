@@ -74,18 +74,13 @@ export function ultrafixStartedEvent(state: UltrafixJournalState): UltrafixJourn
 }
 
 export function ultrafixEndedEvent(state: UltrafixJournalState, ended: {
-    reviewedHead?: string; reviewTaskId?: string; requiredReviewerCount?: number;
     outcome: UltrafixOutcome; finalScore: number | null; reason: string | null;
 }): UltrafixJournalEvent {
     const reason = ended.reason?.trim() ? ended.reason.trim().slice(0, REASON_MAX_CHARS) : null;
     return {
         repository: `${state.owner}/${state.repo}`, domain: 'pull_request', type: 'ultrafix_ended',
         entityId: state.pr, prNumber: state.pr,
-        payload: { outcome: ended.outcome, finalScore: ended.finalScore, reason, workEpoch: state.workEpoch,
-            ...(ended.reviewedHead && /^[a-f0-9]{40}$/.test(ended.reviewedHead) && { reviewedHead: ended.reviewedHead, goal: state.goal }),
-            ...(ended.reviewTaskId && { reviewTaskId: ended.reviewTaskId }),
-            ...(ended.requiredReviewerCount && { requiredReviewerCount: ended.requiredReviewerCount }),
-        },
+        payload: { outcome: ended.outcome, finalScore: ended.finalScore, reason, workEpoch: state.workEpoch },
         // A loop ends once, whether it completed or was stopped.
         dedupeKey: `pr:${state.pr}:ultrafix_ended:${loopKey(state)}`,
     };

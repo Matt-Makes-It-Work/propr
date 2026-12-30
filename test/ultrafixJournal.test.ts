@@ -41,7 +41,7 @@ describe('ultrafix journal events', () => {
     test('a loop that reaches its goal journals started and ultrafix_ended once', async () => {
         const redis = createMockRedis();
         await startLoop(redis as never, loop, false);
-        const completion = { reviewedHead: 'a'.repeat(40), reviewTaskId: 'terminal-review', requiredReviewerCount: 2, owner: 'acme', repo: 'web', pr: 42, completionStatus: 'succeeded' as const,
+        const completion = { owner: 'acme', repo: 'web', pr: 42, completionStatus: 'succeeded' as const,
             completionReason: 'Valid review reports no actionable findings and score 9/10 reaches goal 8/10', finalScore: 9 };
         assert.ok(await completeLoop(redis as never, completion));
         // A later stop of the already-completed loop, and a replayed completion, add nothing.
@@ -49,7 +49,7 @@ describe('ultrafix journal events', () => {
         await completeLoop(redis as never, completion);
         assert.deepEqual(await journal(), [
             { type: 'ultrafix_started', prNumber: 42, payload: { goal: 8, maxCycles: 4, workEpoch: 0 } },
-            { type: 'ultrafix_ended', prNumber: 42, payload: { outcome: 'goal_reached', goal: 8, reviewedHead: 'a'.repeat(40), reviewTaskId: 'terminal-review', requiredReviewerCount: 2, finalScore: 9, workEpoch: 0,
+            { type: 'ultrafix_ended', prNumber: 42, payload: { outcome: 'goal_reached', finalScore: 9, workEpoch: 0,
                 reason: 'Valid review reports no actionable findings and score 9/10 reaches goal 8/10' } },
         ]);
     });
