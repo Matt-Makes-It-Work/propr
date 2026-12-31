@@ -447,6 +447,24 @@ describe('Ultrafix loop with declined findings', () => {
         assert.match(stopComment() ?? '', /Implementer: `immaterial`: Uploads are retried by the client already\./);
     });
 
+    test('a retained reviewed startup job only confirms its own implementation head and epoch', async () => {
+        const params = { ...base(createMockRedis(), PR), completedAction: 'review' as const,
+            reviewedImplementationHead: 'implementation', ultrafixMeta: { ...meta, workEpoch: 9 } };
+        const receipt = { name: 'processPullRequestComment', getState: async () => 'completed', data: {
+            repoOwner: 'acme', repoName: 'web', pullRequestNumber: PR, commandMode: 'review',
+            reviewedImplementationHead: 'old', ultrafixMeta: { workEpoch: 9 },
+        } };
+        mockQueueGetJob.mock.mockImplementation(async () => receipt);
+        try {
+            await assert.rejects(enqueueNextStep(params, 'review', 0, 1), /startup receipt/);
+            receipt.data.reviewedImplementationHead = 'implementation';
+            assert.equal(await enqueueNextStep(params, 'review', 0, 1), false);
+            assert.equal(mockQueueAdd.mock.callCount(), 0);
+        } finally {
+            mockQueueGetJob.mock.mockImplementation(async () => undefined);
+        }
+    });
+
     test('a fix step is not queued without its must-implement findings when the loop state cannot be read', async () => {
         const redis = createMockRedis();
         await startLoop(redis as never, { owner: 'acme', repo: 'web', pr: PR + 6, goal: 8 }, false);

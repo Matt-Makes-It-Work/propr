@@ -10,17 +10,40 @@ import { redisClient } from './issueJob/config.js';
 export async function finishReviewedImplementation(job: CommentJobData, head: string, assertCurrent: () => Promise<void>) {
     await promoteReviewedImplementation(job, head, undefined, assertCurrent);
     const { repoOwner: owner, repoName: repo, pullRequestNumber, correlationId } = job;
+    const jobId = 'reviewed-code-review-' + correlationId + '-' + head;
+    const reviewQueued = async () => {
+        const receipt = await issueQueue.getJob(jobId);
+        if (!receipt) return false;
+        if (receipt.name !== 'processPullRequestComment' || !('reviewedImplementationHead' in receipt.data)
+            || receipt.data.reviewedImplementationHead !== head || receipt.data.commandMode !== 'review'
+            || receipt.data.repoOwner !== owner || receipt.data.repoName !== repo || receipt.data.branchName !== job.branchName
+            || receipt.data.correlationId !== jobId || receipt.data.pullRequestNumber !== pullRequestNumber)
+            throw new Error('Unexpected implementation review receipt');
+        return true;
+    };
+    const enabled = await isAutoUltrafixOnOpenEnabledForRepository(owner, repo);
     const { pr } = await verifyReviewedCoder(job, head);
-    if (await isAutoUltrafixOnOpenEnabledForRepository(owner, repo) && !pr.labels.some(label => label.name === 'no-auto-ultrafix')) {
+    const markerKey = autoOpenMarker(owner, repo, pullRequestNumber);
+    if (await reviewQueued() || await redisClient.get(markerKey) === head) {
         await assertCurrent();
-        await autoUltrafixOnOpen({ owner, repo, pullRequestNumber, redisClient, correlatedLogger: logger.withCorrelation(correlationId), correlationId }, true, assertCurrent);
-        if (await redisClient.get(autoOpenMarker(owner, repo, pullRequestNumber)) !== head)
-            throw new Error('Automatic review startup was not confirmed on the implementation head');
         return;
     }
+    const optedOut = (labels: typeof pr.labels) => labels.some(label => label.name.toLowerCase() === 'no-auto-ultrafix');
+    if (enabled && !optedOut(pr.labels)) {
+        await assertCurrent();
+        await autoUltrafixOnOpen({ owner, repo, pullRequestNumber, redisClient, reviewedImplementationHead: head, correlatedLogger: logger.withCorrelation(correlationId), correlationId }, true, assertCurrent);
+        const marker = await redisClient.get(markerKey);
+        const current = await verifyReviewedCoder(job, head);
+        await assertCurrent();
+        if (marker === head) return;
+        if (!optedOut(current.pr.labels) && await isAutoUltrafixOnOpenEnabledForRepository(owner, repo))
+            throw new Error('Automatic review startup was not confirmed on the implementation head');
+    }
     const llm = await loadPrReviewModel();
-    if (!llm) return;
-    const jobId = 'reviewed-code-review-' + correlationId + '-' + head;
+    if (!llm) {
+        await assertCurrent();
+        return;
+    }
     const github = await getAuthenticatedOctokit();
     const current = (await github.request('GET /repos/{owner}/{repo}/pulls/{pull_number}', { owner, repo, pull_number: pullRequestNumber })).data;
     if (current.state !== 'open' || current.draft || current.head.sha !== head) throw new Error('Implementation changed before review');
@@ -30,8 +53,6 @@ export async function finishReviewedImplementation(job: CommentJobData, head: st
         reviewedImplementationHead: head, llm, userId: job.userId, maxCostUsd: job.maxCostUsd,
         commandMode: 'review', comments: [{ id: 0, commandMode: 'review', type: 'issue', author: 'ProPR', body: 'Review the implemented plan and its tests.' }],
     }, { jobId, removeOnComplete: false, removeOnFail: false });
-    const receipt = await issueQueue.getJob(jobId);
-    if (receipt?.name !== 'processPullRequestComment' || !('reviewedImplementationHead' in receipt.data)
-        || receipt.data.reviewedImplementationHead !== head || receipt.data.commandMode !== 'review'
-        || receipt.data.pullRequestNumber !== pullRequestNumber) throw new Error('Missing implementation review receipt');
+    if (!await reviewQueued()) throw new Error('Missing implementation review receipt');
+    await assertCurrent();
 }

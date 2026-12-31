@@ -49,6 +49,12 @@ type ScriptHandler = (store: Map<string, string>, args: string[], script: string
 
 /** Ordered: the first handler whose marker the script contains runs it. */
 const HANDLERS: Array<[marker: string, handler: ScriptHandler]> = [
+    ['-- confirm reviewed ultrafix startup', (store, [epochKey, pending, marker, epoch, head]) => {
+        if (store.get(epochKey) !== epoch || store.get(pending) !== epoch) return 0;
+        store.set(marker, head);
+        store.delete(pending);
+        return 1;
+    }],
     ['-- clear rearm retry if claim held', (store, args) => {
         const [claimKey, retryKey, epochKey, token, expectedEpoch, expectedRetry, checkRetry] = args;
         if (store.get(claimKey) !== token) return 0;

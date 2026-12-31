@@ -257,6 +257,7 @@ export async function enqueueNextStep(
     nextAction: UltrafixAction,
     delayMs: number,
     stepNumber: number,
+    assertCurrent?: () => Promise<void>,
 ): Promise<boolean> {
     const { owner, repo, pullRequestNumber, ultrafixMeta, correlatedLogger } = params;
     const nextCorrelationId = generateCorrelationId();
@@ -274,13 +275,25 @@ export async function enqueueNextStep(
     const mustImplement = await mustImplementJobData(params, nextAction);
 
     const issueQueue = await getIssueQueue();
+    const confirmReviewedReceipt = async () => {
+        if (!params.reviewedImplementationHead) return;
+        const receipt = await issueQueue.getJob(jobId);
+        if (receipt?.name !== 'processPullRequestComment' || !('reviewedImplementationHead' in receipt.data)
+            || receipt.data.reviewedImplementationHead !== params.reviewedImplementationHead
+            || receipt.data.repoOwner !== owner || receipt.data.repoName !== repo || receipt.data.pullRequestNumber !== pullRequestNumber
+            || receipt.data.commandMode !== nextAction || receipt.data.ultrafixMeta?.workEpoch !== ultrafixMeta?.workEpoch)
+            throw new Error('Missing reviewed UltraFix startup receipt');
+    };
     // BullMQ silently ignores an add whose ID is retained in any state. A
     // finished attempt of this step never recorded its action, so it must not
     // block the retry; a pending one is the duplicate we want to skip.
     const existing = await issueQueue.getJob(jobId);
     if (existing) {
         const existingState = await existing.getState();
-        if (params.reviewedImplementationHead && existingState !== 'unknown') return false;
+        if (params.reviewedImplementationHead && existingState !== 'unknown') {
+            await confirmReviewedReceipt();
+            return false;
+        }
         if (existingState === 'completed' || existingState === 'failed') {
             await existing.remove();
         } else if (existingState !== 'unknown') {
@@ -294,6 +307,7 @@ export async function enqueueNextStep(
     }
 
     try {
+        await assertCurrent?.();
         await issueQueue.add('processPullRequestComment', {
             ...(params.userId ? { userId: params.userId } : {}),
             pullRequestNumber,
@@ -322,6 +336,7 @@ export async function enqueueNextStep(
         });
     } catch (err) {
         if (!isDuplicateJobError(err)) throw err;
+        await confirmReviewedReceipt();
         correlatedLogger.info(
             { pullRequestNumber, nextAction, jobId },
             'Ultrafix loop: next step already queued, skipping duplicate',
@@ -329,6 +344,7 @@ export async function enqueueNextStep(
         return false;
     }
 
+    await confirmReviewedReceipt();
     // Lets the stranded-loop sweep see this step while it is delayed, waits for capacity or runs.
     await recordUltrafixStepEnqueue(params.redisClient, { owner, repo, pr: pullRequestNumber }, {
         jobId, workEpoch: ultrafixMeta?.workEpoch ?? 0, delayMs,

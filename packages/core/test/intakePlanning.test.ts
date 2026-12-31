@@ -68,6 +68,7 @@ test('repository intake persists the reviewed specification, replays approvals a
             let state: import('../src/queue/taskQueue.types.js').ReviewedPlanDispatch | undefined;
             let head: string | undefined;
             let ready = false;
+            let failImplementationVerification = false;
             let answered = false;
             let active = true;
             let publications = 0;
@@ -136,6 +137,10 @@ test('repository intake persists the reviewed specification, replays approvals a
                     if (route.includes('/git/commits')) return { data: { sha: 'plan', tree: { sha: 'base-tree' } } };
                     if (route.includes('/compare/')) return { data: { status: 'ahead', files: [{ filename: 'implementation.ts' }] } };
                     if (route.includes('/contents/')) {
+                        if (failImplementationVerification) {
+                            failImplementationVerification = false;
+                            throw new Error('Verification temporarily unavailable');
+                        }
                         const content = args.ref === 'plan' ? plan : state!.plan!;
                         return { data: { sha: args.ref === 'plan' ? blob : state!.blob, encoding: 'base64', content: Buffer.from(content).toString('base64') } };
                     }
@@ -178,6 +183,12 @@ test('repository intake persists the reviewed specification, replays approvals a
                 if (scenario === 'missing-peer') {
                     assert.deepEqual(spent, []);
                     assert.match(state.hold ?? '', /two eligible/);
+                    const { completeIssueLabels } = await import('../../../src/jobs/issueJobCompletionLabels.js');
+                    labels = ['AI', 'AI-processing'];
+                    const completed = await completeIssueLabels({ issueRef: issue, AI_PROCESSING_TAG: 'AI-processing',
+                        AI_DONE_TAG: 'AI-done', octokit: github, correlatedLogger: { info() {}, debug() {} } } as never);
+                    assert.equal(completed.released, true);
+                    assert.deepEqual(labels, ['AI-done']);
                 } else if (scenario === 'lost-result') {
                     assert.match(state.hold ?? '', /completed but its result was lost/);
                     assert.deepEqual(spent, ['draft']);
@@ -206,14 +217,30 @@ test('repository intake persists the reviewed specification, replays approvals a
             if (scenario === 'needs_input') {
                 comments.push({ body: 'Use the new access policy.', user: { login: 'author' } });
                 const previous = state!;
-                const resume = (explicitRetry: boolean) => planIssueIntake(issue, ['AI'], reviewedDeps, async () => labels.includes('AI'), {
-                    occurrence: 'retry', explicitRetry, save: async next => { state = next; },
+                await planIssueIntake(issue, ['AI'], reviewedDeps, async () => labels.includes('AI'), {
+                    occurrence: 'retry', explicitRetry: false, save: async next => { state = next; },
                 });
-                await resume(false);
                 assert.equal(state, previous);
                 labels = ['AI'];
                 answered = true;
-                await resume(true);
+                const { prepareIntakeDispatch } = await import('../../../src/jobs/issueJobDispatcher.js');
+                const parent = { id: 'retry-parent', data: { repoOwner: 'org', repoName: 'repo', number: issue.number,
+                    durableDispatchId: 'dispatch', durableTriggerEventId: scenario, reviewedPlan: previous,
+                    intakePlanning: { issue, triggers: ['AI'], strategy: 'reviewed-plan' } },
+                    async updateData(next: typeof this.data) { this.data = next; state = next.reviewedPlan; } };
+                let receipt: { name: string; data: import('../src/queue/taskQueue.types.js').CommentJobData } | undefined;
+                const deps = {
+                    planIssueIntake: (detected: DetectedIssue, triggers: string[], _deps: unknown, current: (() => Promise<boolean>) | undefined,
+                        ctx: Parameters<typeof planIssueIntake>[4]) => planIssueIntake(detected, triggers, reviewedDeps, current, ctx),
+                    verifyReviewedCoder: async () => ({} as never),
+                    queue: { getJob: async () => receipt, add: async (name: string, data: NonNullable<typeof receipt>['data']) => { receipt = { name, data }; } } as never,
+                };
+                assert.equal(await prepareIntakeDispatch(parent as never, async () => true, deps, async () => ({
+                    triggerEventId: scenario, request: { id: 17 } as never,
+                })), 'coder-queued');
+                assert.notEqual(receipt!.data.reviewedCoder!.occurrence, scenario);
+                assert.equal(receipt!.data.reviewedCoder!.issue.legacyPollEventId, scenario);
+                assert.equal(await prepareIntakeDispatch(parent as never, async () => true, deps, async () => ({ request: null })), 'coder-queued');
                 assert.equal(state!.stage, 'coding');
                 assert.equal(state!.branch, previous.branch);
                 assert.equal(state!.pr, previous.pr);
@@ -224,7 +251,7 @@ test('repository intake persists the reviewed specification, replays approvals a
             if (scenario === 'publish-crash') {
                 const { verifyReviewedCoder, promoteReviewedImplementation, reviewedPlanForPr } = await import('../src/daemon/intakePlanning.js');
                 const { completeIssueLabels } = await import('../../../src/jobs/issueJobCompletionLabels.js');
-                const premature = await completeIssueLabels({ issueRef: issue, AI_PROCESSING_TAG: 'AI-processing',
+                const premature = await completeIssueLabels({ issueRef: { ...issue, reviewedPlan: state }, AI_PROCESSING_TAG: 'AI-processing',
                     AI_DONE_TAG: 'AI-done', octokit: github, correlatedLogger: {} } as never);
                 assert.deepEqual(premature, { published: false, released: false, errors: [], superseded: true });
                 const checkpoint = state!;
@@ -259,6 +286,9 @@ test('repository intake persists the reviewed specification, replays approvals a
                 assert.doesNotMatch(verified.prompt, /checked one/);
                 head = 'implementation';
                 await assert.rejects(verifyReviewedCoder(coder, undefined, reviewedDeps), /PR changed/);
+                failImplementationVerification = true;
+                await assert.rejects(promoteReviewedImplementation(coder, head, reviewedDeps), /temporarily unavailable/);
+                assert.equal((await reviewedPlanForPr('org/repo', 12))?.stage, 'coding');
                 await promoteReviewedImplementation(coder, head, reviewedDeps);
                 await promoteReviewedImplementation(coder, head, reviewedDeps);
                 assert.equal((await reviewedPlanForPr('org/repo', 12))?.stage, 'code-review');

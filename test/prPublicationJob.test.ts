@@ -121,6 +121,8 @@ await mock.module('../src/jobs/runCostCap.js', { namedExports: {
 } });
 await mock.module('@propr/core', { namedExports: {
     parentScopeFromCommentJob, runWithAgentAdmissionParent,
+    reviewedPlanForPr: async () => undefined, createHooklessGit: () => ({}),
+    verifyReviewedCoder: async () => ({ pr: (await octokit.request('GET /pull', {})).data, prompt: 'Implement the plan' }),
     preventWithdrawnJob: async () => null,
     getAuthenticatedOctokit: async () => octokit,
     getBotUsername: () => 'propr-dev[bot]',
@@ -773,6 +775,22 @@ test('PR follow-up publication receives the preview settings restricted by the r
     agentResult = { claudeResult: { success: true }, agentType: 'agent' };
     await assert.rejects(processPullRequestCommentJob(job() as never), /post-execution stopped by test/);
     assert.deepEqual(postExecutionParams?.visualPreviewSettings, { enabled: false, types: [], requestableTypes: [], instructions: undefined });
+});
+
+test('a reviewed coder retains its pushed handoff on live publication failure and skips execution after recovery', async () => {
+    const request = job();
+    Object.assign(request.data, { reviewedCoder: { commit: 'plan' }, llm: 'model', comments: [] });
+    agentResult = { claudeResult: { success: true }, agentType: 'agent' };
+    onAgentExitedCheckpoint = async state => {
+        Object.assign(state, { followupHandoff: { phase: 'pushed', agent_completed: 1, commit_hash: 'implementation' } });
+    };
+    await assert.rejects(processPullRequestCommentJob(request as never), /post-execution stopped by test/);
+    assert.equal(events.includes('settle-handoff'), false);
+    assert.equal(events.includes('cleanup-worktree'), false);
+    assert.deepEqual(handledTaskIds, []);
+    onPredecessorGate = async () => { taskStates.set(request.id, 'completed'); };
+    assert.equal((await processPullRequestCommentJob(request as never)).status, 'complete');
+    assert.equal(events.filter(event => event === 'agent').length, 1);
 });
 
 test('legacy abort-only PR jobs return the canonical user cancellation reason', async () => {

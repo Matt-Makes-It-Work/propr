@@ -284,8 +284,12 @@ async function reviewedSource(issue: DetectedIssue, github: Awaited<ReturnType<t
     return { base, requirements, revision };
 }
 
-export async function reviewedIssueAwaitingImplementation(owner: string, repo: string, issue: number): Promise<boolean> {
+export async function reviewedIssueAwaitingImplementation(owner: string, repo: string, issue: number, occurrence?: string, branch?: string): Promise<boolean> {
     const pending = await db('reviewed_plan_dispatches').where({ repository: (owner + '/' + repo).toLowerCase(), issue })
+        .modify(query => {
+            if (occurrence !== undefined) query.whereRaw("json_extract(checkpoint, '$.occurrence') = ?", [occurrence]);
+            if (branch !== undefined) query.where({ branch });
+        })
         .whereRaw("json_extract(checkpoint, '$.stage') <> 'code-review'").first('issue');
     return Boolean(pending);
 }
@@ -338,6 +342,7 @@ export async function promoteReviewedImplementation(job: CommentJobData, head: s
             owner: job.repoOwner, repo: job.repoName, basehead: state.commit + '...' + head,
         });
         if (comparison.data.status !== 'ahead' || !comparison.data.files?.length) throw new Error('Missing implementation changes');
+        await verifyReviewedCoder(job, head, deps);
         const next = { ...state, implementationHead: head };
         await assertCurrent();
         if (!await db('reviewed_plan_dispatches').where({ ...key, checkpoint: JSON.stringify(state) }).update({ checkpoint: JSON.stringify(next) }))

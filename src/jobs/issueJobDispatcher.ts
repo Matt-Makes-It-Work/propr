@@ -149,7 +149,7 @@ export async function checkpointLegacyReviewedPlan(redis: Pick<Awaited<typeof is
 }
 
 export async function prepareIntakeDispatch(job: Job<IssueJobData>, isCurrent?: () => Promise<boolean>,
-    reviewed = { planIssueIntake, verifyReviewedCoder, queue: issueQueue }): Promise<boolean | 'coder-queued'> {
+    reviewed = { planIssueIntake, verifyReviewedCoder, queue: issueQueue }, selectRetry = selectRetryRun): Promise<boolean | 'coder-queued'> {
     const request = job.data.intakePlanning;
     if (!request) return true;
     if (request.strategy === 'reviewed-plan') {
@@ -168,16 +168,20 @@ export async function prepareIntakeDispatch(job: Job<IssueJobData>, isCurrent?: 
             await saveData({ ...job.data, intakePlanning: undefined });
             return true;
         }
-        const occurrence = job.data.durableTriggerEventId ?? job.data.legacyPollEventId
+        const triggerEvent = job.data.durableTriggerEventId ?? job.data.legacyPollEventId
             ?? job.data.correlationId ?? (String(job.id) + '-' + job.timestamp);
         const owns = isCurrent ?? (async () => Boolean(job.token)
             && await (await queue.client).get(queue.toKey(String(job.id)) + ':lock') === job.token);
-        const retry = await selectRetryRun(request.issue, {});
+        const retry = await selectRetry(request.issue, {});
         if ('deferred' in retry) throw new Error('Reviewed-plan retry evidence is pending');
-        const selectedRetry = 'triggerEventId' in retry && retry.triggerEventId === occurrence ? retry.request : null;
+        const selectedRetry = 'triggerEventId' in retry && retry.triggerEventId === triggerEvent ? retry.request : null;
+        const retryPrefix = triggerEvent + ':retry:';
+        const checkpoint = job.data.reviewedPlan;
+        const occurrence = selectedRetry ? retryPrefix + selectedRetry.id
+            : checkpoint?.occurrence.startsWith(retryPrefix) ? checkpoint.occurrence : triggerEvent;
         await reviewed.planIssueIntake(request.issue, request.triggers, undefined, isCurrent, {
             occurrence, explicitRetry: Boolean(selectedRetry || ((job.data.durableTriggerEventId || job.data.legacyPollEventId) && request.issue.triggeredById)),
-            checkpoint: job.data.reviewedPlan,
+            checkpoint: selectedRetry && checkpoint?.occurrence !== occurrence ? undefined : checkpoint,
             owns: isCurrent ? undefined : owns,
             save: state => saveData({ ...job.data, reviewedPlan: state }),
         });
@@ -205,6 +209,11 @@ export async function prepareIntakeDispatch(job: Job<IssueJobData>, isCurrent?: 
             || receipt.data.reviewedCoder?.commit !== state.commit || receipt.data.reviewedCoder.occurrence !== occurrence
             || receipt.data.reviewedCoder.blob !== state.blob || receipt.data.reviewedCoder.revision !== state.revision
             || receipt.data.correlationId !== key || receipt.data.repoOwner !== coder.repoOwner || receipt.data.repoName !== coder.repoName
+            || receipt.data.reviewedCoder.issue.number !== coder.reviewedCoder.issue.number
+            || receipt.data.reviewedCoder.issue.repoOwner !== coder.reviewedCoder.issue.repoOwner || receipt.data.reviewedCoder.issue.repoName !== coder.reviewedCoder.issue.repoName
+            || JSON.stringify(receipt.data.reviewedCoder.triggers) !== JSON.stringify(coder.reviewedCoder.triggers)
+            || receipt.data.reviewedCoder.issue.legacyPollEventId !== coder.reviewedCoder.issue.legacyPollEventId
+            || receipt.data.userId !== coder.userId || receipt.data.maxCostUsd !== coder.maxCostUsd
             || receipt.data.reviewedCoder.issue.id !== request.issue.id || receipt.data.branchName !== state.branch || receipt.data.pullRequestNumber !== state.pr) throw new Error('Missing reviewed coder receipt');
         if (!await owns()) return false;
         if (selectedRetry) await consumeIssueRetryRequest({ database: db, evidence: redisRetryOutcomeEvidence(() => queue.client) }, selectedRetry);

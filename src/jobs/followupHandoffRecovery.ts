@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { Knex } from 'knex';
 import { db, logger } from '@propr/core';
 import {
-    adoptPRProcessingLock, releasePRProcessingLock, startPRProcessingLockHeartbeat,
+    adoptPRProcessingLock, releasePRProcessingLock, renewPRProcessingLock, startPRProcessingLockHeartbeat,
 } from './prProcessingLock.js';
 import {
     containerIdentityConflict, handoffAgentSettled, recordFailedClosed, resolveRecoveryDeps,
@@ -96,6 +96,7 @@ async function adoptAndResume(
                 stateManager: deps.stateManager, restoreComments: deps.restoreComments, withdrawRestoredComments: deps.withdrawRestoredComments,
                 store: deps.store, log: deps.log, taskStates: deps.taskStates, recoveredBy,
                 isOwnershipLost: () => leaseLost,
+                confirmLease: () => renewPRProcessingLock(deps.redis, record.lock_key, successorToken),
                 // No job drains the pending list after a standalone pass.
                 scheduleRestoredComments: deps.scheduleRestoredComments,
             });
@@ -282,6 +283,7 @@ export async function adoptPredecessorFollowupHandoff(
             stateManager: resolved.stateManager, restoreComments: resolved.restoreComments, withdrawRestoredComments: resolved.withdrawRestoredComments,
             store: resolved.store, log: resolved.log, taskStates: resolved.taskStates, recoveredBy,
             isOwnershipLost: params.isOwnershipLost,
+            confirmLease: () => renewPRProcessingLock(resolved.redis, record.lock_key, params.lockToken),
         });
         params.log.info({ repository: record.repository, pullRequest: record.pull_request, predecessorTaskId: record.task_id, outcome: resumed.outcome },
             'Adopted a recoverable predecessor follow-up handoff before preparing a new worktree');

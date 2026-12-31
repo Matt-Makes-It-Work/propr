@@ -107,6 +107,12 @@ async function commentAlreadyPosted(octokit: Octokit, issueRef: IssueJobData, re
     }
 }
 
+async function implementationPending(issue: IssueJobData, occurrence?: string) {
+    if (occurrence === undefined) return false;
+    const { reviewedIssueAwaitingImplementation } = await import('@propr/core');
+    return reviewedIssueAwaitingImplementation(issue.repoOwner, issue.repoName, issue.number, occurrence);
+}
+
 /**
  * Delivers the held completion's comment under an expiring claim. The comment
  * stays in the record until delivery is established, so a failed or
@@ -114,11 +120,6 @@ async function commentAlreadyPosted(octokit: Octokit, issueRef: IssueJobData, re
  * finalizing the record meanwhile.
  * @returns the record with the comment delivered; `null` when another settler owns the remaining steps.
  */
-async function implementationPending(issue: IssueJobData) {
-    const { reviewedIssueAwaitingImplementation } = await import('@propr/core');
-    return reviewedIssueAwaitingImplementation(issue.repoOwner, issue.repoName, issue.number);
-}
-
 async function deliverNoChangeComment(
     octokit: Octokit, issueRef: IssueJobData, held: RetainedNoChangeCompletion, { store, now = Date.now }: SettleOptions,
 ): Promise<RetainedNoChangeCompletion | null> {
@@ -132,12 +133,13 @@ async function deliverNoChangeComment(
     if (!claimed) return null;
     try {
         if (!uncertain || !await commentAlreadyPosted(octokit, issueRef, record)) {
-            if (record.durableDispatchId !== undefined && !await noChangeCompletionStillApplies(issueRef, claimed, store)) {
-                await replaceNoChangeCompletion(claimed, null, store);
+            if (await implementationPending(issueRef, record.reviewedOccurrence)) {
+                await replaceNoChangeCompletion(claimed, { ...claimed.record, commentClaim: undefined }, store);
                 return null;
             }
-            if (await implementationPending(issueRef)) {
-                await replaceNoChangeCompletion(claimed, { ...claimed.record, commentClaim: undefined }, store);
+            if ((record.durableDispatchId !== undefined || record.reviewedOccurrence !== undefined)
+                && !await noChangeCompletionStillApplies(issueRef, claimed, store)) {
+                await replaceNoChangeCompletion(claimed, null, store);
                 return null;
             }
             await octokit.request('POST /repos/{owner}/{repo}/issues/{issue_number}/comments', {
@@ -175,7 +177,7 @@ async function settleNoChangeCompletion(
     // Each mutation re-checks that this completion still answers the issue's newest request.
     if (await dropIfSuperseded(issueRef, held, options)) return false;
     const labels = await completeIssueLabels({
-        octokit, issueRef: { ...issueRef, triggeringLabel: record.triggeringLabel },
+        octokit, issueRef: { ...issueRef, reviewedPlan: undefined, triggeringLabel: record.triggeringLabel }, reviewedOccurrence: record.reviewedOccurrence,
         AI_PROCESSING_TAG: record.processingTag, AI_DONE_TAG: record.doneTag, correlatedLogger: log,
         stillApplies: () => noChangeCompletionStillApplies(issueRef, held, store),
     });
@@ -193,12 +195,12 @@ async function settleNoChangeCompletion(
         if (!current) return isCurrentNoChangeRequest(issueRef, record, store);
     }
     if (await dropIfSuperseded(issueRef, current, options)) return true;
-    if (await implementationPending(issueRef)) return false;
+    if (await implementationPending(issueRef, record.reviewedOccurrence)) return false;
     const finalizing = current;
     // A replay's issueRef can be the next job for this issue or bare coordinates.
     // It is the stored record, not that replay context, that owns the plan effect.
     const outcome = record.durableDispatchId !== undefined ? 'settled' : await markNoChangePlanIssueMerged(
-        issueRef, record.labels, async () => await noChangeCompletionStillApplies(issueRef, finalizing, store) && !await implementationPending(issueRef), log,
+        issueRef, record.labels, async () => !await implementationPending(issueRef, record.reviewedOccurrence) && await noChangeCompletionStillApplies(issueRef, finalizing, store), log,
     );
     if (outcome === 'superseded') {
         log.info({ issueNumber: issueRef.number, requestId: record.requestId },
@@ -222,6 +224,7 @@ export async function completeNoChangeIssue(options: {
 }): Promise<void> {
     const { octokit, issueRef, labels, comment, AI_PROCESSING_TAG, AI_DONE_TAG, correlatedLogger } = options;
     const completion: Omit<NoChangeCompletion, 'id'> = {
+        ...(issueRef.reviewedPlan && { reviewedOccurrence: issueRef.reviewedPlan.occurrence }),
         ...(issueRef.triggeringLabel ? { triggeringLabel: issueRef.triggeringLabel } : {}),
         ...(noChangeRequestId(issueRef) ? { requestId: noChangeRequestId(issueRef) } : {}),
         ...(issueRef.durableDispatchId !== undefined ? { durableDispatchId: issueRef.durableDispatchId } : {}),

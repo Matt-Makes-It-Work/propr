@@ -317,7 +317,7 @@ export async function handleNoCodeChanges(options: {
     } = options;
 
     const { reviewedIssueAwaitingImplementation } = await import('@propr/core');
-    if (await reviewedIssueAwaitingImplementation(issueRef.repoOwner, issueRef.repoName, issueRef.number))
+    if (issueRef.reviewedPlan && await reviewedIssueAwaitingImplementation(issueRef.repoOwner, issueRef.repoName, issueRef.number, issueRef.reviewedPlan.occurrence))
         return { success: false, pr: null, updatedLabels: [], error: 'Reviewed implementation is pending' };
     correlatedLogger.info({ issueNumber: issueRef.number }, 'No code changes needed - work was already complete');
     const completionComment = await generateCompletionComment(claudeResult, {

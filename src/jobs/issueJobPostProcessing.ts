@@ -229,7 +229,8 @@ export async function performPostProcessing(options: PostProcessOptions): Promis
     const { octokit, issueRef, worktreeInfo, currentIssueData, claudeResult, modelName, AI_PROCESSING_TAG, AI_DONE_TAG, correlatedLogger, taskId, visualPreviewSettings } = options;
     if (issueRef.reviewedPlan || /^\d+\/reviewed-plan(?:-|$)/.test(worktreeInfo.branchName)) {
         const { reviewedIssueAwaitingImplementation } = await import('@propr/core');
-        if (await reviewedIssueAwaitingImplementation(issueRef.repoOwner, issueRef.repoName, issueRef.number))
+        if (await reviewedIssueAwaitingImplementation(issueRef.repoOwner, issueRef.repoName, issueRef.number,
+            issueRef.reviewedPlan?.occurrence, issueRef.reviewedPlan ? undefined : worktreeInfo.branchName))
             return { commitResult: null, postProcessingResult: { success: false, pr: null, updatedLabels: [], error: 'Reviewed implementation is pending' } };
     }
     let commitResult: CommitResult | null = null;

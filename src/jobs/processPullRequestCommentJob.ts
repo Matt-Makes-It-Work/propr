@@ -703,6 +703,11 @@ async function processLockedPRCommentJob(
     }
     executionSignal.throwIfAborted();
 
+    if (job.data.reviewedCoder && (await stateManager.getTaskState(taskId))?.state === TaskStates.COMPLETED) {
+        await releaseLock();
+        return { status: 'complete', pullRequestNumber };
+    }
+
     const settleStartup = async (): Promise<JobResult | undefined> => {
         if (!job.data.ultrafixMeta || !job.data.ultrafixPredecessorIds) return;
         if (!await reselectUltrafixStartup(job.data, redisClient, correlatedLogger, () => fetchAllComments(octokit, repoOwner, repoName, pullRequestNumber))) {
@@ -724,6 +729,7 @@ async function processLockedPRCommentJob(
     return runWithAgentAdmissionParent(job.data.agentAdmissionParent, async () => {
         let capacityRefused = false;
         let executionFailed = false;
+        let retainReviewedHandoff = false;
         const state: ProcessingState = { octokit: null, localRepoPath: undefined, worktreeInfo: undefined, claudeResult: null, authorsText: '', unprocessedComments: [], startingWorkComment: null };
 
         try {
@@ -762,6 +768,12 @@ async function processLockedPRCommentJob(
             // comment, the task's terminal state and the handoff settlement, so
             // neither failure publication nor settlement may run for this writer.
             if (state.followupHandoffOwnershipLost) return stopAfterHandoffOwnershipLoss(error as Error, correlatedLogger);
+            // Recovery owns the recorded implementation commit and can resume its push or promotion.
+            if (job.data.reviewedCoder && state.followupHandoff?.agent_completed === 1
+                && ['committed', 'pushed'].includes(state.followupHandoff.phase)) {
+                retainReviewedHandoff = true;
+                throw error;
+            }
             const failJob = (failure: Error) => handleJobError(failure, job, { pullRequestNumber, repoOwner, repoName, authorsText: state.authorsText, unprocessedComments: state.unprocessedComments, octokit: state.octokit, startingWorkComment: state.startingWorkComment, claudeResult: state.claudeResult, correlationId, correlatedLogger, stateManager, taskId, retryComments: context.commentsToProcess, publicationStatus: state.publication?.status, followupHandoff: state.followupHandoff, checkpointUsageLimitRetry: stage => checkpointExecutionHandoffUsageLimitRetry(state, stage, correlatedLogger) });
             if ((error as Error).name === 'UnavailableUltrafixPin') {
                 const reason = (error as Error).message;
@@ -809,7 +821,7 @@ async function processLockedPRCommentJob(
             if (!(error instanceof UsageLimitError)) throw nonRetryableRepositoryWorkflowError(error);
             return { status: 'requeued', reason: 'usage_limit' };
         } finally {
-            await cleanupJob({ releaseLock, stateManager, lockKey, lockToken, taskId, octokit: state.octokit ?? undefined, localRepoPath: state.localRepoPath, worktreeInfo: writerOwnedWorktree(state), disposableWorktree: state.disposableWorktree, repoOwner, repoName, pullRequestNumber, jobBranchName: context.jobBranchName, jobLlm: context.llm, jobUserId: job.data.userId, jobReasoningLevel: job.data.reasoningLevel, correlatedLogger, redisClient, skipPendingCommentFollowup: capacityRefused, success: !executionFailed });
+            await cleanupJob({ releaseLock, stateManager, lockKey, lockToken, taskId, octokit: state.octokit ?? undefined, localRepoPath: state.localRepoPath, worktreeInfo: retainReviewedHandoff ? undefined : writerOwnedWorktree(state), disposableWorktree: state.disposableWorktree, repoOwner, repoName, pullRequestNumber, jobBranchName: context.jobBranchName, jobLlm: context.llm, jobUserId: job.data.userId, jobReasoningLevel: job.data.reasoningLevel, correlatedLogger, redisClient, skipPendingCommentFollowup: capacityRefused, success: !executionFailed });
             // Only now is branch release provable; the handoff retires against that
             // evidence, or stays at cleanup_pending for recovery to release it.
             await retireExecutionHandoffAfterCleanup(state, correlatedLogger);

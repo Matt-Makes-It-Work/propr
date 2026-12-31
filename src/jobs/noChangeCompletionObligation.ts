@@ -18,6 +18,7 @@ export interface NoChangeCompletion {
     id: string;
     /** When the completing run retained it; recovery leaves fresh records to that run. */
     retainedAt?: number;
+    reviewedOccurrence?: string;
     /**
      * The request (job correlation ID) that produced this completion. Renewed
      * work admitted for the issue under another request of the same trigger

@@ -534,6 +534,8 @@ async function pushCommittedWork(params: ResumeFollowupHandoffParams, record: Fo
     }
     const lateHold = await cancellationHold(params, record);
     if (lateHold) return { done: lateHold };
+    if (job.reviewedCoder && (!await params.confirmLease?.() || ownershipLost(params, record)))
+        return { done: { outcome: 'ownership_lost' } };
     const { owner, repo } = splitHandoffRepository(record.target_repository);
     let pushed: Awaited<ReturnType<typeof git.push>>;
     try {
@@ -558,7 +560,8 @@ async function publishPushedCompletion(params: ResumeFollowupHandoffParams, reco
         if (!record.commit_hash || record.agent_completed !== 1) return { done: await holdForOperator(params, record, 'reviewed_implementation_incomplete') };
         const { finishReviewedImplementation } = await import('./reviewedImplementation.js');
         await finishReviewedImplementation(job as import('@propr/core').CommentJobData, record.commit_hash, async () => {
-            if (await cancellationHold(params, record) || ownershipLost(params, record)) throw new Error('Reviewed coder recovery lost authority');
+            if (await cancellationHold(params, record) || !await params.confirmLease?.() || ownershipLost(params, record))
+                throw new Error('Reviewed coder recovery lost authority');
         });
     }
     const published = await publishOwedComment(params, record, recoveredCompletionBody(record), { supersedeFailure: true, verifyIntegration: true });

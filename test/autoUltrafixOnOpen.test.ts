@@ -103,6 +103,7 @@ test('reviewed plan opens review once on the promoted implementation head', asyn
     reviewed = { stage: 'code-review', implementationHead: 'code' };
     await autoUltrafixOnOpen(params, true);
     assert.equal(enqueue.mock.callCount(), 0);
+    await redis.set(getUltrafixAutomaticWorkEpochKey('org', 'repo', 12), '2');
     pr.head.sha = 'code';
     await autoUltrafixOnOpen(params, true);
     await autoUltrafixOnOpen(params, true);
@@ -126,5 +127,38 @@ test('reviewed-plan startup resumes a claimed epoch when the initial queue write
     await autoUltrafixOnOpen(params, true);
     assert.equal(start.mock.callCount(), 1);
     assert.equal(await redis.get('ultrafix:auto-open:org/repo:12'), head);
+    reviewed = undefined;
+});
+
+test('finished pending startup requires the recorded epoch and implementation head', async () => {
+    const head = 'finished';
+    const marker = 'ultrafix:auto-open:org/repo:12';
+    const pending = marker + ':pending:' + head;
+    pr.head.sha = head;
+    reviewed = { stage: 'code-review', implementationHead: head };
+    await redis.set(pending, '2');
+    await redis.set(getUltrafixAutomaticWorkEpochKey('org', 'repo', 12), '2');
+    start.mock.resetCalls();
+    enqueue.mock.resetCalls();
+    state = { completionStatus: 'succeeded', lastActionHead: head, workEpoch: 1 };
+    await autoUltrafixOnOpen(params, true);
+    assert.notEqual(await redis.get(marker), head);
+    assert.equal(await redis.get(pending), '2');
+    state = { completionStatus: 'succeeded', lastActionHead: 'other-head', workEpoch: 2 };
+    await autoUltrafixOnOpen(params, true);
+    assert.equal(await redis.get(pending), '2');
+    state = { completionStatus: 'succeeded', lastActionHead: head, workEpoch: 2 };
+    await assert.rejects(autoUltrafixOnOpen(params, true, async () => { throw new Error('lease lost'); }), /lease lost/);
+    assert.equal(await redis.get(pending), '2');
+    const epochKey = getUltrafixAutomaticWorkEpochKey('org', 'repo', 12);
+    await assert.rejects(autoUltrafixOnOpen(params, true, async () => { await redis.set(epochKey, '3'); }), /superseded/);
+    assert.equal(await redis.get(pending), '2');
+    assert.notEqual(await redis.get(marker), head);
+    await redis.set(epochKey, '2');
+    await autoUltrafixOnOpen(params, true);
+    assert.equal(await redis.get(marker), head);
+    assert.equal(await redis.get(pending), null);
+    assert.equal(start.mock.callCount(), 0);
+    assert.equal(enqueue.mock.callCount(), 0);
     reviewed = undefined;
 });

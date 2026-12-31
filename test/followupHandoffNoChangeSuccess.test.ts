@@ -37,15 +37,28 @@ const KEY = { repository: 'acme/widgets', pull_request: 7 };
 const LOCK = 'lock:pr:acme:widgets:7';
 const ANALYSIS = 'The widget already validates its input; no correction was needed.';
 
+const implementationPr = { state: 'open', draft: false, head: { sha: '' }, labels: [{ name: 'No-Auto-Ultrafix' }] };
+const promote = mock.fn(async () => {});
+const reviews = new Map<string, { name: string; data: Record<string, unknown> }>();
 const core = await import('@propr/core');
 await mock.module('@propr/core', {
     namedExports: {
         ...core,
         db: database,
+        promoteReviewedImplementation: promote,
+        verifyReviewedCoder: async () => ({ pr: implementationPr }),
+        isAutoUltrafixOnOpenEnabledForRepository: async () => true,
+        loadPrReviewModel: async () => 'reviewer',
+        getAuthenticatedOctokit: async () => ({ request: async () => ({ data: implementationPr }) }),
+        issueQueue: {
+            add: async (name: string, data: Record<string, unknown>, options: { jobId: string }) => reviews.set(options.jobId, { name, data }),
+            getJob: async (id: string) => reviews.get(id),
+        },
         logger: silentLog,
         pushBranch: async () => { throw new Error('a no-change recovery must never push'); },
     },
 });
+await mock.module('../src/jobs/issueJob/config.js', { namedExports: { redisClient: { get: async () => null } } });
 await mock.module('../src/jobs/prContributionDiscussion.js', { namedExports: { loadOriginalContributionDiscussion: async () => undefined } });
 after(async () => {
     await database.destroy();
@@ -459,4 +472,28 @@ test('reviewed-plan recovery requires a pushed implementation before completing'
     assert.equal((await loadFollowupHandoff({ database }, KEY))?.status_reason, 'reviewed_implementation_missing');
     assert.deepEqual(h.octokit.mutations, []);
     assert.deepEqual(h.stateManager.transitions, []);
+});
+
+test('a failed post-push promotion resumes with the recorded SHA and starts the opted-out PR’s configured review', async () => {
+    const h = await createHarness();
+    const exited = await exitAgent(h, true);
+    const job = { ...JSON.parse(exited.job_data), reviewedCoder: { commit: exited.head_sha } };
+    await writeFile(path.join(h.fx.wt, 'implementation.txt'), 'implemented');
+    git(h.fx.wt, 'add', '.');
+    git(h.fx.wt, 'commit', '-m', 'Implementation');
+    git(h.fx.wt, 'push', 'origin', BRANCH);
+    const head = implementationPr.head.sha = git(h.fx.wt, 'rev-parse', 'HEAD');
+    await database(PR_FOLLOWUP_HANDOFFS_TABLE).where(KEY).update({ job_data: JSON.stringify(job), phase: 'pushed', commit_hash: head });
+    const { finishReviewedImplementation } = await import('../src/jobs/reviewedImplementation.js');
+    promote.mock.mockImplementationOnce(async () => { throw new Error('verification unavailable'); });
+    await assert.rejects(finishReviewedImplementation(job, head, async () => {}), /verification unavailable/);
+    assert.equal(reviews.size, 0);
+    const summary = await recoverInterruptedFollowupHandoffs(h.deps as never);
+    assert.equal(summary.published, 1);
+    assert.equal(reviews.size, 1);
+    assert.equal([...reviews.values()][0].data.reviewedImplementationHead, head);
+    assert.equal((await recoverInterruptedFollowupHandoffs(h.deps as never)).inspected, 0);
+    implementationPr.labels = [];
+    await finishReviewedImplementation(job, head, async () => {});
+    assert.equal(reviews.size, 1);
 });

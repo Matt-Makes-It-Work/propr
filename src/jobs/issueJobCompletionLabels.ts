@@ -18,6 +18,7 @@ interface CompletionLabelOptions {
      * remaining mutations are abandoned, because the labels now belong to
      * newer work. Only the no-change completion obligation supplies it.
      */
+    reviewedOccurrence?: string;
     stillApplies?: () => Promise<boolean>;
 }
 
@@ -32,13 +33,13 @@ export interface CompletionLabelResult {
 }
 
 async function updateCompletionLabels({
-    octokit, issueRef, AI_PROCESSING_TAG, AI_DONE_TAG, correlatedLogger, stillApplies,
+    octokit, issueRef, AI_PROCESSING_TAG, AI_DONE_TAG, correlatedLogger, stillApplies, reviewedOccurrence = issueRef.reviewedPlan?.occurrence,
 }: CompletionLabelOptions, releaseUnpublished: boolean): Promise<CompletionLabelResult> {
     const context = { octokit, owner: issueRef.repoOwner, repo: issueRef.repoName,
         issueNumber: issueRef.number, logger: correlatedLogger };
     const { reviewedIssueAwaitingImplementation } = await import('@propr/core');
-    const current = async () => (!stillApplies || await stillApplies())
-        && !await reviewedIssueAwaitingImplementation(issueRef.repoOwner, issueRef.repoName, issueRef.number);
+    const current = async () => (reviewedOccurrence === undefined || !await reviewedIssueAwaitingImplementation(issueRef.repoOwner, issueRef.repoName, issueRef.number, reviewedOccurrence))
+        && (!stillApplies || await stillApplies());
     if (!await current()) return { published: false, released: false, errors: [], superseded: true };
     const completed = await safeUpdateLabels(context, [], [AI_DONE_TAG]);
     if (!completed.success) {
@@ -46,7 +47,7 @@ async function updateCompletionLabels({
         return { published: false, released: false, errors: completed.errors };
     }
     const toRelease = releasedTriggerLabels(issueRef.triggeringLabel, AI_PROCESSING_TAG);
-    if (!stillApplies) {
+    if (!stillApplies && reviewedOccurrence === undefined) {
         if (!await current()) return { published: true, released: false, errors: [], superseded: true };
         const released = await safeUpdateLabels(context, toRelease, []);
         return { published: true, released: released.success, errors: released.errors };

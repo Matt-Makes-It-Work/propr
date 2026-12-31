@@ -42,6 +42,8 @@ export interface ResumeFollowupHandoffParams {
     taskStates: HandoffTaskStates;
     /** Successor task adopting this handoff, when a new follow-up triggered the recovery. */
     recoveredBy?: string;
+    /** Verify the recovery writer’s live Redis token before a reviewed implementation mutation. */
+    confirmLease?: () => Promise<boolean>;
     /** Reports a lost PR processing lease; once true no further external mutation runs. */
     isOwnershipLost?: () => boolean;
     /**

@@ -47,7 +47,7 @@ await mock.module('@propr/core', {
             return { draft_id: 'draft', issue_number: 10, status: 'processing' };
         }),
         logger: { debug() {}, info() {}, warn() {}, error() {} },
-        reviewedIssueAwaitingImplementation: async () => false,
+        reviewedIssueAwaitingImplementation: async () => true,
         safeUpdateLabels,
         // Mirrors the real writer: it awaits its own lookup, then evaluates the caller's guard before updating.
         updatePlanIssueStatus: mock.fn(async (repository: string, issueNumber: number, status: string,
@@ -168,7 +168,7 @@ test('an initial no-change settlement superseded after publishing keeps its hand
     assert.equal(redisClient.records().length, 0);
 });
 
-test('an unsuperseded settlement still releases both trigger labels and finishes', async () => {
+test('a default settlement releases both trigger labels and finishes despite a held reviewed plan', async () => {
     await obligations.admitNoChangeRequest(issue, { requestId: 'request-old', triggeringLabel: 'AI' }, store);
     await completeNoChangeIssue({ octokit: octokit as never, issueRef: { ...(issue as object), correlationId: 'request-old' } as never,
         labels: ['AI', 'auto-merge'], comment: 'old report', AI_PROCESSING_TAG: 'AI-processing', AI_DONE_TAG: 'AI-done', correlatedLogger: log });
@@ -176,6 +176,20 @@ test('an unsuperseded settlement still releases both trigger labels and finishes
     assert.equal(comments.length, 1);
     assert.deepEqual(statusWrites, [['acme/repo', 10, 'merged']]);
     assert.equal(redisClient.records().length, 0);
+});
+
+test('no-change replay uses the occurrence stored by the completing run', async () => {
+    const options = { octokit: octokit as never, currentLabels: ['AI-done'], correlatedLogger: log, store };
+    await redisClient.set(requestKey, 'request-old');
+    const held = await retain('request-old');
+    await replayNoChangeCompletion({ ...options, held, issueRef: { ...(issue as object), reviewedPlan: { occurrence: 'held' } } as never });
+    assert.equal(comments.length, 1);
+    const reviewed = await obligations.retainNoChangeCompletion(issue, {
+        ...held.record, reviewedOccurrence: 'held', comment: 'reviewed report',
+    }, store);
+    await replayNoChangeCompletion({ ...options, held: reviewed, issueRef: issue });
+    assert.equal(comments.length, 1);
+    assert.equal(redisClient.records().length, 1);
 });
 
 for (const lookup of ['plan-issue', 'queue', 'status-writer'] as const) {
