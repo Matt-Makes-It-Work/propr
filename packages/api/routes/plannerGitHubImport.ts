@@ -1,6 +1,6 @@
 import type { Request, Response } from 'express';
 import type { Knex } from 'knex';
-import { analyzeHierarchyImport, getAuthenticatedOctokit, IdempotencyConflictError, IMPORT_HIERARCHY_LIMITS, ImportOwnershipConflictError, isSafeBranchName, IssueHierarchyTooLargeError, loadMonitoredReposRaw, persistImportedPlan, readGitHubIssueHierarchy, withImportReceipt } from '@propr/core';
+import { analyzeHierarchyImport, getAuthenticatedOctokit, IdempotencyConflictError, IMPORT_HIERARCHY_LIMITS, ImportOwnershipConflictError, assertSafeRef, IssueHierarchyTooLargeError, loadMonitoredReposRaw, persistImportedPlan, readGitHubIssueHierarchy, withImportReceipt } from '@propr/core';
 import { GitHubMetadataAuthorizationError, resolveGitHubMetadataToken, verifyGitHubRepositoryAccess } from '../githubMetadataAuth.js';
 
 import { importBody, previewQuery } from '../openapi/plannerGitHubImport.js';
@@ -21,7 +21,14 @@ export function createGitHubImportRoutes(deps: {
       const parsed = importBody.safeParse(query?.success ? { repository: query.data.repository, issueNumber: Number(query.data.issue), mode: query.data.mode, childrenAreEpics: query.data.childrenAreEpics === 'true' } : req.body);
       if (!parsed.success) return fail(400, 'INVALID_INPUT', parsed.error.message);
       const input = parsed.data;
-      if (input.baseBranch !== undefined && !isSafeBranchName(input.baseBranch)) return fail(400, 'INVALID_BRANCH', 'Invalid base branch.');
+      if (input.baseBranch !== undefined) {
+        try {
+          if (input.baseBranch === 'HEAD' || input.baseBranch.length > 200) throw new Error();
+          assertSafeRef(input.baseBranch);
+        } catch {
+          return fail(400, 'INVALID_BRANCH', 'Invalid base branch.');
+        }
+      }
       const repositories = deps.configuredRepositories ? await deps.configuredRepositories() : (await loadMonitoredReposRaw()).filter(r => r.enabled).map(r => r.name);
       const repository = repositories.find(r => r.toLowerCase() === input.repository.toLowerCase());
       if (!repository) return fail(404, 'REPOSITORY_NOT_ACCESSIBLE', 'Repository is unavailable.');
@@ -52,16 +59,14 @@ export function createGitHubImportRoutes(deps: {
       try {
         if (preview) return res.json(await read());
         const key = req.get('Idempotency-Key');
-        // A replay needs no hierarchy read. Ordinary imports read before opening a write transaction.
-        const snapshot = key ? undefined : await read();
-        const run = async (trx: Knex.Transaction) => {
-          const { root, analysis } = snapshot ?? await read();
+        const run = async (trx: Knex.Transaction, { root, analysis }: Awaited<ReturnType<typeof read>>) => {
           const error = analysis.errors[0] ?? (analysis.mode === 'initiative' ? { code: 'IMPORT_REQUIRES_INITIATIVE_MODE', message: 'Initiative import is unavailable.' } : null);
           if (error) throw Object.assign(new Error(error.message), { rejection: error, analysis });
           const result = await persistImportedPlan(trx, { repository, userId, baseBranch: input.baseBranch, analysis: analysis.groups[0] });
           return { ...result, rootIssue: root.number, items: analysis.groups[0].items, warnings: analysis.warnings };
         };
-        const result = key ? await withImportReceipt(deps.db, { userId, operation: 'import_github_issues', key, payload: input }, run) : await deps.db.transaction(run);
+        const result = await (key ? withImportReceipt(deps.db, { userId, operation: 'import_github_issues', key, payload: input }, read, run)
+          : read().then(snapshot => deps.db.transaction(trx => run(trx, snapshot))));
         return res.status(result.reused ? 200 : 201).json(result);
       } catch (error) {
         if (error instanceof ImportOwnershipConflictError) return fail(409, error.code, error.message, { conflicts: error.overlaps });

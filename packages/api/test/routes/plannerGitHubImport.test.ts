@@ -22,6 +22,7 @@ test('REST preview, adoption, access and shared MCP receipts', async t => {
   const issue = (number: number) => ({ number, title: String(number), state: 'open', type: { name: types[number] } });
   const deps = { db, configuredRepositories: async () => ['o/r'], verifyAccess: async () => { if (!allowed) throw Object.assign(new Error('Denied'), { status: 403 }); },
     octokit: async () => {
+      assert.equal(db.client.pool.numUsed(), 0);
       reads++;
       return { request: async (route: string, { issue_number }: { issue_number: number }) => ({
         data: route.endsWith('blocked_by') ? (blockers[issue_number] ?? []).map(number => ({ number, repository: {full_name: 'o/r'} }))
@@ -40,9 +41,11 @@ test('REST preview, adoption, access and shared MCP receipts', async t => {
   assert.equal((await call(false)).data.code, 'REPOSITORY_NOT_ACCESSIBLE');
   assert.equal(reads, 0);
   allowed = true;
-  const invalid = await call(false, { baseBranch: '../main' });
-  assert.equal(invalid.status, 400);
-  assert.equal(invalid.data.code, 'INVALID_BRANCH');
+  for (const baseBranch of ['../main', '@', 'HEAD', 'a'.repeat(201)]) {
+    const invalid = await call(false, { baseBranch });
+    assert.equal(invalid.status, 400);
+    assert.equal(invalid.data.code, 'INVALID_BRANCH');
+  }
   assert.equal((await call(true)).data.ambiguous, true);
   assert.equal((await call(true, { mode: 'initiative', childrenAreEpics: 'true' })).data.analysis.groups.length, 2);
   types = {1:'Initiative',2:'Epic',3:'Epic'};
@@ -89,7 +92,9 @@ test('REST preview, adoption, access and shared MCP receipts', async t => {
   const tool = tools.find(tool => tool.name === 'import_github_issues')!;
   const invoke = (user: string, issueNumber: number) => tool.run({ principal: {user:{id:user}}, args:{repository:'o/r',issueNumber,idempotencyKey:'same-key'} } as Parameters<typeof tool.run>[0]);
   const first = await invoke('a',8);
+  const readsAfterFirstImport = reads;
   assert.deepEqual(await invoke('a',8), first);
   await assert.rejects(() => invoke('a',9), { code:'IDEMPOTENCY_CONFLICT' });
+  assert.equal(reads, readsAfterFirstImport);
   assert.notDeepEqual(await invoke('b',9),first);
 });

@@ -959,6 +959,6 @@ export * from './services/syntheticReviewerPool.js';
 export { updateUltrafixHandoffLabel } from './services/ultrafixHandoffLabel.js';
 export * from './services/taskPlanning/githubIssueHierarchy.js';
 export * from './services/taskPlanning/githubIssueImport.js';
-export * from './git/branchNames.js';
+export { assertSafeRef } from './services/repositoryRetrievalValidation.js';
 export * from './services/taskPlanning/githubIssueImportAnalysis.js';
 export * from './services/taskPlanning/importReceipts.js';
