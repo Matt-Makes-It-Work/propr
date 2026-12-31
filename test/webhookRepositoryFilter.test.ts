@@ -111,3 +111,24 @@ test('automatic Ultrafix rejects missing and denylisted webhook senders for ever
         }
     }
 });
+
+for (const action of ['synchronize', 'unlabeled']) {
+    test(`handoff cleanup failure preserves ${action} webhook handling and ownership`, async () => {
+        const get = mock.fn(async () => JSON.stringify({ head: action === 'unlabeled' ? 'new' : 'old', label: 'Ready' }));
+        const set = mock.fn(async () => {
+            if (action === 'synchronize') throw new Error('transition unavailable');
+            return 'OK';
+        });
+        const del = mock.fn(async () => { throw new Error('ownership store unavailable'); });
+        await initializeWebhookHandler({ ...handlerOptions(), redisClient: { get, set, del, eval: async () => 1 } as never });
+        const before = epic.mock.callCount();
+        const result = await processWebhookEvent({
+            action, repository: { full_name: 'owner/allowed' }, sender: { type: 'User', login: 'user' },
+            label: { name: 'Ready' }, pull_request: { number: 12, head: { ref: 'feature', sha: 'new' }, labels: [] },
+        }, 'pull_request', 'handoff-cleanup-test');
+        assert.equal(set.mock.callCount(), 1);
+        assert.equal(del.mock.callCount(), action === 'unlabeled' ? 1 : 0);
+        assert.equal(epic.mock.callCount(), before + 1);
+        assert.equal(result.status, 'accepted');
+    });
+}

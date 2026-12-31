@@ -138,6 +138,7 @@ async function handleUltrafixContinuation(
             owner: repoOwner, repo: repoName, pullRequestNumber, completedAction: action, userId: job.data.userId,
             ultrafixMeta: job.data.ultrafixMeta!, redisClient, correlatedLogger, correlationId,
             currentJobId: job.id,
+            reviewTaskId: params.currentReviewResultCount > 0 && new Set(params.currentReviewCommentIds).size === params.currentReviewResultCount ? taskId : undefined,
             reviewedHead: params.reviewedHead, currentReviewCommentIds: params.currentReviewCommentIds, currentReviewResultCount: params.currentReviewResultCount,
             ...(params.epicIncomplete && { epicIncomplete: params.epicIncomplete }),
         });
