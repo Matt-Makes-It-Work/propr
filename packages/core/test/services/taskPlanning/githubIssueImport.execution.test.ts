@@ -28,18 +28,20 @@ beforeEach(async () => {
   starts.length = 0;
   for (const table of ['epic_execution_queue_issues','epic_execution_queues','plan_issues','task_drafts']) await database(table).delete();
 });
-async function adopt(reason: string, options: { external?: boolean; unreadable?: boolean; lone?: boolean } = {}) {
+async function adopt(reason: string, options: { external?: boolean | 'closed'; fallback?: boolean; unreadable?: boolean; lone?: boolean } = {}) {
   const issue = (number: number) => ({ id: number, number, title: 'Issue ' + number,
     body: '## Acceptance criteria\n- [ ] Works', state: number === 1 && reason !== 'open' ? 'closed' : 'open', state_reason: reason });
   const request = async (route: string, params: Record<string, unknown>) => {
+    if (options.fallback && route.endsWith('sub_issues')) throw Object.assign(Error('unavailable'), { status: 404 });
     if (route.endsWith('sub_issues')) return { data: !options.lone && params.issue_number === 10 ? [issue(1),issue(2)] : [] };
     if (route.endsWith('blocked_by')) {
       if (options.unreadable && params.issue_number === 2) throw Error('unavailable');
       return { data: params.issue_number === 2 ? [{ ...issue(1), repository_url: '/repos/a/r' },
-        ...(options.external ? [{ ...issue(9), repository_url: '/repos/other/repo' }] : [])] : [] };
+        ...(options.external ? [{ ...issue(9), state: options.external === 'closed' ? 'closed' : 'open', repository_url: '/repos/other/repo' }] : [])] : [] };
     }
     assert.ok(route.startsWith('GET'));
-    return { data: issue(10) };
+    const number = Number(params.issue_number);
+    return { data: { ...issue(number), ...(options.fallback && number === 10 && { body: '- [ ] #2' }) } };
   };
   return importGitHubEpic({ repository: 'a/r', userId: 'u', issueNumber: 10, request });
 }
@@ -147,4 +149,29 @@ test('an imported plan starts with outstanding work and lands when that work mer
   const landed = await draft();
   assert.equal(landed.status, 'merged');
   assert.ok(landed.landed_at);
+});
+
+test('fallback tracking remains available when native sub-issues cannot be listed', async () => {
+  const { draftId } = await adopt('open', { fallback: true });
+  const routes: string[] = [];
+  const request = async (route: string) => {
+    routes.push(route);
+    throw Object.assign(Error('unavailable'), { status: 404 });
+  };
+  assert.equal(await ensureEpicTrackingIssue({ draftId, owner: 'a', repo: 'r' }, { database, enabled: true, request }), 10);
+  await syncEpicTrackingIssue(draftId, { database, request });
+  assert.deepEqual(routes, Array(2).fill('GET /repos/{owner}/{repo}/issues/{issue_number}/sub_issues'));
+});
+
+test('closed external blocker leaves the imported issue ready after failed read-back', async () => {
+  const { draftId, warnings } = await adopt('completed', { external: 'closed' });
+  assert.ok(!warnings.some(w => w.code === 'EXTERNAL_BLOCKERS'));
+  const row = await database('plan_issues').where({ draft_id: draftId, issue_number: 2 }).first();
+  assert.deepEqual(JSON.parse(row.external_blockers), []);
+  const links = await readBackPlanDependencyLinks(draftId, { database, enabled: true, issues: [2], request: async () => { throw Error('offline'); } });
+  assert.equal(links.status, 'read_failed');
+  await createEpicExecutionQueue({ draftId, repository: 'a/r', issues: [2], mode: 'graph',
+    dependsOn: new Map([[2,[1]]]), externalBlockers: links.externalBlockers }, deps);
+  await startEpicQueueHead(draftId, deps);
+  assert.deepEqual(starts, [2]);
 });

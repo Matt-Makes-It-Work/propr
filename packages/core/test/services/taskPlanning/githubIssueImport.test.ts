@@ -20,7 +20,8 @@ test('transactional adoption preserves numbers, reuses exact ownership, and reje
     const issue = (number: number) => ({ number, title: 'Issue ' + number, state: number === 1 ? 'closed' : 'open', body: '' });
     if (route.endsWith('sub_issues')) return { data: params.issue_number === 10 ? numbers.map(issue) : [] };
     if (route.endsWith('blocked_by')) {
-      const blocker = params.issue_number === 2 ? 1 : params.issue_number === 1 && cycle ? 2 : null;
+      if (!cycle && params.issue_number === 3) return { data: [1, 2].map(number => ({ number, repository: { full_name: 'test/repo' } })) };
+      const blocker = params.issue_number === 2 && cycle ? 1 : params.issue_number === 1 ? 2 : null;
       return { data: blocker ? [{ id: blocker, number: blocker, repository: { full_name: 'test/repo' } }] : [] };
     }
     return { data: issue(10) };
@@ -38,7 +39,8 @@ test('transactional adoption preserves numbers, reuses exact ownership, and reje
   const rows = await conn('plan_issues').orderBy('issue_number');
   assert.deepEqual(rows.map(row => row.issue_number), numbers);
   assert.equal(rows[0].skip_reason, 'closed_before_import');
-  assert.deepEqual(JSON.parse(rows[1].depends_on_issues), [1]);
+  assert.deepEqual(JSON.parse(rows[0].depends_on_issues), [2]);
+  assert.deepEqual(JSON.parse(rows[2].depends_on_issues), [1, 2]);
   const writes = () => conn.raw('select total_changes() as writes');
   const before = await writes();
   assert.deepEqual(await run(), { ...first, reused: true });

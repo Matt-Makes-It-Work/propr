@@ -418,15 +418,20 @@ async function attachMissingSubIssues(
     if (!missing.length) return;
     if (adopted) {
         // Fallback task-list references may already be native children now.
-        for (let page = 1; missing.length; page++) {
-            const { data } = await request('GET /repos/{owner}/{repo}/issues/{issue_number}/sub_issues',
-                { owner, repo, issue_number: trackingIssue, per_page: 100, page });
-            if (!Array.isArray(data)) throw new Error('Expected a GitHub sub-issue list');
-            const existing = new Set(data.map(child => child.number));
-            const present = missing.filter(number => existing.has(number));
-            if (present.length) await storeAttached(database, draftId, trackingIssue, present, log);
-            missing = missing.filter(number => !existing.has(number));
-            if (data.length < 100) break;
+        try {
+            for (let page = 1; missing.length; page++) {
+                const { data } = await request('GET /repos/{owner}/{repo}/issues/{issue_number}/sub_issues',
+                    { owner, repo, issue_number: trackingIssue, per_page: 100, page });
+                if (!Array.isArray(data)) throw new Error('Expected a GitHub sub-issue list');
+                const existing = new Set(data.map(child => child.number));
+                const present = missing.filter(number => existing.has(number));
+                if (present.length) await storeAttached(database, draftId, trackingIssue, present, log);
+                missing = missing.filter(number => !existing.has(number));
+                if (data.length < 100) break;
+            }
+        } catch (error) {
+            log.warn({ draftId, trackingIssue, error: (error as Error)?.message }, 'Could not verify adopted sub-issues; skipping attachment');
+            return;
         }
     }
     const { attached } = await attachEpicSubIssues(request, { owner, repo, trackingIssue, issueNumbers: missing }, log);

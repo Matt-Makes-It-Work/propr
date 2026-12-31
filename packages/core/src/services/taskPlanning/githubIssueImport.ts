@@ -28,7 +28,7 @@ export function analyzeEpicImport(root: HierarchyIssue, repository: string, { ad
     const prerequisites = new Set<number>();
     for (const blocker of issue.blockedBy) {
       if (blocker.repository.toLowerCase() === repository.toLowerCase() && siblings.has(blocker.number)) prerequisites.add(blocker.number);
-      else externalBlockers.push(blocker);
+      else if (blocker.state !== 'closed') externalBlockers.push({ repository: blocker.repository, number: blocker.number });
     }
     if (disposition !== 'open') warn('CLOSED_BEFORE_IMPORT', issue.number, disposition);
     else if (!extractAcceptanceCriteria(issue.body).length) warn('MISSING_ACCEPTANCE_CRITERIA', issue.number, 'No acceptance criteria in issue body');
@@ -43,19 +43,15 @@ export function analyzeEpicImport(root: HierarchyIssue, repository: string, { ad
       externalBlockers, dependencyReadComplete: issue.dependencyReadComplete, dependsOn: [...prerequisites].map(String) };
   });
   const edges = new Map(items.map(item => [item.id, item.dependsOn]));
-  const closure = new Map<string, Set<string>>();
-  function ancestors(id: string, path: string[]): Set<string> {
-    const known = closure.get(id);
-    if (known) return known;
+  const visited = new Set<string>();
+  function checkCycle(id: string, path: string[]): void {
+    if (visited.has(id)) return;
     const index = path.indexOf(id);
     if (index >= 0) throw new ImportDependencyCycleError(path.slice(index).map(Number));
-    const result = new Set(edges.get(id));
-    for (const next of edges.get(id) ?? []) for (const ancestor of ancestors(next, [...path, id])) result.add(ancestor);
-    closure.set(id, result);
-    return result;
+    for (const next of edges.get(id) ?? []) checkCycle(next, [...path, id]);
+    visited.add(id);
   }
-  for (const item of items) ancestors(item.id, []);
-  for (const item of items) item.dependsOn = item.dependsOn.filter(id => !item.dependsOn.some(other => closure.get(other)?.has(id)));
+  for (const item of items) checkCycle(item.id, []);
   if (items.every(i => i.disposition !== 'open')) warn('ALL_ISSUES_CLOSED', root.number, 'Every imported work issue is closed');
   return { items, trackingParent, warnings, rootIssueNumber: root.number, name: root.title, initialPrompt: root.body };
 }

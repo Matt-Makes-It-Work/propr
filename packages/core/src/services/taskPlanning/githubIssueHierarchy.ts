@@ -2,7 +2,7 @@ import type { GitHubRequest } from '../planDependencyLinks.js';
 import { IMPORT_HIERARCHY_LIMITS } from '@propr/shared';
 export { IMPORT_HIERARCHY_LIMITS };
 
-export interface IssueReference { repository: string; number: number }
+export interface IssueReference { repository: string; number: number; state?: string }
 export type ImportWarningCode =
   | 'MAX_DEPTH_REACHED' | 'DEPENDENCIES_UNREADABLE' | 'CROSS_REPOSITORY_REFERENCE' | 'SUB_ISSUES_UNAVAILABLE'
   | 'MISSING_ACCEPTANCE_CRITERIA' | 'CLOSED_BEFORE_IMPORT' | 'NOT_PLANNED_PREREQUISITE' | 'EXTERNAL_BLOCKERS' | 'ALL_ISSUES_CLOSED';
@@ -54,7 +54,7 @@ export async function readGitHubIssueHierarchy(input: HierarchyInput) {
         for (const blocker of data) {
           const name = blocker.repository?.full_name ?? blocker.repository_url?.split('/repos/')[1];
           if (!name || !Number.isSafeInteger(blocker.number)) throw new Error('Incomplete blocker reference');
-          node.blockedBy.push({ repository: name, number: blocker.number });
+          node.blockedBy.push({ repository: name, number: blocker.number, state: blocker.state });
         }
         if (data.length < 100) break;
       }
