@@ -1,3 +1,4 @@
+import { hasReviewedPlanOwner } from './intakePlanning.js';
 import { issuePlanningStrategy } from './issuePlanningStrategy.js';
 import { Redis } from 'ioredis';
 import type { Logger } from 'pino';
@@ -203,9 +204,11 @@ async function processLegacyDetectedIssue(
         const receipt = await pollReceipt(redisClient, issue, !!pendingCommand);
         if (!receipt) return { status: 'ignored', reason: 'duplicate_delivery' };
         const timestamp = Date.now();
+        const strategy = issuePlanningStrategy(issue.labels);
+        const needsIntake = !pendingCommand && (strategy !== 'reviewed-plan' || !await hasReviewedPlanOwner(issue));
         const issueJob = {
             ...receipt,
-            ...(!pendingCommand && { intakePlanning: { strategy: issuePlanningStrategy(issue.labels), issue: { ...issue, renewedTrigger: triggeringLabel }, triggers: primaryProcessingLabels } }),
+            ...(needsIntake && { intakePlanning: { strategy, issue: { ...issue, renewedTrigger: triggeringLabel }, triggers: primaryProcessingLabels } }),
             legacyProcessingMarkers: primaryProcessingLabels.map(label => `${label}-processing`),
             repoOwner: issue.repoOwner,
             repoName: issue.repoName,

@@ -24,6 +24,16 @@ const services = { getAuthenticatedOctokit, getGitHubInstallationToken, detectVe
         (await import('../services/taskPlanningService.js')).generatePlan(options),
     appendRepositoryEvent, createNotificationEvent };
 
+export async function hasReviewedPlanOwner(issue: Pick<DetectedIssue, 'repoOwner' | 'repoName' | 'number'>, database = db): Promise<boolean> {
+    const repository = `${issue.repoOwner}/${issue.repoName}`.toLowerCase();
+    const submission = await database('task_submissions').where({ repository, issue_number: issue.number }).first('id');
+    if (submission) return true;
+    const plans = await database('plan_issues').whereRaw('lower(plan_issues.repository) = ?', [repository])
+        .where({ issue_number: issue.number }).join('task_drafts', 'task_drafts.draft_id', 'plan_issues.draft_id')
+        .select('task_drafts.context_config');
+    return plans.some(plan => !parseContextConfigRecord(plan.context_config).intakeRevision);
+}
+
 export async function planIssueIntake(issue: DetectedIssue, triggers: string[], deps = services, isCurrent?: () => Promise<boolean>): Promise<DetectedIssue | null> {
     if (issue.labels.some(label => label.toLowerCase() === 'skip-plan')) return issue;
     const config = await intakePlannerRepository(issue.repoOwner + '/' + issue.repoName);

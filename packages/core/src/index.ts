@@ -540,7 +540,7 @@ export {
     loadAllConfigs,
     reloadConfigs
 } from './daemon/configLoader.js';
-export { planIssueIntake } from './daemon/intakePlanning.js';
+export { planIssueIntake, hasReviewedPlanOwner } from './daemon/intakePlanning.js';
 export { processDetectedIssue, fetchIssuesForRepo } from './daemon/issueDetection.js';
 export { claimLegacyPoll } from './daemon/pollingTriggerEvidence.js';
 

@@ -1,7 +1,7 @@
 import { Job } from 'bullmq';
 import type { Logger } from 'pino';
 import {
-    db, findIssueSubmission, resolveTaskSubmissionRetry, admittedSubmissionTriggers, logger, selectRetryRun, consumeIssueRetryRequest,
+    db, hasReviewedPlanOwner, findIssueSubmission, resolveTaskSubmissionRetry, admittedSubmissionTriggers, logger, selectRetryRun, consumeIssueRetryRequest,
     confirmIssueRetryPublication, redisRetryOutcomeEvidence, queueRetryRunEvidence, enqueueIssueRetryRun, recordIssueRetryRunReceipt, guardIssueQueueMode,
     submissionTriggerEvents, settleDispatchedIssueCommand, generateCorrelationId, parentScopeFromIssueBody,
     getAuthenticatedOctokit, withRetry, retryConfigs, validateRepositoryInfo, issueQueue, AgentRegistry,
@@ -139,7 +139,18 @@ export async function prepareIntakeDispatch(job: Job<IssueJobData>, isCurrent?: 
     const request = job.data.intakePlanning;
     if (!request) return true;
     if (request.strategy === 'reviewed-plan') {
-        throw new Error('Reviewed plan requires a planner and two peer reviews before implementation');
+        if (await hasReviewedPlanOwner(request.issue)) {
+            if (isCurrent && !await isCurrent()) return false;
+            await job.updateData({ ...job.data, intakePlanning: undefined });
+            return true;
+        }
+        const octokit = await getAuthenticatedOctokit();
+        if (isCurrent && !await isCurrent()) return false;
+        await octokit.request('POST /repos/{owner}/{repo}/issues/{issue_number}/comments', {
+            owner: request.issue.repoOwner, repo: request.issue.repoName, issue_number: request.issue.number,
+            body: 'Implementation is on hold because the reviewed-plan workflow is unavailable. Retry explicitly after the workflow is available.',
+        });
+        return false;
     }
     if (request.strategy === 'skip-plan') {
         await job.updateData({ ...job.data, intakePlanning: undefined });

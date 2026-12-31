@@ -1,3 +1,4 @@
+import { hasReviewedPlanOwner } from './intakePlanning.js';
 import { issuePlanningStrategy } from './issuePlanningStrategy.js';
 import type { Logger } from 'pino';
 import type { Knex } from 'knex';
@@ -128,12 +129,14 @@ export async function admitDurableDetectedIssue(
         ? await prepareDurableManualPlan(database, { repository: `${repoOwner}/${repoName}`.toLowerCase(), issueNumber: number, labels: current.labels }) : undefined;
     if (plan === null) return noWork('plan_occurrence_ambiguous_or_not_ready');
     try {
+        const strategy = issuePlanningStrategy(current.labels);
+        const needsIntake = !submission && !plan?.occurrence && (strategy !== 'reviewed-plan' || !await hasReviewedPlanOwner(issue, database));
         const admitted = await reserveIssueIngress(ledger, {
             issueId: issue.id, observedGeneration, ...retry, ...plan,
             source: { kind: 'label', timelineEvent },
             data: {
                 ...data, ...issueUpdateJobFields(issue, Date.now()), userId: actor.userId, durableTriggerEventId: timelineEvent,
-                ...(!submission && !plan?.occurrence && { intakePlanning: { strategy: issuePlanningStrategy(current.labels), issue: { ...issue, triggeredBy: actor.login, triggeredById: actor.userId, renewedTrigger: trigger }, triggers } }),
+                ...(needsIntake && { intakePlanning: { strategy, issue: { ...issue, triggeredBy: actor.login, triggeredById: actor.userId, renewedTrigger: trigger }, triggers } }),
                 durableTriggerExclusions: exclusions,
                 durableRouteLabels: current.labels.filter(label => !markers.includes(label)),
                 ...(markers.length ? { durableLabels: { add: [], remove: markers } } : {}),

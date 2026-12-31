@@ -16,7 +16,7 @@ test('repository intake persists the reviewed specification, replays approvals a
         await saveSettings({ github_user_whitelist: ["author"] });
         const { loadSettingsFromConfig } = await import("../src/daemon/configLoader.js");
         await loadSettingsFromConfig();
-        const { planIssueIntake } = await import('../src/daemon/intakePlanning.js');
+        const { planIssueIntake, hasReviewedPlanOwner } = await import('../src/daemon/intakePlanning.js');
         const { appendRepositoryEvent } = await import('../src/services/repositoryEventJournal.js');
         const { NotificationService } = await import('../src/services/notificationService.js');
         const inbox = new NotificationService({ database: db, publishUpdate: async () => undefined });
@@ -115,7 +115,10 @@ test('repository intake persists the reviewed specification, replays approvals a
         assert.deepEqual(labels, ['human-intervention-needed']);
         assert.equal((await db('repository_events').where({ type: 'start_refused' })).length, 2);
         assert.equal((await db('notification_events').where({ kind: 'plan' })).length, 1);
+        assert.equal(await hasReviewedPlanOwner(issue), false);
         await db('task_drafts').where({ draft_id: link.draft_id }).update({ context_config: '{}' });
+        assert.equal(await hasReviewedPlanOwner(issue), true);
+        assert.equal(await hasReviewedPlanOwner({ ...issue, repoName: 'other' }), false);
         assert.equal(await run(), issue);
     } finally {
         await closeConnection();
