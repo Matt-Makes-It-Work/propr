@@ -63,6 +63,120 @@ test('repository intake persists the reviewed specification, replays approvals a
             appendRepositoryEvent: (database: typeof db, event: Parameters<typeof appendRepositoryEvent>[1]) => appendRepositoryEvent(database, event, { publish: false }),
             createNotificationEvent: inbox.createNotificationEvent.bind(inbox),
         } as unknown as NonNullable<Parameters<typeof planIssueIntake>[2]>;
+        for (const scenario of ['ready', 'missing-peer', 'blocked', 'needs_input', 'drift', 'cancel', 'interrupted', 'publish-crash', 'invalid-review']) {
+            let state: import('../src/queue/taskQueue.types.js').ReviewedPlanDispatch | undefined;
+            let head: string | undefined;
+            let active = true;
+            let publications = 0;
+            let opened = 0;
+            let interrupted = false;
+            let running = 0;
+            let concurrent = 0;
+            const spent: string[] = [];
+            const plan = '# Scope\nReuse form\n# Approach\nEdit form\n# Risks\nAccess\n# Tests\nExercise form';
+            const blob = (await import('node:crypto')).createHash('sha1').update('blob ' + Buffer.byteLength(plan) + '\0' + plan).digest('hex');
+            const pull = () => ({ number: 12, state: 'open', draft: true, base: { ref: 'stable' },
+                head: { ref: state?.branch, sha: head, repo: { full_name: 'org/repo' } } });
+            const reviewedDeps = { ...deps, reviewedModels: async () => ({ planner: 'planner', peers: scenario === 'missing-peer' ? ['one'] : ['one','two'] }),
+                analyze: async ({ model, metadata, taskId }: { model: string; metadata: { stage: string }; taskId: string }) => {
+                    const { persistLlmLog } = await import('../src/utils/llmLogger.js');
+                    assert.ok(await persistLlmLog({ executionType: 'plan-generation', modelName: model,
+                        startTime: new Date(), endTime: new Date(), durationMs: 1, success: true, costUsd: 0.25,
+                        metadata, correlationId: taskId, repository: 'org/repo' }));
+                    spent.push(metadata.stage);
+                    if (metadata.stage === 'draft') {
+                        if (scenario === 'cancel') active = false;
+                        return plan;
+                    }
+                    if (metadata.stage === 'peer-review') {
+                        concurrent = Math.max(concurrent, ++running);
+                        await new Promise(resolve => setTimeout(resolve, 5));
+                        running--;
+                        if (scenario === 'drift') head = 'foreign';
+                        if (scenario === 'invalid-review' && model === 'two') return '{"findings":null}';
+                        return JSON.stringify({ findings: [model] });
+                    }
+                    return JSON.stringify({ status: ['blocked','needs_input'].includes(scenario) ? scenario : 'ready',
+                        dispositions: ['checked one','checked two'], reason: 'decision', plan: scenario === 'publish-crash' ? plan + '\nVerify input.' : plan });
+                },
+                getAuthenticatedOctokit: async () => ({ paginate: github.paginate,
+                    graphql: async (_query: string, {input}: {input: {expectedHeadOid: string; fileChanges: { additions: {path: string}[] }}}) => {
+                        assert.equal(head, input.expectedHeadOid);
+                        assert.equal(input.fileChanges.additions.length, 1);
+                        assert.equal(input.fileChanges.additions[0].path, '.issues/plans/1/plan.md');
+                        head = 'synthesized';
+                        publications++;
+                        throw new Error('response lost after publish');
+                    }, request: async (route: string, args: Record<string,string>) => {
+                    if (route.endsWith('/commits/{ref}')) {
+                        const text = plan + '\nVerify input.';
+                        const sha = (await import('node:crypto')).createHash('sha1').update('blob ' + Buffer.byteLength(text) + '\0' + text).digest('hex');
+                        return { data: { committer: { login: 'app[bot]' }, parents: [{ sha: 'plan' }], files: [{ filename: '.issues/plans/1/plan.md', sha }],
+                            commit: { message: 'Reviewed plan for #1' } } };
+                    }
+                    if (route.includes('/git/ref/{ref}')) {
+                        if (args.ref === 'heads/stable') return { data: { object: { sha: 'base' } } };
+                        if (!head) throw Object.assign(new Error('missing ref'), { status: 404 });
+                        return { data: { object: { sha: head } } };
+                    }
+                    if (route.endsWith('/git/refs')) { head = args.sha; return {}; }
+                    if (route.includes('/git/trees')) return { data: { sha: 'tree', tree: [] } };
+                    if (route.includes('/git/commits')) return { data: { sha: 'plan', tree: { sha: 'base-tree' } } };
+                    if (route.includes('/contents/')) return { data: { sha: blob } };
+                    if (route.endsWith('/pulls') && route.startsWith('GET')) return { data: opened ? [pull()] : [] };
+                    if (route.endsWith('/pulls')) { opened++; return { data: pull() }; }
+                    if (route.includes('/pulls/')) return { data: pull() };
+                    return github.request(route, args as never);
+                } }),
+            } as unknown as typeof deps;
+            const run = () => planIssueIntake(issue, ['AI'], reviewedDeps, async () => active, {
+                occurrence: scenario, checkpoint: state, save: async next => {
+                    if (scenario === 'interrupted' && !interrupted && next.stage === 'synthesis') {
+                        interrupted = true;
+                        throw new Error('simulated process loss before stage checkpoint');
+                    }
+                    state = next;
+                },
+            });
+            if (scenario === 'publish-crash') await assert.rejects(run, /response lost after publish/);
+            if (scenario === 'interrupted') await assert.rejects(run, /simulated process loss/);
+            if (scenario === 'cancel' || scenario === 'drift') {
+                await assert.rejects(run, /no longer current|PR changed/);
+                assert.equal(opened, scenario === 'cancel' ? 0 : 1);
+                assert.ok(!spent.includes('synthesis'));
+            } else {
+                await run();
+                assert.ok(state);
+                assert.match(state.requirements, /Use the existing form/);
+                assert.doesNotMatch(state.requirements, /Untrusted/);
+                if (scenario === 'missing-peer') {
+                    assert.deepEqual(spent, []);
+                    assert.match(state.hold ?? '', /two eligible/);
+                } else if (scenario === 'invalid-review') {
+                    assert.deepEqual(state.reviews, { '0': ['one'] });
+                    assert.match(state.hold ?? '', /valid independent review/);
+                    assert.ok(!spent.includes('synthesis'));
+                } else {
+                    assert.equal(opened, 1);
+                    assert.equal(concurrent, 2);
+                    assert.deepEqual(spent, ['draft','peer-review','peer-review','synthesis']);
+                    if (['ready','interrupted','publish-crash'].includes(scenario)) {
+                        const usage = await db('llm_logs').whereIn('correlation_id', state.startedWork!).select('metadata', 'cost_usd');
+                        assert.deepEqual(usage.map(row => [JSON.parse(row.metadata).stage, row.cost_usd]).sort(),
+                            [['draft', 0.25], ['peer-review', 0.25], ['peer-review', 0.25], ['synthesis', 0.25]]);
+
+                        assert.equal(state.stage, 'coding');
+                        assert.equal(publications, scenario === 'publish-crash' ? 1 : 0);
+                        if (!publications) assert.equal(state.blob, blob);
+                        await run();
+                        assert.equal(spent.length, 4);
+                        assert.equal(opened, 1);
+                    } else assert.match(state.hold ?? '', scenario === 'blocked' ? /Technical blocker/ : /Input requested/);
+                }
+            }
+            labels = ['AI'];
+            comments.splice(2);
+        }
         await publishReviewedPlanHold(issue, ['AI'], 'event-1', undefined, deps);
         assert.deepEqual(labels, []);
         labels = ['AI'];
@@ -131,6 +245,14 @@ test('repository intake persists the reviewed specification, replays approvals a
         await db('task_drafts').where({ draft_id: link.draft_id }).update({ context_config: '{}' });
         assert.equal(await hasReviewedPlanOwner(issue), true);
         assert.equal(await hasReviewedPlanOwner({ ...issue, repoName: 'other' }), false);
+        const { prepareIntakeDispatch } = await import('../../../src/jobs/issueJobDispatcher.js');
+        const owned = { data: { repoOwner: 'org', repoName: 'repo', number: 1,
+            intakePlanning: { issue, triggers: ['AI'], strategy: 'reviewed-plan' } },
+            updateData: async (next: object) => { Object.assign(owned.data, next); } };
+        assert.equal(await prepareIntakeDispatch(owned as never, async () => false), false);
+        assert.ok(owned.data.intakePlanning);
+        assert.equal(await prepareIntakeDispatch(owned as never, async () => true), true);
+        assert.equal(owned.data.intakePlanning, undefined);
         assert.equal(await run(), issue);
     } finally {
         await closeConnection();

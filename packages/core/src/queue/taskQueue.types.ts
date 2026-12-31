@@ -122,6 +122,7 @@ export interface IssueJobData extends RepositoryWorkflowDeferralData, AgentCapac
     issueBodySnapshot?: { body: string | null };
     /** Implementation specification approved by repository intake planning. */
     intakePlanning?: { strategy?: 'skip-plan' | 'reviewed-plan' | 'default'; issue: import('../webhook/webhookHandler.js').DetectedIssue; triggers: string[] };
+    reviewedPlan?: ReviewedPlanDispatch;
     approvedIntakeSpecification?: string;
     /** At least one other distinct (agent, model, base) child in this matrix. */
     hasDispatchSibling?: boolean;
@@ -152,6 +153,31 @@ export interface IssueJobData extends RepositoryWorkflowDeferralData, AgentCapac
      * While that goal session runs, admission charges the task under it.
      */
     agentAdmissionParent?: string;
+}
+
+/** Checkpoint stored by the owning parent job in its existing runtime payload. */
+export interface ReviewedPlanDispatch {
+    occurrence: string;
+    repository: string;
+    issue: number;
+    stage: 'draft' | 'peer-review' | 'synthesis' | 'coding' | 'code-review';
+    revision: string;
+    requirements: string;
+    base: string;
+    baseHead: string;
+    branch: string;
+    planner?: string;
+    peers?: string[];
+    plan?: string;
+    publishParent?: string;
+    commit?: string;
+    blob?: string;
+    pr?: number;
+    startedWork?: string[];
+    workResults?: Record<string, string>;
+    reviews?: Record<string, string[]>;
+    dispositions?: string[];
+    hold?: string;
 }
 
 export type SystemAction = 'auto_resolve_merge_conflicts';

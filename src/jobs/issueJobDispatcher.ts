@@ -140,13 +140,40 @@ export async function prepareIntakeDispatch(job: Job<IssueJobData>, isCurrent?: 
     if (!request) return true;
     if (request.strategy === 'reviewed-plan') {
         if (await hasReviewedPlanOwner(request.issue)) {
+            if (job.data.reviewedPlan) return false;
             if (isCurrent && !await isCurrent()) return false;
             await job.updateData({ ...job.data, intakePlanning: undefined });
             return true;
         }
-        const { publishReviewedPlanHold } = await import('@propr/core');
-        await publishReviewedPlanHold(request.issue, request.triggers,
-            job.data.durableTriggerEventId ?? job.data.legacyPollEventId ?? String(job.id), isCurrent);
+        const { planIssueIntake } = await import('@propr/core');
+        await planIssueIntake(request.issue, request.triggers, undefined, isCurrent, {
+            occurrence: job.data.durableTriggerEventId ?? job.data.legacyPollEventId
+                ?? job.data.correlationId ?? (String(job.id) + '-' + job.timestamp),
+            checkpoint: job.data.reviewedPlan,
+            owns: isCurrent ? undefined : async () => Boolean(job.token)
+                && await (await issueQueue.client).get(issueQueue.toKey(String(job.id)) + ':lock') === job.token,
+            save: async state => {
+                const next = { ...job.data, reviewedPlan: state };
+                if (job.data.durableDispatchId) {
+                    // The durable facade fences this write on the SQLite claim.
+                    await job.updateData(next);
+                    return;
+                }
+                // BullMQ updateData does not verify the worker token. A stalled
+                // worker must not overwrite its replacement's stage checkpoint.
+                const redis = await issueQueue.client;
+                const key = issueQueue.toKey(String(job.id));
+                redis.defineCommand('checkpointReviewedPlan', {
+                    numberOfKeys: 2,
+                    lua: "if redis.call('GET', KEYS[2]) ~= ARGV[1] then return 0 end " +
+                        "redis.call('HSET', KEYS[1], 'data', ARGV[2]) return 1",
+                });
+                const saved = job.token && await redis.runCommand('checkpointReviewedPlan',
+                    [key, key + ':lock', job.token, JSON.stringify(next)]);
+                if (!saved) throw new Error('Reviewed-plan dispatch lost its queue claim');
+                job.data = next;
+            },
+        });
         return false;
     }
     if (request.strategy === 'skip-plan') {
