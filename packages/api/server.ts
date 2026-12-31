@@ -26,6 +26,7 @@ import { createPreviewMediaRoutes } from './routes/previewMediaRoutes.js';
 import { createMcpSetupHandler } from './routes/mcpSetupRoutes.js';
 import { proprBuildInfo, ROUTING_STATUS_REDIS_KEY } from '@propr/shared';
 /* eslint-disable max-lines -- route registration and coordinated shutdown share startup state */
+import { createGitHubImportRoutes } from './routes/plannerGitHubImport.js';
 import express, { Request, Response } from 'express';
 import { mountMcp, mcpResponseHeaders, isMcpEndpointPath } from './mcp/server.js';
 import { installPlanStartRunner } from './services/planStartRunner.js';
@@ -610,6 +611,7 @@ export function setupRoutes(): void {
     repositoryMediaRoutes,
     reviewScoreRoutes,
     pullRequestReadinessRoutes,
+    githubImportRoutes: createGitHubImportRoutes({ db }),
     repositoryEventRoutes,
     costExportRoutes,
     statsRoutes,
