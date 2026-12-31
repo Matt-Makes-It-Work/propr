@@ -447,3 +447,16 @@ test('a stated source merge cannot pass on an uncreated continuation with a diff
     assert.equal((await loadFollowupHandoff({ database }, KEY))?.status_reason, 'base_integration_unverified');
     assert.deepEqual(h.stateManager.transitions, []);
 });
+
+test('reviewed-plan recovery requires a pushed implementation before completing', async () => {
+    const h = await createHarness();
+    const exited = await exitAgent(h, true);
+    await database(PR_FOLLOWUP_HANDOFFS_TABLE).where(KEY).update({
+        job_data: JSON.stringify({ ...JSON.parse(exited.job_data), reviewedCoder: { commit: exited.head_sha } }),
+    });
+    const summary = await recoverInterruptedFollowupHandoffs(h.deps as never);
+    assert.equal(summary.awaitingOperator, 1);
+    assert.equal((await loadFollowupHandoff({ database }, KEY))?.status_reason, 'reviewed_implementation_missing');
+    assert.deepEqual(h.octokit.mutations, []);
+    assert.deepEqual(h.stateManager.transitions, []);
+});

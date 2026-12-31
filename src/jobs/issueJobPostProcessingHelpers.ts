@@ -316,6 +316,9 @@ export async function handleNoCodeChanges(options: {
         correlatedLogger,
     } = options;
 
+    const { reviewedIssueAwaitingImplementation } = await import('@propr/core');
+    if (await reviewedIssueAwaitingImplementation(issueRef.repoOwner, issueRef.repoName, issueRef.number))
+        return { success: false, pr: null, updatedLabels: [], error: 'Reviewed implementation is pending' };
     correlatedLogger.info({ issueNumber: issueRef.number }, 'No code changes needed - work was already complete');
     const completionComment = await generateCompletionComment(claudeResult, {
         number: issueRef.number,
@@ -375,6 +378,9 @@ export async function handleCreatedPlanIssuePR(options: {
 }): Promise<void> {
     const { issueRef, currentIssueData, prNumber, correlatedLogger, taskId } = options;
     const repository = `${issueRef.repoOwner}/${issueRef.repoName}`;
+    const { reviewedPlanForPr } = await import('@propr/core');
+    const reviewed = await reviewedPlanForPr(repository, prNumber);
+    if (reviewed && reviewed.stage !== 'code-review') return;
     const planIssue = await planForCreatedPR(issueRef, prNumber, correlatedLogger);
     if (planIssue === undefined) return;
     // A directly submitted task states every opt-in through the shared labels, so

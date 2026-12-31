@@ -2,7 +2,7 @@ import { hasReviewedPlanOwner } from './intakePlanning.js';
 import { issuePlanningStrategy } from './issuePlanningStrategy.js';
 import { Redis } from 'ioredis';
 import type { Logger } from 'pino';
-import type { PaginatedOctokitInstance } from '../auth/githubAuth.js';
+import { getAuthenticatedOctokit, type PaginatedOctokitInstance } from '../auth/githubAuth.js';
 import logger, { generateCorrelationId } from '../utils/logger.js';
 import { handleError } from '../utils/errorHandler.js';
 import { withRetry, retryConfigs } from '../utils/retryHandler.js';
@@ -15,7 +15,7 @@ import { getGithubUserWhitelist } from '../utils/userWhitelist.js';
 import type { DetectedIssue } from '../webhook/webhookHandler.js';
 import { restoreIssueTrigger, settleWithdrawalCleanups } from '../services/taskIntent.js';
 import type { CleanupVerdict } from '../services/withdrawalCleanup.js';
-import { excludeLabelsFor, hasStaleTriggerLabels } from './triggerApplicationEvidence.js';
+import { excludeLabelsFor, hasStaleTriggerLabels, readTriggerApplicationEvidence } from './triggerApplicationEvidence.js';
 import { resolveLabelApplierCached } from './labelApplierCache.js';
 import { pollingTriggerEvidence, waitingForRetry, hasLiveIssueJob, pollReceipt } from './pollingTriggerEvidence.js';
 import { skipAgentIntake, type AgentIntakeBlocker } from '../intake/agentIntakeReadiness.js';
@@ -206,6 +206,15 @@ async function processLegacyDetectedIssue(
         const timestamp = Date.now();
         const strategy = issuePlanningStrategy(issue.labels);
         const needsIntake = !pendingCommand && (strategy !== 'reviewed-plan' || !await hasReviewedPlanOwner(issue));
+        if (needsIntake && strategy === 'reviewed-plan' && !receipt.legacyPollEventId) {
+            const evidence = await readTriggerApplicationEvidence({ octokit: await getAuthenticatedOctokit(),
+                owner: issue.repoOwner, repo: issue.repoName, issueNumber: issue.number, targetLabels: [triggeringLabel], staleMarkers: allExcludeLabels });
+            if (!evidence.activeApplicationId || !evidence.actor || evidence.staleSinceApplied
+                || !authorizeTrigger({ ...issue, triggeredBy: evidence.actor.login }, repoFullName, correlatedLogger))
+                throw new Error('Cannot bind reviewed-plan intake to the authorized label application');
+            receipt.legacyPollEventId = evidence.activeApplicationId;
+            issue = { ...issue, triggeredBy: evidence.actor.login, triggeredById: evidence.actor.userId, legacyPollEventId: evidence.activeApplicationId };
+        }
         const issueJob = {
             ...receipt,
             ...(needsIntake && { intakePlanning: { strategy, issue: { ...issue, renewedTrigger: triggeringLabel }, triggers: primaryProcessingLabels } }),

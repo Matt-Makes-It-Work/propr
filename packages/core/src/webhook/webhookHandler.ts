@@ -475,6 +475,17 @@ export async function processWebhookEvent(
         return { status: 'ignored', reason: blocker };
     }
 
+    const planPull = (eventType === 'pull_request' && isPullRequestEvent(payload))
+        || (eventType === 'pull_request_review_comment' && isPullRequestReviewCommentEvent(payload))
+        ? payload.pull_request : undefined;
+    const issuePull = (eventType === 'issue_comment' && isIssueCommentEvent(payload)) || (eventType === 'issues' && isIssuesEvent(payload))
+        ? payload.issue.pull_request && payload.issue.number : undefined;
+    if (repository && (issuePull || (planPull && /^\d+\/reviewed-plan(?:-|$)/.test(planPull.head?.ref ?? '')))) {
+        const { reviewedPlanForPr } = await import('../daemon/intakePlanning.js');
+        const state = await reviewedPlanForPr(repository, issuePull || planPull!.number, planPull?.head?.ref);
+        if (state && state.stage !== 'code-review') return { status: 'ignored', reason: 'plan_under_review' };
+    }
+
     // An edit confined to the status block is no work for any handler. ProPR's
     // own update needs nothing more; someone else's (the block deleted or
     // rewritten in GitHub) is put right by a status update.

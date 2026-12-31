@@ -44,6 +44,7 @@ await mock.module('@propr/core', {
         findPlanIssueByRepoAndNumber: mock.fn(async () => ({ draft_id: 'draft', issue_number: 10, status: 'processing' })),
         getAuthenticatedOctokit: mock.fn(async () => octokit),
         logger: { debug() {}, info() {}, warn() {}, error() {} },
+        reviewedIssueAwaitingImplementation: async () => false,
         safeUpdateLabels,
         updatePlanIssueStatus: mock.fn(async (repository: string, issueNumber: number, status: string) => {
             // The real writer logs and swallows a database failure, resolving false.

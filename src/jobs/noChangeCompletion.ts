@@ -114,6 +114,11 @@ async function commentAlreadyPosted(octokit: Octokit, issueRef: IssueJobData, re
  * finalizing the record meanwhile.
  * @returns the record with the comment delivered; `null` when another settler owns the remaining steps.
  */
+async function implementationPending(issue: IssueJobData) {
+    const { reviewedIssueAwaitingImplementation } = await import('@propr/core');
+    return reviewedIssueAwaitingImplementation(issue.repoOwner, issue.repoName, issue.number);
+}
+
 async function deliverNoChangeComment(
     octokit: Octokit, issueRef: IssueJobData, held: RetainedNoChangeCompletion, { store, now = Date.now }: SettleOptions,
 ): Promise<RetainedNoChangeCompletion | null> {
@@ -129,6 +134,10 @@ async function deliverNoChangeComment(
         if (!uncertain || !await commentAlreadyPosted(octokit, issueRef, record)) {
             if (record.durableDispatchId !== undefined && !await noChangeCompletionStillApplies(issueRef, claimed, store)) {
                 await replaceNoChangeCompletion(claimed, null, store);
+                return null;
+            }
+            if (await implementationPending(issueRef)) {
+                await replaceNoChangeCompletion(claimed, { ...claimed.record, commentClaim: undefined }, store);
                 return null;
             }
             await octokit.request('POST /repos/{owner}/{repo}/issues/{issue_number}/comments', {
@@ -184,11 +193,12 @@ async function settleNoChangeCompletion(
         if (!current) return isCurrentNoChangeRequest(issueRef, record, store);
     }
     if (await dropIfSuperseded(issueRef, current, options)) return true;
+    if (await implementationPending(issueRef)) return false;
     const finalizing = current;
     // A replay's issueRef can be the next job for this issue or bare coordinates.
     // It is the stored record, not that replay context, that owns the plan effect.
     const outcome = record.durableDispatchId !== undefined ? 'settled' : await markNoChangePlanIssueMerged(
-        issueRef, record.labels, () => noChangeCompletionStillApplies(issueRef, finalizing, store), log,
+        issueRef, record.labels, async () => await noChangeCompletionStillApplies(issueRef, finalizing, store) && !await implementationPending(issueRef), log,
     );
     if (outcome === 'superseded') {
         log.info({ issueNumber: issueRef.number, requestId: record.requestId },

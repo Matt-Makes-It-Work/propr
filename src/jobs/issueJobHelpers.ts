@@ -288,15 +288,9 @@ export async function createPullRequest(
 
     let prResponse: CreatedPullRequestResponse;
     try {
-        prResponse = await octokit.request<CreatedPullRequestResponse>('POST /repos/{owner}/{repo}/pulls', {
-            owner: issueRef.repoOwner,
-            repo: issueRef.repoName,
-            title: createdTitle,
-            head: worktreeInfo.branchName,
-            base: baseBranch,
-            body: prBody,
-            draft: false
-        });
+        const { openIssuePullRequest } = await import('@propr/core');
+        prResponse = await openIssuePullRequest<CreatedPullRequestResponse>(octokit, { owner: issueRef.repoOwner, repo: issueRef.repoName },
+            worktreeInfo.branchName, baseBranch, createdTitle, prBody, false);
     } catch (prError) {
         correlatedLogger.warn({
             jobId,

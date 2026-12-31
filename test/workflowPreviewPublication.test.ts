@@ -31,6 +31,7 @@ const unreachableCoreExport = (name: string) => () => { throw new Error(`${name}
 await mock.module('../src/jobs/issueJob/config.js', { namedExports: { redisClient: {} } });
 await mock.module('@propr/core', {
     namedExports: {
+        reviewedIssueAwaitingImplementation: async () => false,
         ...pushSalvageExports,
         // Real preview preparation and workflow refinement; only the evidence is recorded.
         prepareVisualPreviewEvidence: async (options: Parameters<typeof prepareVisualPreviewEvidence>[0]) => {

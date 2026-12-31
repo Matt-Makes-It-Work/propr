@@ -47,6 +47,7 @@ await mock.module('@propr/core', { namedExports: {
     findPlanIssueByRepoAndNumber: plan.findPlanIssueByRepoAndNumber,
     getAuthenticatedOctokit: async () => octokit,
     logger: quiet,
+    reviewedIssueAwaitingImplementation: async () => false,
     safeUpdateLabels,
     updatePlanIssueStatus: async (...[repository, issueNumber, status, options]: Parameters<typeof plan.updatePlanIssueStatus>) => {
         // The real writer logs and swallows a database failure, resolving false.

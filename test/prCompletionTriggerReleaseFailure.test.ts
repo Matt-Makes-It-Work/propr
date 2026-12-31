@@ -39,6 +39,7 @@ let validation: { isValid: boolean; pr?: PRInfo } = { isValid: false };
 const linkPRToPlanIssue = mock.fn(async () => undefined);
 await mock.module('@propr/core', {
     namedExports: {
+        reviewedIssueAwaitingImplementation: async () => false,
         ...pushSalvageExports,
         AI_COMMIT_AUTHOR: { name: 'ProPR AI', email: 'ai@propr.dev' },
         pushBranch: mock.fn(),

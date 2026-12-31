@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { mock, test } from 'node:test';
 
 import { createUltrafixRedis } from './fixtures/ultrafixRedisDouble.js';
-import { clearUltrafixStateIfCurrent } from '../src/jobs/ultrafixAutomaticWorkEpoch.js';
+import { clearUltrafixStateIfCurrent, getUltrafixAutomaticWorkEpochKey } from '../src/jobs/ultrafixAutomaticWorkEpoch.js';
 
 const publish = mock.fn(async (_publication: Record<string, unknown>) => {});
 const request = mock.fn(async (_route: string, _params: Record<string, unknown>) => ({ data: pr }));
@@ -10,11 +10,13 @@ const clear = mock.fn(async () => true);
 mock.module('../src/jobs/proprReviewStatus.js', { namedExports: { publishReviewStatus: publish } });
 let enabled = true;
 let managed = true;
+let reviewed: { stage: string; implementationHead?: string } | undefined;
 const pr = { state: 'open', draft: false, head: { ref: 'feature', sha: 'abc' }, labels: [] as { name: string }[] };
 const start = mock.fn();
 const enqueue = mock.fn();
 let state: object | null = null;
 mock.module('@propr/core', { namedExports: {
+    reviewedPlanForPr: () => reviewed,
     isAutoUltrafixOnOpenEnabledForRepository: () => enabled,
     getConfigStrict: () => false, extractLlmFromLabels: () => null,
     getAuthenticatedOctokit: () => ({ request }),
@@ -90,3 +92,39 @@ for (const [stage, operation] of [['startup', start], ['enqueue', enqueue]] as c
         assert.match(request.mock.calls.at(-1)!.arguments[0], /^DELETE /);
     });
 }
+
+
+test('reviewed plan opens review once on the promoted implementation head', async () => {
+    start.mock.resetCalls();
+    enqueue.mock.resetCalls();
+    pr.head.sha = 'plan';
+    reviewed = { stage: 'coding' };
+    await autoUltrafixOnOpen(params, true);
+    reviewed = { stage: 'code-review', implementationHead: 'code' };
+    await autoUltrafixOnOpen(params, true);
+    assert.equal(enqueue.mock.callCount(), 0);
+    pr.head.sha = 'code';
+    await autoUltrafixOnOpen(params, true);
+    await autoUltrafixOnOpen(params, true);
+    assert.equal(start.mock.callCount(), 1);
+    assert.equal(enqueue.mock.callCount(), 1);
+    reviewed = undefined;
+});
+
+test('reviewed-plan startup resumes a claimed epoch when the initial queue write fails', async () => {
+    const head = 'recover-start';
+    pr.head.sha = head;
+    pr.labels = [];
+    reviewed = { stage: 'code-review', implementationHead: head };
+    state = null;
+    await redis.set(getUltrafixAutomaticWorkEpochKey('org', 'repo', 12), '2');
+    start.mock.resetCalls();
+    enqueue.mock.mockImplementationOnce(() => { throw new Error('queue unavailable'); });
+    await assert.rejects(autoUltrafixOnOpen(params, true), /queue unavailable/);
+    state = { active: true, workEpoch: 2 };
+    pr.labels = [{ name: 'ultrafix' }];
+    await autoUltrafixOnOpen(params, true);
+    assert.equal(start.mock.callCount(), 1);
+    assert.equal(await redis.get('ultrafix:auto-open:org/repo:12'), head);
+    reviewed = undefined;
+});

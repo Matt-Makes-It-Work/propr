@@ -104,7 +104,7 @@ function calculateMaxImageBytesForPlanning(tokenLimit: number, imageCount: numbe
 
 type PeerReviewOverrides = { enabled?: boolean; panelSize?: number; maxCycles?: number };
 
-async function loadReviewerCandidates(settings: Awaited<ReturnType<typeof loadSettings>>) {
+export async function loadReviewerCandidates(settings: Awaited<ReturnType<typeof loadSettings>>) {
   let pool = settings.planner_peer_review_models ?? [];
   if (!pool.length) pool = await loadUltrafixReviewModels();
   if (!pool.length) pool = [await loadPrReviewModel()].filter(Boolean);
@@ -138,7 +138,7 @@ function parsePeerReview(raw: string) {
   return { findings, score: result.score, verdict: result.verdict };
 }
 
-function selectReviewerModels(candidates: string[], author: string, size: number) {
+export function selectReviewerModels(candidates: string[], author: string, size: number) {
   const identity = (model: string) => resolveModelAlias(parseRoutingModel(model).requestedModel ?? model).toLowerCase();
   const seen = new Set([identity(author)]);
   const selected: string[] = [];

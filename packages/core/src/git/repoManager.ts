@@ -373,11 +373,15 @@ export async function createWorktreeForIssue(localRepoPath: string, issueInfo: I
         () => createWorktreeForIssueInternal(localRepoPath, issueInfo, options)));
 }
 
-async function createWorktreeForIssueInternal(localRepoPath: string, issueInfo: IssueInfo, options: CreateWorktreeOptions): Promise<WorktreeResult> {
-    const { issueId, issueTitle, owner, repoName } = issueInfo;
-    const { baseBranch = null, octokit = null, modelName = null, startRevision = null, reuseBranch = null } = options;
-    assertRepositoryClonePath(localRepoPath, CLONES_BASE_PATH, owner, repoName);
+export function openIssuePullRequest<T>(client: {
+    request(route: 'POST /repos/{owner}/{repo}/pulls', input: {
+        owner: string; repo: string; title: string; head: string; base: string; body: string; draft: boolean;
+    }): Promise<T>;
+}, params: { owner: string; repo: string }, branch: string, base: string, title: string, body: string, draft: boolean) {
+    return client.request('POST /repos/{owner}/{repo}/pulls', { ...params, head: branch, base, title, body, draft });
+}
 
+export function issueWorkBranch(issueId: number | string, issueTitle: string, modelName?: string | null) {
     const sanitizedTitle = issueTitle.toLowerCase().replace(/[^a-z0-9_-]/g, '-').replace(/-+/g, '-').replace(/^-|-$/g, '').substring(0, 25);
     const randomString = Math.random().toString(36).substring(2, 5);
     const now = new Date();
@@ -385,7 +389,17 @@ async function createWorktreeForIssueInternal(localRepoPath: string, issueInfo: 
 
     const safeModelName = modelName ? sanitizeGeneratedNameComponent(modelName, 'model') : null;
     const branchModelPrefix = safeModelName ? `${safeModelName}-` : '';
-    let branchName = `${issueId}/${branchModelPrefix}${sanitizedTitle}-${shortTimestamp}-${randomString}`;
+    const branchName = `${issueId}/${branchModelPrefix}${sanitizedTitle}-${shortTimestamp}-${randomString}`;
+    return { branchName, shortTimestamp, randomString, safeModelName };
+}
+
+async function createWorktreeForIssueInternal(localRepoPath: string, issueInfo: IssueInfo, options: CreateWorktreeOptions): Promise<WorktreeResult> {
+    const { issueId, issueTitle, owner, repoName } = issueInfo;
+    const { baseBranch = null, octokit = null, modelName = null, startRevision = null, reuseBranch = null } = options;
+    assertRepositoryClonePath(localRepoPath, CLONES_BASE_PATH, owner, repoName);
+
+    const { branchName: generatedBranch, shortTimestamp, randomString, safeModelName } = issueWorkBranch(issueId, issueTitle, modelName);
+    let branchName = generatedBranch;
     const modelSuffix = safeModelName ? `-${safeModelName}` : '';
     const worktreeDirName = `issue-${issueId}-${shortTimestamp}${modelSuffix}-${randomString}`;
     const worktreePath = getWorktreePath(owner, repoName, worktreeDirName);

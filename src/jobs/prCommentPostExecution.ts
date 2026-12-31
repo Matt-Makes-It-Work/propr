@@ -132,7 +132,7 @@ interface UndoContextParams {
 
 async function commitAndPush(
     state: ReadyPostExecutionState,
-    context: PostExecutionContext & { salvage?: PublicationSalvage; integrateConflicts?: (worktreePath: string) => Promise<{ commitHash?: string } | null>; review?: ReviewConfig },
+    context: PostExecutionContext & { salvage?: PublicationSalvage; assertCurrent?: () => Promise<void>; integrateConflicts?: (worktreePath: string) => Promise<{ commitHash?: string } | null>; review?: ReviewConfig },
     llm: string | null | undefined,
     completionInputs: Omit<PublicationCompletion, 'commitResult' | 'changesSummary' | 'commitMessage'>,
 ) {
@@ -151,11 +151,13 @@ async function commitAndPush(
         // clean, pushed worktree means completed publication, not missing work.
         await markExecutionHandoffCommitted(state, commitResult.commitHash);
         // Read before the push: conflict integration can move HEAD to a merge commit.
-        reviewDigestSection = await followUpReviewDigestSection({
+        if (!completionInputs.jobData?.reviewedCoder) reviewDigestSection = await followUpReviewDigestSection({
             taskId: completionInputs.taskId, worktreePath: state.worktreeInfo.worktreePath, commitHash: commitResult.commitHash,
             validation: state.claudeResult.repositoryValidationResult, review: context.review, correlatedLogger: context.correlatedLogger,
         });
-        const pushResult = await context.publication.push(state.worktreeInfo.worktreePath, { ...completionInputs, commitResult, changesSummary, commitMessage, reviewDigestSection }, { salvage: context.salvage, integrateConflicts: context.integrateConflicts });
+        if (completionInputs.jobData?.reviewedCoder) await (await import('@propr/core')).verifyReviewedCoder(completionInputs.jobData);
+        await context.assertCurrent?.();
+        const pushResult = await context.publication.push(state.worktreeInfo.worktreePath, { ...completionInputs, commitResult, changesSummary, commitMessage, reviewDigestSection }, completionInputs.jobData.reviewedCoder ? { rebaseOnNonFastForward: false } : { salvage: context.salvage, integrateConflicts: context.integrateConflicts });
         if (pushResult.commitHash) {
             commitResult.commitHash = pushResult.commitHash;
         }
@@ -381,8 +383,12 @@ async function publishPostExecution(params: PostExecutionParams, taskUrl: string
     let preparedVisualPreview: Awaited<ReturnType<typeof prepareVisualPreviewEvidence>> | undefined;
     try {
         preparedVisualPreview = await preparePostExecutionPreviews(state, `${repoOwner}/${repoName}`, taskId, params.visualPreviewSettings);
-        const { commitResult, changesSummary, commitMessage, reviewDigestSection } = params.recoveredCompletion ?? await commitAndPush(state, {
-            ...context, salvage: { taskId, onEvent: recordPushSalvageEvent(stateManager, taskId, correlatedLogger) },
+        const assertCurrent = async () => {
+            if ((await stateManager.getTaskState(taskId))?.state === TaskStates.CANCELLED
+                || await redisClient.get(prProcessingLockKey) !== prProcessingLockToken) throw new Error('Reviewed coder lost its PR lease or was cancelled');
+        };
+        const published = params.recoveredCompletion ?? await commitAndPush(state, {
+            ...context, assertCurrent: job.data.reviewedCoder ? assertCurrent : undefined, salvage: { taskId, onEvent: recordPushSalvageEvent(stateManager, taskId, correlatedLogger) },
             integrateConflicts: conflictIntegrator(params), review: params.review,
         }, llm, {
             taskId, instructionCommentIds: state.unprocessedComments.map(comment => comment.id),
@@ -390,7 +396,17 @@ async function publishPostExecution(params: PostExecutionParams, taskUrl: string
             unprocessedComments: state.unprocessedComments, startingWorkComment: state.startingWorkComment,
             unprocessedReviewComments, llm, taskUrl, linkedIssue: params.linkedIssue,
         });
+        const { commitResult, changesSummary, commitMessage } = published;
+        let reviewDigestSection = published.reviewDigestSection;
         await verifyPublishedIntegration(state, context, commitResult);
+        if (job.data.reviewedCoder) {
+            if (!commitResult?.commitHash || partial || !state.worktreeInfo) throw new Error('Reviewed implementation is incomplete');
+            const { finishReviewedImplementation } = await import('./reviewedImplementation.js');
+            await finishReviewedImplementation(job.data, commitResult.commitHash, assertCurrent);
+            reviewDigestSection = await followUpReviewDigestSection({ taskId, worktreePath: state.worktreeInfo.worktreePath,
+                commitHash: commitResult.commitHash, validation: state.claudeResult.repositoryValidationResult,
+                review: params.review, correlatedLogger });
+        }
         requirePartialExecutionChanges(partial, commitResult, terminationReason);
         const { declined: declinedFindings, unresolved: unresolvedDeclines } = resolveDeclineReports(state.claudeResult.declinedFindings, unprocessedReviewComments, correlatedLogger);
         if (commitResult?.filesChanged?.length) state.claudeResult.modifiedFiles = commitResult.filesChanged;

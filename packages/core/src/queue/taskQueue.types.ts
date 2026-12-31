@@ -169,6 +169,7 @@ export interface ReviewedPlanDispatch {
     planner?: string;
     peers?: string[];
     plan?: string;
+    implementationHead?: string;
     publishParent?: string;
     commit?: string;
     blob?: string;
@@ -191,6 +192,15 @@ export interface AutoResolveContext {
 }
 
 export interface CommentJobData extends RepositoryWorkflowDeferralData, AgentCapacityDeferralData {
+    reviewedImplementationHead?: string;
+    reviewedCoder?: {
+        issue: import('../webhook/webhookHandler.js').DetectedIssue;
+        triggers: string[];
+        occurrence: string;
+        revision: string;
+        commit: string;
+        blob: string;
+    };
     /** Verified goal parent from the triggering comment; scope alone grants no authority. */
     agentAdmissionParent?: string;
     /** Stable GitHub user ID when a verified triggering recipient is known. */

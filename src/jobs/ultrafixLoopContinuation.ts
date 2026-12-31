@@ -54,6 +54,7 @@ import {
 } from './ultrafixFindingDisputes.js';
 
 export interface UltrafixContinuationParams {
+    reviewedImplementationHead?: string;
     owner: string;
     repo: string;
     pullRequestNumber: number;

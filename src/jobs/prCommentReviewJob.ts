@@ -60,7 +60,7 @@ export interface PRJobContext {
     isBatchJob: boolean;
     commentsToProcess: UnprocessedComment[];
     /** The job's command, for the processing-label gate; absent counts as a plain follow-up. */
-    jobRequest?: Pick<CommentJobData, 'commandMode' | 'ultrafixMeta' | 'pluginCommand'>;
+    jobRequest?: Pick<CommentJobData, 'commandMode' | 'ultrafixMeta' | 'pluginCommand' | 'reviewedImplementationHead'>;
 }
 
 interface ProcessingState {
@@ -333,6 +333,8 @@ export async function executeReviewProcessing(params: ExecuteReviewParams): Prom
         },
         pullRequestNumber, logger: correlatedLogger,
     });
+    if (job.data.reviewedImplementationHead && (await readPullRequest()).data.head.sha !== job.data.reviewedImplementationHead)
+        return handleSkippedPRValidation(params, 'implementation_head_changed');
     const reviewScope = consistent.reviewScope;
     if (consistent.snapshot.prData !== prData) {
         prData = consistent.snapshot.prData;

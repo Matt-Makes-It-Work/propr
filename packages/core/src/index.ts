@@ -125,7 +125,7 @@ export { createHooklessGit, DISABLED_GIT_HOOKS_PATH } from './git/hooklessGit.js
 export { AI_COMMIT_AUTHOR, InvalidCheckpointScopeError, commitChanges, isGeneratedRuntimePath } from './git/commitOperations.js';
 export type { CommitResult } from './git/commitOperations.js';
 export { configureGitAuthentication, setupAuthenticatedRemote, ensureBranchAndPush, pushBranch } from './git/repoBranching.js';
-export { ensureRepoCloned, createWorktreeForIssue, getRepoUrl, fetchLatestChanges } from './git/repoManager.js';
+export { openIssuePullRequest, ensureRepoCloned, createWorktreeForIssue, getRepoUrl, fetchLatestChanges } from './git/repoManager.js';
 export type { WorktreeResult, WorktreeInfo, FetchLatestChangesOptions, FetchLatestChangesResult } from './git/repoManager.js';
 export { cleanupExistingBranch, clearMissingWorktreeRegistration, createWorktreeFromExistingBranch, releaseBranchFromSettledWorktree, releaseLostAttemptBranch, restartBranchFromRemoteHead, worktreeHoldingBranch } from './git/worktreeCreation.js';
 export { classifyPushError, classifyPushRejectionText, extractUnblockUrls, formatPushRejectionClass, type PushRejectionClass, type PushRejectionDiagnosis } from './git/pushRejection.js';
@@ -540,7 +540,7 @@ export {
     loadAllConfigs,
     reloadConfigs
 } from './daemon/configLoader.js';
-export { planIssueIntake, publishReviewedPlanHold, hasReviewedPlanOwner } from './daemon/intakePlanning.js';
+export { reviewedIssueAwaitingImplementation, reviewedPlanForPr, verifyReviewedCoder, promoteReviewedImplementation, planIssueIntake, publishReviewedPlanHold, hasReviewedPlanOwner } from './daemon/intakePlanning.js';
 export { processDetectedIssue, fetchIssuesForRepo } from './daemon/issueDetection.js';
 export { claimLegacyPoll } from './daemon/pollingTriggerEvidence.js';
 

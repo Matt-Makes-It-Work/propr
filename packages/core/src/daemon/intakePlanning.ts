@@ -1,9 +1,8 @@
-import type { ReviewedPlanDispatch } from '../queue/taskQueue.types.js';
-import { loadSettings, loadMonitoredReposRaw, loadPrReviewModel, loadUltrafixReviewModels, loadSyntheticAgents } from '../config/configManager.js';
+import { issueWorkBranch, openIssuePullRequest } from '../git/repoManager.js';
+import type { CommentJobData, ReviewedPlanDispatch } from '../queue/taskQueue.types.js';
+import { loadSettings, loadMonitoredReposRaw } from '../config/configManager.js';
 import { resolveConfiguredModel } from '../config/configuredModel.js';
-import { resolveModelAlias } from '../config/modelAliases.js';
 import { AgentRegistry } from '../agents/AgentRegistry.js';
-import { expandSyntheticPoolCandidates, eligiblePanelCandidates } from '../services/syntheticReviewerPool.js';
 import { parseLlmJson } from '../utils/jsonUtils.js';
 import { excludeLabelsFor, readTriggerApplicationEvidence } from './triggerApplicationEvidence.js';
 import { isAuthorizedIssueTriggerActor } from './issueTriggerAuthorization.js';
@@ -47,6 +46,7 @@ export async function hasReviewedPlanOwner(issue: Pick<DetectedIssue, 'repoOwner
 interface ReviewedDispatchContext {
     occurrence: string;
     checkpoint?: ReviewedPlanDispatch;
+    explicitRetry?: boolean;
     owns?: () => Promise<boolean>;
     save: (state: ReviewedPlanDispatch) => Promise<void>;
 }
@@ -251,29 +251,111 @@ async function reviewedModels() {
     const author = await registry.beginRoutingSession({ requestedAgentAlias: requested.slice(0, separator),
         requestedModel: requested.slice(separator + 1) }).select();
     const planner = author.physicalAgentAlias + ':' + author.physicalModel;
-    const seen = new Set([resolveModelAlias(author.physicalModel).toLowerCase()]);
-    const peers: string[] = [];
-    let labels = settings.planner_peer_review_models ?? [];
-    if (!labels.length) labels = await loadUltrafixReviewModels();
-    if (!labels.length) labels = [await loadPrReviewModel()].filter(Boolean);
-    const synthetic = await loadSyntheticAgents();
-    for (const label of labels) {
-        const expanded = expandSyntheticPoolCandidates(label, synthetic, registry);
-        const routes = expanded ? (await eligiblePanelCandidates(expanded)).map(member => member.label)
-            : [await resolveConfiguredModel(label.replace('~', ':'))];
-        for (const route of routes) {
-            const split = route.indexOf(':');
-            const config = registry.getAgentByAlias(route.slice(0, split))?.config;
-            if (!config?.enabled || !agentSupportsSavedModel(config, route.slice(split + 1))) continue;
-            const id = resolveModelAlias(route.slice(split + 1)).toLowerCase();
-            if (!id || seen.has(id)) continue;
-            peers.push(route);
-            seen.add(id);
-            if (peers.length === 2) return { planner, peers };
-        }
-    }
+    const { loadReviewerCandidates, selectReviewerModels } = await import('../services/taskPlanningService.js');
+    const candidates = (await loadReviewerCandidates(settings)).filter(route => {
+        const split = route.indexOf(':');
+        const config = registry.getAgentByAlias(route.slice(0, split))?.config;
+        return config?.enabled && agentSupportsSavedModel(config, route.slice(split + 1));
+    });
+    const peers = selectReviewerModels(candidates, planner, 2);
     return { planner, peers };
 }
+
+async function reviewedSource(issue: DetectedIssue, github: Awaited<ReturnType<typeof services.getAuthenticatedOctokit>>, bot: string) {
+    const params = { owner: issue.repoOwner, repo: issue.repoName };
+    const repository = (params.owner + '/' + params.repo).toLowerCase();
+    const issueParams = { ...params, issue_number: issue.number };
+    const { data } = await github.request('GET /repos/{owner}/{repo}/issues/{issue_number}', issueParams);
+    const comments = await github.paginate('GET /repos/{owner}/{repo}/issues/{issue_number}/comments', issueParams);
+    const labels = data.labels.map(label => typeof label === 'string' ? label : label.name);
+    const baseLabel = labels.find(label => label?.startsWith('base-'));
+    const config = (await loadMonitoredReposRaw({ fresh: true })).find(entry => entry.enabled !== false && entry.name.toLowerCase() === repository);
+    const selected = baseLabel?.slice(5) || config?.baseBranch;
+    const base = selected && selected !== 'HEAD' ? selected : await readVerifiedRepositoryDefaultBranch(github, params);
+    if (!isValidGitBranchName(base) || base.startsWith('-')) throw new Error('Invalid plan base');
+    const discussion = comments.filter(c => isAuthorizedIssueTriggerActor(c.user?.login)
+        && !(c.user?.login.toLowerCase() === bot && c.body?.startsWith('<!-- propr-reviewed-plan-')));
+    if (data.state !== 'open' || (issue.issueBodySnapshot && issue.issueBodySnapshot.body !== (data.body ?? null)))
+        throw new Error('Issue requirements changed or issue closed');
+    const requirements = [data.title, data.body, ...discussion.map(c => c.body)].filter(Boolean).join('\n\n');
+    const revision = createHash('sha256').update(JSON.stringify([
+        base, data.title, data.body, discussion.map(comment => [comment.id, comment.user?.id, comment.body]),
+    ])).digest('hex');
+    return { base, requirements, revision };
+}
+
+export async function reviewedIssueAwaitingImplementation(owner: string, repo: string, issue: number): Promise<boolean> {
+    const pending = await db('reviewed_plan_dispatches').where({ repository: (owner + '/' + repo).toLowerCase(), issue })
+        .whereRaw("json_extract(checkpoint, '$.stage') <> 'code-review'").first('issue');
+    return Boolean(pending);
+}
+
+export async function reviewedPlanForPr(repository: string, pr: number, branch?: string): Promise<ReviewedPlanDispatch | undefined> {
+    const row = await db('reviewed_plan_dispatches').where({ repository: repository.toLowerCase() })
+        .andWhere(builder => {
+            builder.where({ pr });
+            if (branch) builder.orWhere({ branch, pr: null });
+        }).first('checkpoint');
+    return row && JSON.parse(row.checkpoint);
+}
+
+export async function verifyReviewedCoder(job: CommentJobData, head?: string, deps = services) {
+    const binding = job.reviewedCoder!;
+    const { issue, triggers } = binding;
+    const repository = (job.repoOwner + '/' + job.repoName).toLowerCase();
+    const state = await reviewedPlanForPr(repository, job.pullRequestNumber);
+    const published = Boolean(head && state?.implementationHead === head);
+    if (!state || state.hold || (state.stage !== 'coding' && !(published && state.stage === 'code-review'))
+        || state.issue !== issue.number || state.pr !== job.pullRequestNumber || state.repository !== repository
+        || repository !== (issue.repoOwner + '/' + issue.repoName).toLowerCase()
+        || state.occurrence !== binding.occurrence || state.revision !== binding.revision
+        || state.commit !== binding.commit || state.blob !== binding.blob || state.branch !== job.branchName)
+        throw new Error('Reviewed coder dispatch changed');
+    const github = await deps.getAuthenticatedOctokit();
+    const bot = (await deps.detectVerifiedBotUsername()).toLowerCase();
+    const params = { owner: job.repoOwner, repo: job.repoName };
+    const path = '.issues/plans/' + state.issue + '/plan.md';
+    const { data: file } = await github.request('GET /repos/{owner}/{repo}/contents/{path}', { ...params, path, ref: head ?? binding.commit });
+    if (!('content' in file) || file.sha !== binding.blob || file.encoding !== 'base64') throw new Error('Reviewed plan file changed');
+    const plan = Buffer.from(file.content, 'base64').toString('utf8');
+    if (planBlobId(plan) !== binding.blob || plan !== state.plan) throw new Error('Reviewed plan file changed');
+    if ((await reviewedSource(issue, github, bot)).revision !== binding.revision || await hasReviewedPlanOwner(issue)
+        || !await intakeLiveness(issue, triggers, github)()) throw new Error('Reviewed-plan dispatch is no longer current');
+    const { data: pr } = await github.request('GET /repos/{owner}/{repo}/pulls/{pull_number}', { ...params, pull_number: job.pullRequestNumber });
+    if (pr.user?.login.toLowerCase() !== bot || (!pr.draft && !published) || pr.state !== 'open' || pr.head.ref !== state.branch || pr.head.sha !== (head ?? binding.commit)
+        || pr.head.repo?.full_name.toLowerCase() !== repository || pr.base.ref !== state.base)
+        throw new Error('Plan PR changed');
+    return { state, pr, prompt: state.requirements + '\n\nImplement the reviewed plan and its tests in ' + path + ':\n\n' + plan };
+}
+
+export async function promoteReviewedImplementation(job: CommentJobData, head: string, deps = services, assertCurrent: () => Promise<void> = async () => {}) {
+    if (head === job.reviewedCoder!.commit) throw new Error('Missing implementation commit');
+    let { state } = await verifyReviewedCoder(job, head, deps);
+    const github = await deps.getAuthenticatedOctokit();
+    const key = { repository: state.repository, issue: state.issue };
+    if (!state.implementationHead) {
+        const comparison = await github.request('GET /repos/{owner}/{repo}/compare/{basehead}', {
+            owner: job.repoOwner, repo: job.repoName, basehead: state.commit + '...' + head,
+        });
+        if (comparison.data.status !== 'ahead' || !comparison.data.files?.length) throw new Error('Missing implementation changes');
+        const next = { ...state, implementationHead: head };
+        await assertCurrent();
+        if (!await db('reviewed_plan_dispatches').where({ ...key, checkpoint: JSON.stringify(state) }).update({ checkpoint: JSON.stringify(next) }))
+            throw new Error('Reviewed implementation changed before promotion');
+        state = next;
+    }
+    if (state.implementationHead !== head) throw new Error('Reviewed implementation head changed');
+    const { pr } = await verifyReviewedCoder(job, head, deps);
+    await assertCurrent();
+    if (pr.draft) await github.graphql('mutation($id:ID!){markPullRequestReadyForReview(input:{pullRequestId:$id}){pullRequest{id}}}', { id: pr.node_id });
+    const ready = await verifyReviewedCoder(job, head, deps);
+    if (ready.pr.draft) throw new Error('Reviewed implementation is still draft');
+    await assertCurrent();
+    if (state.stage !== 'code-review' && !await db('reviewed_plan_dispatches').where({ ...key, checkpoint: JSON.stringify(state) })
+        .update({ checkpoint: JSON.stringify({ ...state, stage: 'code-review' }) })) throw new Error('Reviewed implementation changed before code review');
+}
+
+class InterruptedAnalysis extends Error {}
 
 async function runReviewedDispatch(issue: DetectedIssue, triggers: string[], context: ReviewedDispatchContext,
     deps: typeof services, verify?: () => Promise<boolean>): Promise<null> {
@@ -287,31 +369,25 @@ async function runReviewedDispatch(issue: DetectedIssue, triggers: string[], con
         const path = '.issues/plans/' + issue.number + '/plan.md';
         const current = verify ?? intakeLiveness(issue, triggers, github);
         const bot = (await deps.detectVerifiedBotUsername()).toLowerCase();
-        const source = async () => {
-            const { data } = await github.request('GET /repos/{owner}/{repo}/issues/{issue_number}', issueParams);
-            const comments = await github.paginate('GET /repos/{owner}/{repo}/issues/{issue_number}/comments', issueParams);
-            const labels = data.labels.map(label => typeof label === 'string' ? label : label.name);
-            const baseLabel = labels.find(label => label?.startsWith('base-'));
-            const config = (await loadMonitoredReposRaw({ fresh: true })).find(entry => entry.enabled !== false && entry.name.toLowerCase() === repository);
-            const selected = baseLabel?.slice(5) || config?.baseBranch;
-            const base = selected && selected !== 'HEAD' ? selected : await readVerifiedRepositoryDefaultBranch(github, params);
-            if (!isValidGitBranchName(base) || base.startsWith('-')) throw new Error('Invalid plan base');
-            const discussion = comments.filter(c => isAuthorizedIssueTriggerActor(c.user?.login)
-                && !(c.user?.login.toLowerCase() === bot && c.body?.startsWith('<!-- propr-reviewed-plan-')));
-            if (data.state !== 'open' || (issue.issueBodySnapshot && issue.issueBodySnapshot.body !== (data.body ?? null)))
-                throw new Error('Issue requirements changed or issue closed');
-            const requirements = [data.title, data.body, ...discussion.map(c => c.body)].filter(Boolean).join('\n\n');
-            const revision = createHash('sha256').update(JSON.stringify([
-                base, data.title, data.body, discussion.map(comment => [comment.id, comment.user?.id, comment.body]),
-            ])).digest('hex');
-            return { base, requirements, revision };
-        };
+        const source = () => reviewedSource(issue, github, bot);
         const snapshot = await source();
         const ref = async (branch: string) => (await github.request('GET /repos/{owner}/{repo}/git/ref/{ref}',
             { ...params, ref: 'heads/' + branch })).data.object.sha;
         const occurrence = context.occurrence;
-        let state = context.checkpoint ?? { ...snapshot, occurrence, issue: issue.number, repository, stage: 'draft',
-            baseHead: await ref(snapshot.base), branch: issue.number + '/reviewed-plan-' + createHash('sha256').update(occurrence).digest('hex').slice(0, 16) };
+        const identity = { repository, issue: issue.number };
+        const row = await db('reviewed_plan_dispatches').where(identity).first('checkpoint');
+        const previous: ReviewedPlanDispatch | undefined = row && JSON.parse(row.checkpoint);
+        if (previous && previous.occurrence !== occurrence && (!previous.hold || !context.explicitRetry || (context.checkpoint && context.checkpoint.occurrence !== occurrence))) return null;
+        const resumed = previous && previous.occurrence !== occurrence;
+        if (resumed && previous.hold?.startsWith('Input requested:') && previous.revision === snapshot.revision) return null;
+        if (resumed && previous.base !== snapshot.base) throw new Error('Plan base changed');
+        // The coder advances the issue checkpoint after the parent has published its job.
+        if (previous?.implementationHead) return null;
+        let state: ReviewedPlanDispatch = resumed
+            ? { ...previous, ...snapshot, occurrence, hold: undefined, dispositions: undefined,
+                ...(!previous.pr ? { planner: undefined, peers: undefined } : {}) }
+            : context.checkpoint ?? previous ?? { ...snapshot, ...identity, occurrence, stage: 'draft',
+                baseHead: await ref(snapshot.base), branch: issueWorkBranch(issue.number, issue.title, 'reviewed-plan').branchName };
         const guard = async () => {
             if (state.repository !== repository || state.issue !== issue.number || state.occurrence !== occurrence
                 || (await source()).revision !== state.revision || await hasReviewedPlanOwner(issue) || !await current()
@@ -319,21 +395,29 @@ async function runReviewedDispatch(issue: DetectedIssue, triggers: string[], con
                 throw new Error('Reviewed-plan dispatch is no longer current');
             }
         };
+        let indexed: string | undefined = row?.checkpoint;
         let writing = Promise.resolve();
         const save = (change: Partial<ReviewedPlanDispatch> | (() => Partial<ReviewedPlanDispatch>)) => {
-            writing = writing.then(async () => {
+            writing = writing.catch(() => undefined).then(async () => {
                 await guard();
                 const patch = typeof change === 'function' ? change() : change;
                 const stages = ['draft', 'peer-review', 'synthesis', 'coding', 'code-review'];
                 if (patch.stage && stages.indexOf(patch.stage) !== stages.indexOf(state.stage) + 1)
                     throw new Error('Invalid reviewed-plan stage transition');
+                if (patch.stage === 'coding') await verifyPr();
                 const next = { ...state, ...patch };
                 await context.save(next);
+                const values = { branch: next.branch, pr: next.pr ?? null, checkpoint: JSON.stringify(next) };
+                const indexedRows = indexed === undefined
+                    ? await db('reviewed_plan_dispatches').insert({ ...identity, ...values }).onConflict(['repository','issue']).ignore().returning('issue')
+                    : await db('reviewed_plan_dispatches').where({ ...identity, checkpoint: indexed }).update(values).returning('issue');
+                if (!indexedRows.length) throw new Error('Reviewed-plan checkpoint was superseded');
+                indexed = values.checkpoint;
                 state = next;
             });
             return writing;
         };
-        if (!context.checkpoint) await save({});
+        if (!context.checkpoint || resumed || row?.checkpoint !== JSON.stringify(state)) await save({});
         const hold = async (reason: string) => {
             if (!state.hold) await save({ hold: reason });
             const marker = '<!-- propr-reviewed-plan-hold:' + createHash('sha256').update(occurrence).digest('hex') + ' -->';
@@ -349,18 +433,26 @@ async function runReviewedDispatch(issue: DetectedIssue, triggers: string[], con
             }
             return null;
         };
-        if (state.hold) return hold(state.hold);
+        if (state.hold) return await hold(state.hold);
         if (state.stage === 'coding' || state.stage === 'code-review') return null;
         if (!state.planner) await save(await deps.reviewedModels());
-        if (state.peers?.length !== 2) return hold('Planning requires two eligible peer models distinct from the planner and each other.');
+        if (state.peers?.length !== 2) return await hold('Planning requires two eligible peer models distinct from the planner and each other.');
+        const verifyPr = async () => {
+            const { data } = await github.request('GET /repos/{owner}/{repo}/pulls/{pull_number}', { ...params, pull_number: state.pr! });
+            if (data.user?.login.toLowerCase() !== bot || !data.draft || data.state !== 'open' || data.head.ref !== state.branch || data.head.sha !== state.commit
+                || data.head.repo?.full_name.toLowerCase() !== repository || data.base.ref !== state.base) throw new Error('Plan PR changed');
+        };
         const analyze = async (model: string, slot: string, instruction: string, material: unknown) => {
             await guard();
             const key = uuidv5(JSON.stringify([repository, issue.number, occurrence, state.stage, state.revision, state.commit ?? state.baseHead, slot]), uuidv5.URL);
             if (state.workResults?.[key] !== undefined) return state.workResults[key];
-            await save(() => {
-                if (state.startedWork?.includes(key)) throw new Error('Model work was claimed without a recorded result');
-                return { startedWork: [...(state.startedWork ?? []), key] };
-            });
+            if (state.startedWork?.includes(key)) {
+                const usage = await db('llm_logs').where({ correlation_id: key }).first('success');
+                throw new InterruptedAnalysis(usage?.success
+                    ? 'The model call completed but its result was lost.'
+                    : 'The previous model call was interrupted before its result was recorded.');
+            }
+            await save(() => ({ startedWork: [...(state.startedWork ?? []), key] }));
             await guard();
             if (state.pr) await verifyPr();
             const response = await deps.analyze({ model, taskId: key, correlationId: key, executionType: 'plan-generation',
@@ -383,113 +475,123 @@ async function runReviewedDispatch(issue: DetectedIssue, triggers: string[], con
                 return { path: f.path, text: Buffer.from(data.content, 'base64').toString('utf8') };
             }));
         };
-        if (!state.plan) {
-            const plan = await analyze(state.planner!, 'planner', 'Write the implementation plan in Markdown with Scope, Approach, Risks, and Tests sections.',
-                { requirements: state.requirements, base: state.baseHead, code: await code(state.requirements) });
-            if (!['Scope','Approach','Risks','Tests'].every(h => new RegExp('^#+\\s+' + h + '\\b', 'im').test(plan))) throw new Error('Incomplete implementation plan');
-            await save({ plan, publishParent: state.baseHead });
-        }
-        const message = 'Reviewed plan for #' + issue.number;
-        if (state.stage === 'draft' && !state.commit) {
-            // Prepare immutable Git objects before taking ownership of a branch ref.
-            const { data: parent } = await github.request('GET /repos/{owner}/{repo}/git/commits/{commit_sha}', { ...params, commit_sha: state.baseHead });
-            await guard();
-            const { data: tree } = await github.request('POST /repos/{owner}/{repo}/git/trees', { ...params, base_tree: parent.tree.sha,
-                tree: [{ path, type: 'blob', mode: '100644', content: state.plan! }] });
-            await guard();
-            const { data: commit } = await github.request('POST /repos/{owner}/{repo}/git/commits', {
-                ...params, message, parents: [state.baseHead], tree: tree.sha,
-            });
-            const { data: file } = await github.request('GET /repos/{owner}/{repo}/contents/{path}', { ...params, path, ref: commit.sha });
-            if (!('sha' in file) || file.sha !== planBlobId(state.plan!)) throw new Error('Plan blob differs from planner output');
-            await save({ commit: commit.sha, blob: file.sha });
-        }
-        if (state.stage === 'draft') {
-            try {
-                if (await ref(state.branch) !== state.commit) throw new Error('Plan branch has drifted');
-            } catch (error) {
-                if ((error as { status?: number }).status !== 404) throw error;
-                await guard();
-                await github.request('POST /repos/{owner}/{repo}/git/refs', { ...params, ref: 'refs/heads/' + state.branch, sha: state.commit! });
+        try {
+            if (!state.plan) {
+                const plan = await analyze(state.planner!, 'planner', 'Write the implementation plan in Markdown with Scope, Approach, Risks, and Tests sections.',
+                    { requirements: state.requirements, base: state.baseHead, code: await code(state.requirements) });
+                if (!['Scope','Approach','Risks','Tests'].every(h => new RegExp('^#+\\s+' + h + '\\b', 'im').test(plan))) throw new Error('Incomplete implementation plan');
+                await save({ plan, publishParent: state.baseHead });
             }
-            const { data: existing } = await github.request('GET /repos/{owner}/{repo}/pulls', { ...params, state: 'all', head: params.owner + ':' + state.branch });
-            let pr: Pick<typeof existing[number], 'number' | 'state' | 'draft' | 'base' | 'head'> = existing[0];
-            if (!pr) {
+            const message = 'Reviewed plan for #' + issue.number;
+            if (state.stage === 'draft' && !state.commit) {
+                // Prepare immutable Git objects before taking ownership of a branch ref.
+                const { data: parent } = await github.request('GET /repos/{owner}/{repo}/git/commits/{commit_sha}', { ...params, commit_sha: state.baseHead });
                 await guard();
-                if (await ref(state.branch) !== state.commit) throw new Error('Plan branch has drifted');
-                pr = (await github.request('POST /repos/{owner}/{repo}/pulls', { ...params, draft: true, base: state.base, head: state.branch,
-                    title: state.requirements.split('\n')[0], body: 'Implements #' + issue.number + '\n\nPlan: ' + path })).data;
+                const { data: tree } = await github.request('POST /repos/{owner}/{repo}/git/trees', { ...params, base_tree: parent.tree.sha,
+                    tree: [{ path, type: 'blob', mode: '100644', content: state.plan! }] });
+                await guard();
+                const { data: commit } = await github.request('POST /repos/{owner}/{repo}/git/commits', {
+                    ...params, message, parents: [state.baseHead], tree: tree.sha,
+                });
+                const { data: file } = await github.request('GET /repos/{owner}/{repo}/contents/{path}', { ...params, path, ref: commit.sha });
+                if (!('sha' in file) || file.sha !== planBlobId(state.plan!)) throw new Error('Plan blob differs from planner output');
+                await save({ commit: commit.sha, blob: file.sha });
             }
-            if (!pr.draft || pr.state !== 'open' || pr.base.ref !== state.base || pr.head.sha !== state.commit) throw new Error('Plan PR changed');
-            await save({ pr: pr.number, stage: 'peer-review' });
-        }
-        const verifyPr = async () => {
-            const { data } = await github.request('GET /repos/{owner}/{repo}/pulls/{pull_number}', { ...params, pull_number: state.pr! });
-            if (!data.draft || data.state !== 'open' || data.head.ref !== state.branch || data.head.sha !== state.commit
-                || data.head.repo?.full_name.toLowerCase() !== repository || data.base.ref !== state.base) throw new Error('Plan PR changed');
-        };
-        if (state.stage === 'peer-review') {
-            await verifyPr();
-            const material = { requirements: state.requirements, commit: state.commit, plan: state.plan, code: await code(state.plan!) };
-            const reviews = { ...state.reviews };
-            const results = await Promise.allSettled(state.peers!.map(async (model, index) => {
-                const slot = String(index);
-                if (reviews[slot]) return;
-                const raw = await analyze(model, slot, 'Independently review the exact plan against the requirements and code. Return JSON {"findings":["concrete finding"]}. Use an empty array when appropriate.', material);
-                const { findings } = parseLlmJson<{ findings: string[] }>(raw);
-                if (!Array.isArray(findings) || findings.some(f => typeof f !== 'string' || !f.trim())) throw new Error('Invalid peer review');
-                reviews[slot] = findings;
-                await verifyPr();
-                await save(() => ({ reviews: { ...state.reviews, [slot]: findings } }));
-            }));
-            await verifyPr();
-            if (results.some(r => r.status === 'rejected')) return hold('A valid independent review is missing.');
-            await save({ stage: 'synthesis' });
-        }
-        if (state.stage === 'synthesis') {
-            if (state.dispositions && state.publishParent === state.commit) {
-                const actual = await ref(state.branch);
-                if (actual !== state.commit) {
-                    const { data } = await github.request('GET /repos/{owner}/{repo}/commits/{ref}', { ...params, ref: actual });
-                    const blob = planBlobId(state.plan!);
-                    if (data.committer?.login.toLowerCase() !== bot || data.parents.length !== 1
-                        || data.parents[0].sha !== state.commit || data.files?.length !== 1 || data.files[0].filename !== path
-                        || data.files[0].sha !== blob || data.commit.message !== message) throw new Error('Plan branch has drifted');
-                    await save({ commit: actual, blob });
+            if (state.stage === 'draft') {
+                try {
+                    if (await ref(state.branch) !== state.commit) throw new Error('Plan branch has drifted');
+                } catch (error) {
+                    if ((error as { status?: number }).status !== 404) throw error;
+                    await guard();
+                    await github.request('POST /repos/{owner}/{repo}/git/refs', { ...params, ref: 'refs/heads/' + state.branch, sha: state.commit! });
                 }
-            }
-            await verifyPr();
-            const findings = Object.values(state.reviews!).flat();
-            if (!state.dispositions) {
-                const material = { requirements: state.requirements, plan: state.plan, findings, code: await code(state.plan + ' ' + findings.join(' ')) };
-                await verifyPr();
-                const raw = await analyze(state.planner!, 'synthesis', 'Verify each indexed finding against code. Return JSON {status:"ready"|"blocked"|"needs_input", reason:string, dispositions:string[], plan:string}. Give one disposition per finding in order. Preserve unchanged plan verbatim. Only request input for missing human decisions.', material);
-                const result = parseLlmJson<{ status: string; reason: string; dispositions: string[]; plan: string }>(raw);
-                if (!Array.isArray(result.dispositions) || result.dispositions.length !== findings.length || result.dispositions.some(d => typeof d !== 'string' || !d.trim())
-                    || !['ready','blocked','needs_input'].includes(result.status) || typeof result.plan !== 'string' || !result.plan.trim()) throw new Error('Invalid synthesis');
-                await verifyPr();
-                if (result.status !== 'ready') {
-                    if (!result.reason?.trim()) throw new Error('Missing reason for hold');
-                    const reason = (result.status === 'blocked' ? 'Technical blocker: ' : 'Input requested: ') + result.reason;
-                    await save({ dispositions: result.dispositions, hold: reason });
-                    return hold(reason);
+                const { data: existing } = await github.request('GET /repos/{owner}/{repo}/pulls', { ...params, state: 'all', head: params.owner + ':' + state.branch });
+                type PlanPull = Pick<typeof existing[number], 'number' | 'state' | 'draft' | 'base' | 'head' | 'user'>;
+                let pr: PlanPull | undefined = existing[0];
+                if (!pr) {
+                    // Also fence PRs created before issue-scoped checkpoints existed.
+                    const open = await github.paginate('GET /repos/{owner}/{repo}/pulls', { ...params, state: 'open' });
+                    if (open.some(other => other.head.repo?.full_name.toLowerCase() === repository
+                        && other.head.ref.startsWith(issue.number + '/reviewed-plan') && other.head.ref !== state.branch))
+                        throw new Error('Another reviewed-plan PR already exists for this issue');
+                    if (await ref(state.branch) !== state.commit) throw new Error('Plan branch has drifted');
+                    await guard();
+                    pr = (await openIssuePullRequest<{ data: PlanPull }>(github, params, state.branch, state.base,
+                        state.requirements.split('\n')[0], 'Implements #' + issue.number + '\n\nPlan: ' + path, true)).data;
                 }
-                await save({ dispositions: result.dispositions, plan: findings.length ? result.plan : state.plan, publishParent: state.commit });
+                if (pr.user?.login.toLowerCase() !== bot || !pr.draft || pr.state !== 'open' || pr.base.ref !== state.base || pr.head.sha !== state.commit
+                    || pr.head.ref !== state.branch || pr.head.repo?.full_name.toLowerCase() !== repository) throw new Error('Plan PR changed');
+                await save({ pr: pr.number, stage: 'peer-review' });
             }
-            const expected = Buffer.from(state.plan!);
-            const blob = planBlobId(state.plan!);
-            if (blob !== state.blob) {
-                await guard();
+            if (state.stage === 'peer-review') {
                 await verifyPr();
-                const result = await github.graphql<{ createCommitOnBranch: { commit: { oid: string } } }>(
-                    'mutation($input:CreateCommitOnBranchInput!){createCommitOnBranch(input:$input){commit{oid}}}', { input: {
-                        branch: { repositoryNameWithOwner: repository, branchName: state.branch }, expectedHeadOid: state.publishParent,
-                        message: { headline: message }, fileChanges: { additions: [{ path, contents: expected.toString('base64') }] },
-                    } });
-                await save({ commit: result.createCommitOnBranch.commit.oid, blob });
+                const material = { requirements: state.requirements, commit: state.commit, plan: state.plan, code: await code(state.plan!) };
+                const reviews = { ...state.reviews };
+                const results = await Promise.allSettled(state.peers!.map(async (model, index) => {
+                    const slot = String(index);
+                    if (reviews[slot]) return;
+                    const raw = await analyze(model, slot, 'Independently review the exact plan against the requirements and code. Return JSON {"findings":["concrete finding"]}. Use an empty array when appropriate.', material);
+                    const { findings } = parseLlmJson<{ findings: string[] }>(raw);
+                    if (!Array.isArray(findings) || findings.some(f => typeof f !== 'string' || !f.trim())) throw new Error('Invalid peer review');
+                    reviews[slot] = findings;
+                    await verifyPr();
+                    await save(() => ({ reviews: { ...state.reviews, [slot]: findings } }));
+                }));
+                await verifyPr();
+                for (const result of results) {
+                    if (result.status === 'rejected' && result.reason instanceof InterruptedAnalysis) throw result.reason;
+                }
+                if (results.some(r => r.status === 'rejected')) return await hold('A valid independent review is missing.');
+                await save({ stage: 'synthesis' });
             }
-            await verifyPr();
-            await save({ stage: 'coding' });
+            if (state.stage === 'synthesis') {
+                if (state.dispositions && state.publishParent === state.commit) {
+                    const actual = await ref(state.branch);
+                    if (actual !== state.commit) {
+                        const { data } = await github.request('GET /repos/{owner}/{repo}/commits/{ref}', { ...params, ref: actual });
+                        const blob = planBlobId(state.plan!);
+                        if (data.author?.login?.toLowerCase() !== bot || data.parents.length !== 1
+                            || data.parents[0].sha !== state.commit || data.files?.length !== 1 || data.files[0].filename !== path
+                            || data.files[0].sha !== blob || data.commit.message !== message) throw new Error('Plan branch has drifted');
+                        await save({ commit: actual, blob });
+                    }
+                }
+                await verifyPr();
+                const findings = Object.values(state.reviews!).flat();
+                if (!state.dispositions) {
+                    const material = { requirements: state.requirements, plan: state.plan, findings, code: await code(state.plan + ' ' + findings.join(' ')) };
+                    await verifyPr();
+                    const raw = await analyze(state.planner!, 'synthesis', 'Verify each indexed finding against code. Return JSON {status:"ready"|"blocked"|"needs_input", reason:string, dispositions:string[], plan:string}. Give one disposition per finding in order. Preserve unchanged plan verbatim. Only request input for missing human decisions.', material);
+                    const result = parseLlmJson<{ status: string; reason: string; dispositions: string[]; plan: string }>(raw);
+                    if (!Array.isArray(result.dispositions) || result.dispositions.length !== findings.length || result.dispositions.some(d => typeof d !== 'string' || !d.trim())
+                        || !['ready','blocked','needs_input'].includes(result.status) || typeof result.plan !== 'string' || !result.plan.trim()) throw new Error('Invalid synthesis');
+                    await verifyPr();
+                    if (result.status !== 'ready') {
+                        if (!result.reason?.trim()) throw new Error('Missing reason for hold');
+                        const reason = (result.status === 'blocked' ? 'Technical blocker: ' : 'Input requested: ') + result.reason;
+                        await save({ dispositions: result.dispositions, hold: reason });
+                        return await hold(reason);
+                    }
+                    await save({ dispositions: result.dispositions, plan: findings.length ? result.plan : state.plan, publishParent: state.commit });
+                }
+                const expected = Buffer.from(state.plan!);
+                const blob = planBlobId(state.plan!);
+                if (blob !== state.blob) {
+                    await guard();
+                    await verifyPr();
+                    const result = await github.graphql<{ createCommitOnBranch: { commit: { oid: string } } }>(
+                        'mutation($input:CreateCommitOnBranchInput!){createCommitOnBranch(input:$input){commit{oid}}}', { input: {
+                            branch: { repositoryNameWithOwner: repository, branchName: state.branch }, expectedHeadOid: state.publishParent,
+                            message: { headline: message }, fileChanges: { additions: [{ path, contents: expected.toString('base64') }] },
+                        } });
+                    await save({ commit: result.createCommitOnBranch.commit.oid, blob });
+                }
+                await verifyPr();
+                await save({ stage: 'coding' });
+            }
+        } catch (error) {
+            if (error instanceof InterruptedAnalysis) return await hold(error.message);
+            throw error;
         }
         return null;
     } finally {

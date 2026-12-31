@@ -1,7 +1,8 @@
+import { createHash } from 'node:crypto';
 import { Job } from 'bullmq';
 import type { Logger } from 'pino';
 import {
-    db, hasReviewedPlanOwner, findIssueSubmission, resolveTaskSubmissionRetry, admittedSubmissionTriggers, logger, selectRetryRun, consumeIssueRetryRequest,
+    planIssueIntake, verifyReviewedCoder, db, hasReviewedPlanOwner, findIssueSubmission, resolveTaskSubmissionRetry, admittedSubmissionTriggers, logger, selectRetryRun, consumeIssueRetryRequest,
     confirmIssueRetryPublication, redisRetryOutcomeEvidence, queueRetryRunEvidence, enqueueIssueRetryRun, recordIssueRetryRunReceipt, guardIssueQueueMode,
     submissionTriggerEvents, settleDispatchedIssueCommand, generateCorrelationId, parentScopeFromIssueBody,
     getAuthenticatedOctokit, withRetry, retryConfigs, validateRepositoryInfo, issueQueue, AgentRegistry,
@@ -135,46 +136,79 @@ async function resolveDefaultAgentForDispatcher(correlatedLogger: Logger): Promi
     return { agentAlias, modelToUse };
 }
 
-export async function prepareIntakeDispatch(job: Job<IssueJobData>, isCurrent?: () => Promise<boolean>): Promise<boolean> {
+export async function checkpointLegacyReviewedPlan(redis: Pick<Awaited<typeof issueQueue.client>, 'defineCommand'>,
+    key: string, token: string | undefined, next: IssueJobData) {
+    const client = redis as typeof redis & { checkpointReviewedPlan?: (...args: string[]) => Promise<number> };
+    if (!client.checkpointReviewedPlan) redis.defineCommand('checkpointReviewedPlan', {
+        numberOfKeys: 2,
+        lua: "if redis.call('GET', KEYS[2]) ~= ARGV[1] then return 0 end " +
+            "redis.call('HSET', KEYS[1], 'data', ARGV[2]) return 1",
+    });
+    if (!token || !await client.checkpointReviewedPlan!(key, key + ':lock', token, JSON.stringify(next)))
+        throw new Error('Reviewed-plan dispatch lost its queue claim');
+}
+
+export async function prepareIntakeDispatch(job: Job<IssueJobData>, isCurrent?: () => Promise<boolean>,
+    reviewed = { planIssueIntake, verifyReviewedCoder, queue: issueQueue }): Promise<boolean | 'coder-queued'> {
     const request = job.data.intakePlanning;
     if (!request) return true;
     if (request.strategy === 'reviewed-plan') {
+        const { queue } = reviewed;
+        const saveData = async (next: IssueJobData) => {
+            if (job.data.durableDispatchId) {
+                await job.updateData(next);
+                return;
+            }
+            await checkpointLegacyReviewedPlan(await queue.client, queue.toKey(String(job.id)), job.token, next);
+            job.data = next;
+        };
         if (await hasReviewedPlanOwner(request.issue)) {
             if (job.data.reviewedPlan) return false;
             if (isCurrent && !await isCurrent()) return false;
-            await job.updateData({ ...job.data, intakePlanning: undefined });
+            await saveData({ ...job.data, intakePlanning: undefined });
             return true;
         }
-        const { planIssueIntake } = await import('@propr/core');
-        await planIssueIntake(request.issue, request.triggers, undefined, isCurrent, {
-            occurrence: job.data.durableTriggerEventId ?? job.data.legacyPollEventId
-                ?? job.data.correlationId ?? (String(job.id) + '-' + job.timestamp),
+        const occurrence = job.data.durableTriggerEventId ?? job.data.legacyPollEventId
+            ?? job.data.correlationId ?? (String(job.id) + '-' + job.timestamp);
+        const owns = isCurrent ?? (async () => Boolean(job.token)
+            && await (await queue.client).get(queue.toKey(String(job.id)) + ':lock') === job.token);
+        const retry = await selectRetryRun(request.issue, {});
+        if ('deferred' in retry) throw new Error('Reviewed-plan retry evidence is pending');
+        const selectedRetry = 'triggerEventId' in retry && retry.triggerEventId === occurrence ? retry.request : null;
+        await reviewed.planIssueIntake(request.issue, request.triggers, undefined, isCurrent, {
+            occurrence, explicitRetry: Boolean(selectedRetry || ((job.data.durableTriggerEventId || job.data.legacyPollEventId) && request.issue.triggeredById)),
             checkpoint: job.data.reviewedPlan,
-            owns: isCurrent ? undefined : async () => Boolean(job.token)
-                && await (await issueQueue.client).get(issueQueue.toKey(String(job.id)) + ':lock') === job.token,
-            save: async state => {
-                const next = { ...job.data, reviewedPlan: state };
-                if (job.data.durableDispatchId) {
-                    // The durable facade fences this write on the SQLite claim.
-                    await job.updateData(next);
-                    return;
-                }
-                // BullMQ updateData does not verify the worker token. A stalled
-                // worker must not overwrite its replacement's stage checkpoint.
-                const redis = await issueQueue.client;
-                const key = issueQueue.toKey(String(job.id));
-                redis.defineCommand('checkpointReviewedPlan', {
-                    numberOfKeys: 2,
-                    lua: "if redis.call('GET', KEYS[2]) ~= ARGV[1] then return 0 end " +
-                        "redis.call('HSET', KEYS[1], 'data', ARGV[2]) return 1",
-                });
-                const saved = job.token && await redis.runCommand('checkpointReviewedPlan',
-                    [key, key + ':lock', job.token, JSON.stringify(next)]);
-                if (!saved) throw new Error('Reviewed-plan dispatch lost its queue claim');
-                job.data = next;
-            },
+            owns: isCurrent ? undefined : owns,
+            save: state => saveData({ ...job.data, reviewedPlan: state }),
         });
-        return false;
+        const state = job.data.reviewedPlan;
+        if (state?.occurrence !== occurrence || state.hold || state.stage !== 'coding'
+            || !state.pr || !state.commit || !state.blob) return false;
+        const key = createHash('sha256').update(JSON.stringify([state.repository, state.issue, occurrence, 'coding', state.revision, state.commit])).digest('hex');
+        const coder = {
+            repoOwner: job.data.repoOwner, repoName: job.data.repoName, pullRequestNumber: state.pr,
+            branchName: state.branch, correlationId: key, userId: job.data.userId,
+            maxCostUsd: job.data.maxCostUsd ?? job.data.durableCostCapOverrideUsd ?? undefined,
+            reviewedCoder: { issue: { ...request.issue, legacyPollEventId: job.data.durableTriggerEventId ?? job.data.legacyPollEventId ?? request.issue.legacyPollEventId },
+                triggers: request.triggers, occurrence, revision: state.revision, commit: state.commit, blob: state.blob },
+            comments: [],
+        };
+        const jobId = 'reviewed-coder-' + key;
+        let receipt = await queue.getJob(jobId);
+        if (!receipt) {
+            await reviewed.verifyReviewedCoder(coder);
+            if (!await owns()) return false;
+            await queue.add('processPullRequestComment', coder, { jobId, removeOnComplete: false, removeOnFail: false });
+            receipt = await queue.getJob(jobId);
+        }
+        if (!receipt || receipt.name !== 'processPullRequestComment' || !('reviewedCoder' in receipt.data)
+            || receipt.data.reviewedCoder?.commit !== state.commit || receipt.data.reviewedCoder.occurrence !== occurrence
+            || receipt.data.reviewedCoder.blob !== state.blob || receipt.data.reviewedCoder.revision !== state.revision
+            || receipt.data.correlationId !== key || receipt.data.repoOwner !== coder.repoOwner || receipt.data.repoName !== coder.repoName
+            || receipt.data.reviewedCoder.issue.id !== request.issue.id || receipt.data.branchName !== state.branch || receipt.data.pullRequestNumber !== state.pr) throw new Error('Missing reviewed coder receipt');
+        if (!await owns()) return false;
+        if (selectedRetry) await consumeIssueRetryRequest({ database: db, evidence: redisRetryOutcomeEvidence(() => queue.client) }, selectedRetry);
+        return 'coder-queued';
     }
     if (request.strategy === 'skip-plan') {
         await job.updateData({ ...job.data, intakePlanning: undefined });
@@ -188,7 +222,11 @@ export async function prepareIntakeDispatch(job: Job<IssueJobData>, isCurrent?: 
 }
 
 export async function handleDispatch(job: Job<IssueJobData>, persistMatrix?: PersistMatrix): Promise<JobResult> {
-    if (!persistMatrix && !await prepareIntakeDispatch(job)) return { status: 'skipped', reason: 'intake_not_ready' };
+    if (!persistMatrix) {
+        const prepared = await prepareIntakeDispatch(job);
+        if (prepared === 'coder-queued') return { status: 'dispatched' };
+        if (!prepared) return { status: 'skipped', reason: 'intake_not_ready' };
+    }
     // Read through the issue queue's own connection, and only when a request is deferred.
     const retryOutcomes = redisRetryOutcomeEvidence(() => issueQueue.client);
     const retryRuns = queueRetryRunEvidence(() => issueQueue);

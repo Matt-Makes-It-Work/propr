@@ -63,19 +63,24 @@ test('repository intake persists the reviewed specification, replays approvals a
             appendRepositoryEvent: (database: typeof db, event: Parameters<typeof appendRepositoryEvent>[1]) => appendRepositoryEvent(database, event, { publish: false }),
             createNotificationEvent: inbox.createNotificationEvent.bind(inbox),
         } as unknown as NonNullable<Parameters<typeof planIssueIntake>[2]>;
-        for (const scenario of ['ready', 'missing-peer', 'blocked', 'needs_input', 'drift', 'cancel', 'interrupted', 'publish-crash', 'invalid-review']) {
+        for (const scenario of ['ready', 'missing-peer', 'blocked', 'needs_input', 'drift', 'cancel', 'interrupted', 'publish-crash', 'invalid-review', 'lost-result', 'peer-write-error', 'publish-drift']) {
+            await db('reviewed_plan_dispatches').del();
             let state: import('../src/queue/taskQueue.types.js').ReviewedPlanDispatch | undefined;
             let head: string | undefined;
+            let ready = false;
+            let answered = false;
             let active = true;
             let publications = 0;
             let opened = 0;
             let interrupted = false;
             let running = 0;
             let concurrent = 0;
+            let releasePeers!: () => void;
+            const bothStarted = new Promise<void>(resolve => { releasePeers = resolve; });
             const spent: string[] = [];
             const plan = '# Scope\nReuse form\n# Approach\nEdit form\n# Risks\nAccess\n# Tests\nExercise form';
             const blob = (await import('node:crypto')).createHash('sha1').update('blob ' + Buffer.byteLength(plan) + '\0' + plan).digest('hex');
-            const pull = () => ({ number: 12, state: 'open', draft: true, base: { ref: 'stable' },
+            const pull = () => ({ number: 12, user: { login: 'app[bot]' }, state: 'open', draft: !ready, base: { ref: 'stable' },
                 head: { ref: state?.branch, sha: head, repo: { full_name: 'org/repo' } } });
             const reviewedDeps = { ...deps, reviewedModels: async () => ({ planner: 'planner', peers: scenario === 'missing-peer' ? ['one'] : ['one','two'] }),
                 analyze: async ({ model, metadata, taskId }: { model: string; metadata: { stage: string }; taskId: string }) => {
@@ -90,17 +95,24 @@ test('repository intake persists the reviewed specification, replays approvals a
                     }
                     if (metadata.stage === 'peer-review') {
                         concurrent = Math.max(concurrent, ++running);
-                        await new Promise(resolve => setTimeout(resolve, 5));
+                        if (running === 2) releasePeers();
+                        await bothStarted;
                         running--;
                         if (scenario === 'drift') head = 'foreign';
                         if (scenario === 'invalid-review' && model === 'two') return '{"findings":null}';
                         return JSON.stringify({ findings: [model] });
                     }
-                    return JSON.stringify({ status: ['blocked','needs_input'].includes(scenario) ? scenario : 'ready',
+                    if (scenario === 'publish-drift') head = 'foreign';
+                    return JSON.stringify({ status: !answered && ['blocked','needs_input'].includes(scenario) ? scenario : 'ready',
                         dispositions: ['checked one','checked two'], reason: 'decision', plan: scenario === 'publish-crash' ? plan + '\nVerify input.' : plan });
                 },
-                getAuthenticatedOctokit: async () => ({ paginate: github.paginate,
+                getAuthenticatedOctokit: async () => ({ paginate: (route: string) => route.endsWith('/pulls') ? [] : github.paginate(),
                     graphql: async (_query: string, {input}: {input: {expectedHeadOid: string; fileChanges: { additions: {path: string}[] }}}) => {
+                        if (_query.includes('markPullRequestReadyForReview')) {
+                            assert.equal(ready, false);
+                            ready = true;
+                            return {};
+                        }
                         assert.equal(head, input.expectedHeadOid);
                         assert.equal(input.fileChanges.additions.length, 1);
                         assert.equal(input.fileChanges.additions[0].path, '.issues/plans/1/plan.md');
@@ -111,7 +123,7 @@ test('repository intake persists the reviewed specification, replays approvals a
                     if (route.endsWith('/commits/{ref}')) {
                         const text = plan + '\nVerify input.';
                         const sha = (await import('node:crypto')).createHash('sha1').update('blob ' + Buffer.byteLength(text) + '\0' + text).digest('hex');
-                        return { data: { committer: { login: 'app[bot]' }, parents: [{ sha: 'plan' }], files: [{ filename: '.issues/plans/1/plan.md', sha }],
+                        return { data: { author: { login: 'app[bot]' }, committer: { login: 'web-flow' }, parents: [{ sha: 'plan' }], files: [{ filename: '.issues/plans/1/plan.md', sha }],
                             commit: { message: 'Reviewed plan for #1' } } };
                     }
                     if (route.includes('/git/ref/{ref}')) {
@@ -122,7 +134,11 @@ test('repository intake persists the reviewed specification, replays approvals a
                     if (route.endsWith('/git/refs')) { head = args.sha; return {}; }
                     if (route.includes('/git/trees')) return { data: { sha: 'tree', tree: [] } };
                     if (route.includes('/git/commits')) return { data: { sha: 'plan', tree: { sha: 'base-tree' } } };
-                    if (route.includes('/contents/')) return { data: { sha: blob } };
+                    if (route.includes('/compare/')) return { data: { status: 'ahead', files: [{ filename: 'implementation.ts' }] } };
+                    if (route.includes('/contents/')) {
+                        const content = args.ref === 'plan' ? plan : state!.plan!;
+                        return { data: { sha: args.ref === 'plan' ? blob : state!.blob, encoding: 'base64', content: Buffer.from(content).toString('base64') } };
+                    }
                     if (route.endsWith('/pulls') && route.startsWith('GET')) return { data: opened ? [pull()] : [] };
                     if (route.endsWith('/pulls')) { opened++; return { data: pull() }; }
                     if (route.includes('/pulls/')) return { data: pull() };
@@ -131,6 +147,14 @@ test('repository intake persists the reviewed specification, replays approvals a
             } as unknown as typeof deps;
             const run = () => planIssueIntake(issue, ['AI'], reviewedDeps, async () => active, {
                 occurrence: scenario, checkpoint: state, save: async next => {
+                    if (scenario === 'lost-result' && next.workResults && !interrupted) {
+                        interrupted = true;
+                        throw new Error('lost result');
+                    }
+                    if (scenario === 'peer-write-error' && next.reviews?.['1'] && !interrupted) {
+                        interrupted = true;
+                        throw new Error('checkpoint unavailable');
+                    }
                     if (scenario === 'interrupted' && !interrupted && next.stage === 'synthesis') {
                         interrupted = true;
                         throw new Error('simulated process loss before stage checkpoint');
@@ -138,12 +162,14 @@ test('repository intake persists the reviewed specification, replays approvals a
                     state = next;
                 },
             });
+            if (scenario === 'lost-result') await assert.rejects(run, /lost result/);
             if (scenario === 'publish-crash') await assert.rejects(run, /response lost after publish/);
             if (scenario === 'interrupted') await assert.rejects(run, /simulated process loss/);
-            if (scenario === 'cancel' || scenario === 'drift') {
+            if (['cancel','drift','publish-drift'].includes(scenario)) {
                 await assert.rejects(run, /no longer current|PR changed/);
                 assert.equal(opened, scenario === 'cancel' ? 0 : 1);
-                assert.ok(!spent.includes('synthesis'));
+                assert.equal(spent.includes('synthesis'), scenario === 'publish-drift');
+                assert.equal(publications, 0);
             } else {
                 await run();
                 assert.ok(state);
@@ -152,7 +178,10 @@ test('repository intake persists the reviewed specification, replays approvals a
                 if (scenario === 'missing-peer') {
                     assert.deepEqual(spent, []);
                     assert.match(state.hold ?? '', /two eligible/);
-                } else if (scenario === 'invalid-review') {
+                } else if (scenario === 'lost-result') {
+                    assert.match(state.hold ?? '', /completed but its result was lost/);
+                    assert.deepEqual(spent, ['draft']);
+                } else if (['invalid-review','peer-write-error'].includes(scenario)) {
                     assert.deepEqual(state.reviews, { '0': ['one'] });
                     assert.match(state.hold ?? '', /valid independent review/);
                     assert.ok(!spent.includes('synthesis'));
@@ -173,6 +202,67 @@ test('repository intake persists the reviewed specification, replays approvals a
                         assert.equal(opened, 1);
                     } else assert.match(state.hold ?? '', scenario === 'blocked' ? /Technical blocker/ : /Input requested/);
                 }
+            }
+            if (scenario === 'needs_input') {
+                comments.push({ body: 'Use the new access policy.', user: { login: 'author' } });
+                const previous = state!;
+                const resume = (explicitRetry: boolean) => planIssueIntake(issue, ['AI'], reviewedDeps, async () => labels.includes('AI'), {
+                    occurrence: 'retry', explicitRetry, save: async next => { state = next; },
+                });
+                await resume(false);
+                assert.equal(state, previous);
+                labels = ['AI'];
+                answered = true;
+                await resume(true);
+                assert.equal(state!.stage, 'coding');
+                assert.equal(state!.branch, previous.branch);
+                assert.equal(state!.pr, previous.pr);
+                assert.equal(opened, 1);
+                assert.deepEqual(spent.slice(4), ['synthesis']);
+                assert.match(state!.requirements, /new access policy/);
+            }
+            if (scenario === 'publish-crash') {
+                const { verifyReviewedCoder, promoteReviewedImplementation, reviewedPlanForPr } = await import('../src/daemon/intakePlanning.js');
+                const { completeIssueLabels } = await import('../../../src/jobs/issueJobCompletionLabels.js');
+                const premature = await completeIssueLabels({ issueRef: issue, AI_PROCESSING_TAG: 'AI-processing',
+                    AI_DONE_TAG: 'AI-done', octokit: github, correlatedLogger: {} } as never);
+                assert.deepEqual(premature, { published: false, released: false, errors: [], superseded: true });
+                const checkpoint = state!;
+                const coder = { repoOwner: 'org', repoName: 'repo', pullRequestNumber: 12, branchName: checkpoint.branch, correlationId: 'coder',
+                    reviewedCoder: { issue, triggers: ['AI'], occurrence: scenario, revision: checkpoint.revision, commit: checkpoint.commit!, blob: checkpoint.blob! } };
+                const { prepareIntakeDispatch } = await import('../../../src/jobs/issueJobDispatcher.js');
+                const { default: Redis } = await import('ioredis-mock');
+                const redis = new Redis();
+                const queued = new Map<string, { name: string; data: typeof coder }>();
+                const parent = { id: 'parent', token: 'owned', data: {
+                    repoOwner: 'org', repoName: 'repo', number: issue.number, correlationId: scenario,
+                    reviewedPlan: checkpoint, intakePlanning: { issue, triggers: ['AI'], strategy: 'reviewed-plan' },
+                } };
+                await redis.set('parent:lock', parent.token);
+                const prepare = () => prepareIntakeDispatch(parent as never, undefined, {
+                    planIssueIntake: (detected, triggers, _deps, current, ctx) => planIssueIntake(detected, triggers, reviewedDeps, current, ctx),
+                    verifyReviewedCoder: data => verifyReviewedCoder(data, undefined, reviewedDeps),
+                    queue: { client: Promise.resolve(redis), toKey: (key: string) => key,
+                        add: async (name: string, data: typeof coder, opts: { jobId: string }) => {
+                            assert.equal(queued.has(opts.jobId), false);
+                            queued.set(opts.jobId, { name, data: JSON.parse(JSON.stringify(data)) });
+                        }, getJob: async (id: string) => queued.get(id) } as never,
+                });
+                assert.equal(await prepare(), 'coder-queued');
+                assert.equal(await prepare(), 'coder-queued');
+                assert.equal(queued.size, 1);
+                assert.deepEqual(JSON.parse(JSON.stringify([...queued.values()][0].data.reviewedCoder)), coder.reviewedCoder);
+                redis.disconnect();
+                const verified = await verifyReviewedCoder(coder, undefined, reviewedDeps);
+                assert.match(verified.prompt, /Verify input/);
+                assert.match(verified.prompt, /\.issues\/plans\/1\/plan.md/);
+                assert.doesNotMatch(verified.prompt, /checked one/);
+                head = 'implementation';
+                await assert.rejects(verifyReviewedCoder(coder, undefined, reviewedDeps), /PR changed/);
+                await promoteReviewedImplementation(coder, head, reviewedDeps);
+                await promoteReviewedImplementation(coder, head, reviewedDeps);
+                assert.equal((await reviewedPlanForPr('org/repo', 12))?.stage, 'code-review');
+                assert.equal(ready, true);
             }
             labels = ['AI'];
             comments.splice(2);
@@ -246,7 +336,7 @@ test('repository intake persists the reviewed specification, replays approvals a
         assert.equal(await hasReviewedPlanOwner(issue), true);
         assert.equal(await hasReviewedPlanOwner({ ...issue, repoName: 'other' }), false);
         const { prepareIntakeDispatch } = await import('../../../src/jobs/issueJobDispatcher.js');
-        const owned = { data: { repoOwner: 'org', repoName: 'repo', number: 1,
+        const owned = { data: { durableDispatchId: 'claimed', repoOwner: 'org', repoName: 'repo', number: 1,
             intakePlanning: { issue, triggers: ['AI'], strategy: 'reviewed-plan' } },
             updateData: async (next: object) => { Object.assign(owned.data, next); } };
         assert.equal(await prepareIntakeDispatch(owned as never, async () => false), false);
@@ -258,4 +348,17 @@ test('repository intake persists the reviewed specification, replays approvals a
         await closeConnection();
         await rm(dir, { recursive: true, force: true });
     }
+});
+
+test('legacy reviewed-plan checkpoint compares the BullMQ lock before writing job data', async () => {
+    const { default: Redis } = await import('ioredis-mock');
+    const redis = new Redis();
+    const { checkpointLegacyReviewedPlan } = await import('../../../src/jobs/issueJobDispatcher.js');
+    const key = 'bull:issue:plan';
+    const data = { repoOwner: 'org', repoName: 'repo', number: 1 };
+    await redis.set(key + ':lock', 'current');
+    await checkpointLegacyReviewedPlan(redis, key, 'current', data);
+    await assert.rejects(checkpointLegacyReviewedPlan(redis, key, 'old', { ...data, number: 2 }), /lost its queue claim/);
+    assert.deepEqual(JSON.parse(await redis.hget(key, 'data')), data);
+    redis.disconnect();
 });

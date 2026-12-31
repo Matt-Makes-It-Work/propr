@@ -1,6 +1,13 @@
 import assert from 'node:assert/strict';
 import { after, mock, test } from 'node:test';
 
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+const directory = await mkdtemp(join(tmpdir(), 'webhook-stage-'));
+process.env.DATA_DIR = directory;
+process.env.DB_FILENAME = join(directory, 'test.sqlite');
 process.env.PROPR_DEMO_MODE = 'true';
 
 const epic = mock.fn();
@@ -14,6 +21,7 @@ const { closeConnection } = await import('../packages/core/src/db/connection.js'
 
 after(async () => {
     await closeConnection();
+    await rm(directory, { recursive: true, force: true });
 });
 
 function handlerOptions(repositoryFilter?: (repository: string) => boolean) {
@@ -132,3 +140,29 @@ for (const action of ['synchronize', 'unlabeled']) {
         assert.equal(result.status, 'accepted');
     });
 }
+
+test('a reviewed-plan opening and early ready event cannot start code review', async () => {
+    const { db } = await import('../packages/core/src/db/connection.js');
+    const { runMigrations } = await import('../packages/core/src/db/connection.js');
+    await runMigrations();
+    const branch = '42/reviewed-plan-feature';
+    const identity = { repository: 'owner/allowed', issue: 42 };
+    const autoStartOnOpen = mock.fn();
+    setUltrafixDeps({ autoStartOnOpen } as never);
+    const pullRequestProcessor = mock.fn();
+    await initializeWebhookHandler({ ...handlerOptions(), pullRequestProcessor, redisClient: {} as never });
+    try {
+        for (const [stage, action, pr] of [['draft', 'opened', null], ['coding', 'ready_for_review', 12]] as const) {
+            await db('reviewed_plan_dispatches').insert({ ...identity, branch, pr, checkpoint: JSON.stringify({ stage }) })
+                .onConflict(['repository','issue']).merge();
+            const result = await processWebhookEvent({ action, sender: { login: 'propr-dev[bot]' }, repository: { full_name: identity.repository },
+                pull_request: { number: 12, draft: false, head: { ref: branch }, labels: [{ name: 'propr' }] },
+            }, 'pull_request', 'plan-stage');
+            assert.equal(result.reason, 'plan_under_review');
+        }
+        assert.equal(autoStartOnOpen.mock.callCount(), 0);
+        assert.equal(pullRequestProcessor.mock.callCount(), 0);
+    } finally {
+        await db('reviewed_plan_dispatches').where(identity).delete();
+    }
+});

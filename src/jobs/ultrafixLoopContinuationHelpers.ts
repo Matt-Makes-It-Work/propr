@@ -280,6 +280,7 @@ export async function enqueueNextStep(
     const existing = await issueQueue.getJob(jobId);
     if (existing) {
         const existingState = await existing.getState();
+        if (params.reviewedImplementationHead && existingState !== 'unknown') return false;
         if (existingState === 'completed' || existingState === 'failed') {
             await existing.remove();
         } else if (existingState !== 'unknown') {
@@ -296,6 +297,7 @@ export async function enqueueNextStep(
         await issueQueue.add('processPullRequestComment', {
             ...(params.userId ? { userId: params.userId } : {}),
             pullRequestNumber,
+            ...(params.reviewedImplementationHead && { reviewedImplementationHead: params.reviewedImplementationHead }),
             agentAdmissionParent: ultrafixAdmissionParent(params),
             repoOwner: owner,
             repoName: repo,
@@ -316,6 +318,7 @@ export async function enqueueNextStep(
         }, {
             jobId,
             delay: delayMs,
+            ...(params.reviewedImplementationHead && { removeOnComplete: false, removeOnFail: false }),
         });
     } catch (err) {
         if (!isDuplicateJobError(err)) throw err;

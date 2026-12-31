@@ -51,6 +51,7 @@ await mock.module('@propr/core', {
         getPrimaryProcessingLabels: mock.fn(() => ['AI']),
         linkPRToPlanIssue: mock.fn(async () => undefined),
         processCommentEvent: mock.fn(async () => undefined),
+        reviewedIssueAwaitingImplementation: async () => false,
         safeUpdateLabels,
         updatePlanIssueStatus: mock.fn(async (repository: string, issueNumber: number, status: string) => {
             // The real writer logs and swallows a database failure, resolving false.

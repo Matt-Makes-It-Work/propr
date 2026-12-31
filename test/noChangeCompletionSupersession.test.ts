@@ -47,6 +47,7 @@ await mock.module('@propr/core', {
             return { draft_id: 'draft', issue_number: 10, status: 'processing' };
         }),
         logger: { debug() {}, info() {}, warn() {}, error() {} },
+        reviewedIssueAwaitingImplementation: async () => false,
         safeUpdateLabels,
         // Mirrors the real writer: it awaits its own lookup, then evaluates the caller's guard before updating.
         updatePlanIssueStatus: mock.fn(async (repository: string, issueNumber: number, status: string,

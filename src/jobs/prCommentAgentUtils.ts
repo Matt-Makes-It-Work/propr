@@ -321,6 +321,7 @@ export interface AgentExecutionParams {
     reasoningLevel?: ReasoningLevel;
     repositoryWorkflow?: ResolvedRepositoryWorkflow;
     /** Only implementation follow-ups participate in repository workflow policy. */
+    beforeLaunch?: () => Promise<void>;
     applyRepositoryWorkflow?: boolean;
     /** Extra durable sink for the started container's identity, beyond task state. */
     onContainerInfo?: (containerId: string, containerName: string) => Promise<void>;
@@ -374,6 +375,7 @@ export async function resolveAndExecuteAgent(params: AgentExecutionParams): Prom
         }
         // Workflow admission and the state write above can outlive a registry refresh.
         const executionAgent = params.pinnedAgent ? (await import('./ultrafixPins.js')).requirePhysicalPin(params.pinnedAgent, registry) : agent;
+        await params.beforeLaunch?.();
         return executionAgent.executeTask({
             worktreePath,
             issueRef: { number: pullRequestNumber, repoOwner, repoName },

@@ -36,23 +36,24 @@ async function updateCompletionLabels({
 }: CompletionLabelOptions, releaseUnpublished: boolean): Promise<CompletionLabelResult> {
     const context = { octokit, owner: issueRef.repoOwner, repo: issueRef.repoName,
         issueNumber: issueRef.number, logger: correlatedLogger };
-    if (stillApplies && !await stillApplies()) return { published: false, released: false, errors: [], superseded: true };
+    const { reviewedIssueAwaitingImplementation } = await import('@propr/core');
+    const current = async () => (!stillApplies || await stillApplies())
+        && !await reviewedIssueAwaitingImplementation(issueRef.repoOwner, issueRef.repoName, issueRef.number);
+    if (!await current()) return { published: false, released: false, errors: [], superseded: true };
     const completed = await safeUpdateLabels(context, [], [AI_DONE_TAG]);
     if (!completed.success) {
-        // Without the marker the trigger is the only record of the request; keep it.
-        if (releaseUnpublished) await safeUpdateLabels(context, [AI_PROCESSING_TAG], []);
+        if (releaseUnpublished && await current()) await safeUpdateLabels(context, [AI_PROCESSING_TAG], []);
         return { published: false, released: false, errors: completed.errors };
     }
     const toRelease = releasedTriggerLabels(issueRef.triggeringLabel, AI_PROCESSING_TAG);
     if (!stillApplies) {
+        if (!await current()) return { published: true, released: false, errors: [], superseded: true };
         const released = await safeUpdateLabels(context, toRelease, []);
         return { published: true, released: released.success, errors: released.errors };
     }
-    // Renewed work can be admitted while any label request is in flight; each
-    // removal is guarded so a superseded completion never strips its trigger.
     const errors: string[] = [];
     for (const label of toRelease) {
-        if (!await stillApplies()) return { published: true, released: false, errors, superseded: true };
+        if (!await current()) return { published: true, released: false, errors, superseded: true };
         errors.push(...(await safeUpdateLabels(context, [label], [])).errors);
     }
     return { published: true, released: errors.length === 0, errors };

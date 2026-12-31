@@ -67,6 +67,7 @@ const octokit = {
 
 await mock.module('@propr/core', { namedExports: {
   ...core,
+  reviewedIssueAwaitingImplementation: async () => false,
   db: () => ({ where: () => ({ update: async () => undefined }) }),
   associateSubmissionTask: async () => undefined,
   findIssueSubmission: async () => undefined,

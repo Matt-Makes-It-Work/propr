@@ -20,6 +20,7 @@ await mock.module('timers/promises', { namedExports: { setTimeout: async () => u
 
 await mock.module('@propr/core', {
     namedExports: {
+        reviewedIssueAwaitingImplementation: async () => false,
         ...pushSalvageExports,
         cleanupWorktree: mock.fn(async () => undefined),
         cleanupPreparedVisualPreviewEvidence: mock.fn(async () => undefined),

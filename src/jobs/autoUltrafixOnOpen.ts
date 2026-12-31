@@ -1,4 +1,4 @@
-import { extractLlmFromLabels, getConfigStrict, getAuthenticatedOctokit, isAutoUltrafixOnOpenEnabledForRepository, isEpicBranch, hasValidTriggerLabel,
+import { reviewedPlanForPr, extractLlmFromLabels, getConfigStrict, getAuthenticatedOctokit, isAutoUltrafixOnOpenEnabledForRepository, isEpicBranch, hasValidTriggerLabel,
     loadPrReviewModel, loadUltrafixReviewPanelSize, loadUltrafixMaxCycles, loadUltrafixPauseSeconds, loadUltrafixRatingGoal, loadUltrafixValidation,
     withUltrafixLabelTransition } from '@propr/core';
 import { clearUltrafixStateIfCurrent, invalidateUltrafixAutomaticWork, loadState, startLoop } from './ultrafixOrchestrationService.js';
@@ -10,19 +10,27 @@ import { AUTO_OPEN_MARKER_TTL_SECONDS, autoOpenMarker } from './ultrafixAutomati
 
 type StartParams = Pick<UltrafixContinuationParams, 'owner' | 'repo' | 'pullRequestNumber' | 'redisClient' | 'correlatedLogger' | 'correlationId'>;
 
-export async function autoUltrafixOnOpen(params: StartParams, createdByPropr = false): Promise<void> {
+export async function autoUltrafixOnOpen(params: StartParams, createdByPropr = false, assertCurrent?: () => Promise<void>): Promise<void> {
     const { owner, repo, pullRequestNumber: pr, redisClient } = params;
     if (!await isAutoUltrafixOnOpenEnabledForRepository(owner, repo)) return;
     await withUltrafixLabelTransition(redisClient, { owner, repo, pr }, async () => {
         const octokit = await getAuthenticatedOctokit();
         const { data } = await octokit.request('GET /repos/{owner}/{repo}/pulls/{pull_number}', { owner, repo, pull_number: pr });
-        if (data.state !== 'open' || data.draft || isEpicBranch(data.head.ref)
-            || data.labels.some(label => ['no-auto-ultrafix', 'ultrafix'].includes(label.name.toLowerCase()))) return;
-        if (!createdByPropr && !await hasValidTriggerLabel(data.labels)) return;
+        const reviewed = await reviewedPlanForPr(owner + '/' + repo, pr, data.head.ref);
+        if (reviewed && (reviewed.stage !== 'code-review' || reviewed.implementationHead !== data.head.sha)) return;
         const marker = autoOpenMarker(owner, repo, pr);
+        const pendingKey = marker + ':pending:' + data.head.sha;
+        const pending = reviewed && await redisClient.get(pendingKey);
+        if (data.state !== 'open' || data.draft || isEpicBranch(data.head.ref)
+            || data.labels.some(label => (label.name.toLowerCase() === 'no-auto-ultrafix' || (!pending && label.name.toLowerCase() === 'ultrafix')))) return;
+        if (!createdByPropr && !await hasValidTriggerLabel(data.labels)) return;
         if (await redisClient.get(marker) === data.head.sha) return;
         const previous = await loadState(redisClient, owner, repo, pr);
-        if (previous?.active || (previous?.completionStatus && (!previous.lastActionHead || previous.lastActionHead === data.head.sha))) return;
+        if (pending) {
+            const { getUltrafixAutomaticWorkEpoch } = await import('./ultrafixAutomaticWorkEpoch.js');
+            if (await getUltrafixAutomaticWorkEpoch(redisClient, owner, repo, pr) !== Number(pending)) return;
+        }
+        if ((!pending && previous?.active) || (previous?.completionStatus && (!previous.lastActionHead || previous.lastActionHead === data.head.sha))) return;
         const [goal, maxCycles, pauseSeconds, reviewModel, validation, reviewPanelSize] = await Promise.all([
             loadUltrafixRatingGoal(), loadUltrafixMaxCycles(), loadUltrafixPauseSeconds(), loadPrReviewModel(), loadUltrafixValidation(), loadUltrafixReviewPanelSize(),
         ]);
@@ -34,13 +42,23 @@ export async function autoUltrafixOnOpen(params: StartParams, createdByPropr = f
             roles = { independent: true, pins, reviewModel: pins.reviewer.agentAlias + ':' + pins.reviewer.model,
                 fixModel: pins.fixer.agentAlias + ':' + pins.fixer.model };
         }
-        const workEpoch = await invalidateUltrafixAutomaticWork(redisClient, owner, repo, pr);
+        if (reviewed) {
+            const current = (await octokit.request('GET /repos/{owner}/{repo}/pulls/{pull_number}', { owner, repo, pull_number: pr })).data;
+            if (current.state !== 'open' || current.draft || current.head.sha !== reviewed.implementationHead) return;
+        }
+        await assertCurrent?.();
+        const workEpoch = pending ? Number(pending) : await invalidateUltrafixAutomaticWork(redisClient, owner, repo, pr);
         const settings = { goal, maxCycles, pauseSeconds, ...roles, validation, reviewPanelSize, workEpoch };
+        if (reviewed && !pending) await redisClient.set(pendingKey, String(workEpoch), 'EX', AUTO_OPEN_MARKER_TTL_SECONDS);
+        await assertCurrent?.();
         await octokit.request('POST /repos/{owner}/{repo}/issues/{issue_number}/labels', { owner, repo, issue_number: pr, labels: ['ultrafix'] });
         try {
-            await startLoop(redisClient, { owner, repo, pr, ...settings }, false);
-            await enqueueNextStep({ ...params, completedAction: 'review', ultrafixMeta: { mode: 'ultrafix', instructions: '', ...settings } }, 'review', 0, 1);
+            await assertCurrent?.();
+            if (!pending || !previous?.active) await startLoop(redisClient, { owner, repo, pr, ...settings }, false);
+            await assertCurrent?.();
+            await enqueueNextStep({ ...params, ...(reviewed && { reviewedImplementationHead: data.head.sha }), completedAction: 'review', ultrafixMeta: { mode: 'ultrafix', instructions: '', ...settings } }, 'review', 0, 1);
         } catch (error) {
+            if (reviewed) throw error; // Recovery resumes the same epoch and first-step job.
             if (await clearUltrafixStateIfCurrent(redisClient, { owner, repo, pr }, workEpoch)) {
                 const summary = 'Automatic Ultrafix failed to start. Comment `/ultrafix` to retry.';
                 await Promise.allSettled([
@@ -52,5 +70,6 @@ export async function autoUltrafixOnOpen(params: StartParams, createdByPropr = f
             throw error;
         }
         await redisClient.set(marker, data.head.sha, 'EX', AUTO_OPEN_MARKER_TTL_SECONDS);
+        if (reviewed) await redisClient.del(pendingKey);
     });
 }

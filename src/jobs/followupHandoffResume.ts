@@ -1,5 +1,5 @@
 import {
-    advanceFollowupHandoff, finalizeFollowupHandoff, parseClaimedComments, parseSourceTaskIds, retryOwnsClaims,
+    advanceFollowupHandoff, finalizeFollowupHandoff, parseClaimedComments, parseHandoffJobData, parseSourceTaskIds, retryOwnsClaims,
     HANDOFF_AWAITING_OPERATOR, SETTLEMENT_RETRY_SCHEDULING, SETTLEMENT_RETURNED_TO_QUEUE,
     type FollowupHandoffRecord,
 } from './followupHandoffStore.js';
@@ -484,6 +484,7 @@ async function collectAgentOutput(
         commitHash = await git.head(record.worktree_path);
     }
     if (!commitHash) {
+        if (parseHandoffJobData(record).reviewedCoder) return { done: await holdForOperator(params, record, 'reviewed_implementation_missing') };
         // Only the exit checkpoint's recorded success distinguishes an answered
         // request from a lost or stopped-short run that produced nothing. A
         // deleted worktree took the run's uncommitted edits with it: the rebuild
@@ -521,6 +522,16 @@ async function pushCommittedWork(params: ResumeFollowupHandoffParams, record: Fo
     }
     // Binding validation and the worktree evidence above are lengthy awaits; a
     // cancellation or lease loss that landed during them must stop the push.
+    const job = parseHandoffJobData(record);
+    if (job.reviewedCoder) {
+        const { verifyReviewedCoder } = await import('@propr/core');
+        if (record.agent_completed !== 1) return { done: await holdForOperator(params, record, 'reviewed_implementation_incomplete') };
+        const data = job as import('@propr/core').CommentJobData;
+        const current = (await params.octokit.request('GET /repos/{owner}/{repo}/pulls/{pull_number}', {
+            owner: data.repoOwner, repo: data.repoName, pull_number: data.pullRequestNumber,
+        })).data as { head: { sha: string } };
+        await verifyReviewedCoder(data, current.head.sha === record.commit_hash ? record.commit_hash : undefined);
+    }
     const lateHold = await cancellationHold(params, record);
     if (lateHold) return { done: lateHold };
     const { owner, repo } = splitHandoffRepository(record.target_repository);
@@ -542,6 +553,14 @@ async function pushCommittedWork(params: ResumeFollowupHandoffParams, record: Fo
 
 /** Publishes the owed completion comment; cancellation and lease ownership are re-checked before each comment mutation. */
 async function publishPushedCompletion(params: ResumeFollowupHandoffParams, record: FollowupHandoffRecord): Promise<ResumeStep> {
+    const job = parseHandoffJobData(record);
+    if (job.reviewedCoder) {
+        if (!record.commit_hash || record.agent_completed !== 1) return { done: await holdForOperator(params, record, 'reviewed_implementation_incomplete') };
+        const { finishReviewedImplementation } = await import('./reviewedImplementation.js');
+        await finishReviewedImplementation(job as import('@propr/core').CommentJobData, record.commit_hash, async () => {
+            if (await cancellationHold(params, record) || ownershipLost(params, record)) throw new Error('Reviewed coder recovery lost authority');
+        });
+    }
     const published = await publishOwedComment(params, record, recoveredCompletionBody(record), { supersedeFailure: true, verifyIntegration: true });
     if ('done' in published) return published;
     const advanced = await advanceFollowupHandoff(params.store, record, { phase: 'comment_published', completion_comment_url: published.url });

@@ -227,6 +227,11 @@ async function handoffIssueUpdates(options: { finishIssueUpdates?: FinishIssueUp
 
 export async function performPostProcessing(options: PostProcessOptions): Promise<PostProcessResult> {
     const { octokit, issueRef, worktreeInfo, currentIssueData, claudeResult, modelName, AI_PROCESSING_TAG, AI_DONE_TAG, correlatedLogger, taskId, visualPreviewSettings } = options;
+    if (issueRef.reviewedPlan || /^\d+\/reviewed-plan(?:-|$)/.test(worktreeInfo.branchName)) {
+        const { reviewedIssueAwaitingImplementation } = await import('@propr/core');
+        if (await reviewedIssueAwaitingImplementation(issueRef.repoOwner, issueRef.repoName, issueRef.number))
+            return { commitResult: null, postProcessingResult: { success: false, pr: null, updatedLabels: [], error: 'Reviewed implementation is pending' } };
+    }
     let commitResult: CommitResult | null = null;
     let postProcessingResult: PostProcessingResult | null = null;
     let preparedVisualPreview: Awaited<ReturnType<typeof prepareVisualPreviewEvidence>> | undefined;
@@ -368,6 +373,12 @@ export async function handlePRValidation(options: PRValidationOptions): Promise<
         owner: issueRef.repoOwner, repoName: issueRef.repoName,
         branchName: worktreeInfo.branchName, expectedPrNumber: postProcessingResult?.pr?.number, correlationId
     });
+
+    if (finalPRValidation.pr && /^\d+\/reviewed-plan(?:-|$)/.test(worktreeInfo.branchName)) {
+        const { reviewedPlanForPr } = await import('@propr/core');
+        const state = await reviewedPlanForPr(issueRef.repoOwner + '/' + issueRef.repoName, finalPRValidation.pr.number, worktreeInfo.branchName);
+        if (state && state.stage !== 'code-review') return { success: false, pr: null, updatedLabels: [], error: 'Reviewed implementation is pending' };
+    }
 
     if (finalPRValidation.isValid && !postProcessingResult?.pr) {
         await handoffIssueUpdates(options, finalPRValidation.pr);

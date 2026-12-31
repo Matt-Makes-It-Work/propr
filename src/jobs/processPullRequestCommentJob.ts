@@ -6,7 +6,7 @@ import { prepareRepositoryWorkflow, resolveAttemptRepositoryWorkflow, persistRep
 import { Job } from 'bullmq';
 import type { Logger } from 'pino';
 import {
-    parentScopeFromCommentJob, runWithAgentAdmissionParent, preventWithdrawnJob, getAuthenticatedOctokit, hashTaskAttemptToken, logger, retryConfigs, runWithExecutionAbortSignal, withRetry,
+    verifyReviewedCoder, reviewedPlanForPr, createHooklessGit, parentScopeFromCommentJob, runWithAgentAdmissionParent, preventWithdrawnJob, getAuthenticatedOctokit, hashTaskAttemptToken, logger, retryConfigs, runWithExecutionAbortSignal, withRetry,
     getBotUsername, getStateManager, TaskStates, ensureGitRepository, createLogFiles, UsageLimitError, recordLLMMetrics,
     loadPrimaryProcessingLabels, loadRepositoryVisualPreviewSettings,
     refineWorkflowPreviews, repositoryWorkflowPrompt,
@@ -117,7 +117,9 @@ async function initializePRJobContext(job: Job<CommentJobData>): Promise<PRJobCo
     // A batch never takes a comment another command job owns, and a resumed command stays that command.
     // Claims an earlier attempt kept join the batch, and comments for another /use model are deferred,
     // before the batch's command context is applied.
-    const { commentsToProcess, pickedUpComments, modelOverride, modelOverrideRequests } = await claimPRCommentBatch(
+    const { commentsToProcess, pickedUpComments, modelOverride, modelOverrideRequests } = job.data.reviewedCoder || job.data.reviewedImplementationHead
+        ? { commentsToProcess: initialComments, pickedUpComments: [], modelOverride: undefined, modelOverrideRequests: [] }
+        : await claimPRCommentBatch(
         job, initialComments, { redisClient, correlatedLogger },
         settled => deferCommentsForOtherModels(job,
             job.data.pluginCommand ? settled : withRetainedClaims(settled, job.data.claimedPendingComments),
@@ -131,7 +133,7 @@ async function initializePRJobContext(job: Job<CommentJobData>): Promise<PRJobCo
         job.data.llm = modelOverride;
     }
     const { branchName: jobBranchName, llm: jobLlm, llmOverride } = job.data;
-    const jobRequest = { commandMode: job.data.commandMode, ultrafixMeta: job.data.ultrafixMeta, pluginCommand: job.data.pluginCommand };
+    const jobRequest = { reviewedImplementationHead: job.data.reviewedImplementationHead, commandMode: job.data.commandMode, ultrafixMeta: job.data.ultrafixMeta, pluginCommand: job.data.pluginCommand };
     return { pullRequestNumber, jobBranchName, repoOwner, repoName, llm: jobLlm, llmOverride, modelOverrideRequests, llmWithoutOverride, correlationId, correlatedLogger, primaryProcessingLabels, isBatchJob, commentsToProcess, pickedUpComments, originalUltrafixMeta, jobRequest };
 }
 
@@ -215,6 +217,13 @@ async function validatePRAndComments(octokit: Awaited<ReturnType<typeof getAuthe
     // A merged or closed pull request usually has no head branch left to fetch, and
     // nothing to follow up on; queued follow-ups and ultrafix cycles end here.
     if (prData.data.state === 'closed') return { skip: true, reason: prData.data.merged ? 'pull_request_merged' : 'pull_request_closed' };
+    if (context.jobRequest?.reviewedImplementationHead) {
+        const reviewed = await reviewedPlanForPr(repoOwner + '/' + repoName, pullRequestNumber);
+        if (reviewed?.stage !== 'code-review' || reviewed.implementationHead !== context.jobRequest.reviewedImplementationHead
+            || prData.data.head.sha !== reviewed.implementationHead || prData.data.head.ref !== reviewed.branch || (prData.data as { draft?: boolean }).draft)
+            return { skip: true, reason: 'implementation_head_changed' };
+        return { skip: false, prData, unprocessedComments: commentsToProcess, validatedComments: commentsToProcess, llm: context.llm };
+    }
     const botUsername = getBotUsername() || 'propr-dev[bot]';
     // Fetch ALL comments with pagination to handle PRs with 100+ comments
     const allCommentsForValidation = await fetchAllComments(octokit, repoOwner, repoName, pullRequestNumber);
@@ -307,7 +316,10 @@ async function executeProcessing(params: ExecuteProcessingParams): Promise<JobRe
     const { pullRequestNumber, repoOwner, repoName, correlationId, correlatedLogger } = context;
 
     state.octokit = await withRetry(() => getAuthenticatedOctokit(), { ...retryConfigs.githubApi, correlationId }, 'get_authenticated_octokit');
-    const validation = await validatePRAndComments(state.octokit, { ...context, llm });
+    const reviewed = job.data.reviewedCoder && await verifyReviewedCoder(job.data);
+    const validation: ValidationResult = reviewed
+        ? { skip: false, prData: { data: reviewed.pr }, llm, unprocessedComments: [] }
+        : await validatePRAndComments(state.octokit, { ...context, llm });
     if (validation.skip) return handleSkippedPRValidation(params, validation.reason);
 
     const { prData, unprocessedComments: validUnprocessed, llm: resolvedLlm } = validation;
@@ -343,7 +355,7 @@ async function executeProcessing(params: ExecuteProcessingParams): Promise<JobRe
         const repositoryWorkflow = await applyWorkflowCostCap(job.data.repositoryWorkflowDeferrals ? await reconcileRepositoryWorkflowAdmission(state.repositoryWorkflow = await policy.admitted(job)) : policy.workflow);
         const publication = state.publication ??= new PullRequestPublication(octokit, context, prData!.data);
         const { combinedCommentBody, combinedBodyHtml, commentAuthors } = buildCombinedComment(state.unprocessedComments);
-        state.authorsText = commentAuthors.map(formatGitHubActor).join(', ');
+        state.authorsText = reviewed ? 'the reviewed issue dispatch' : commentAuthors.map(formatGitHubActor).join(', ');
 
         const commentsByTime = allComments
             .filter(comment => !comment.body || !isReviewComment(comment.body))
@@ -449,7 +461,7 @@ async function executeProcessing(params: ExecuteProcessingParams): Promise<JobRe
             repoOwner, repoName, pullRequestNumber, head: prData!.data.head, linkedIssues: linkedIssueResult.issueBodies, github: octokit as unknown as IssueBodyGitHub, logger: correlatedLogger,
         });
         const visualPreviewSettings = refineWorkflowPreviews(await loadRepositoryVisualPreviewSettings(`${repoOwner}/${repoName}`), repositoryWorkflow);
-        const prompt = [publication.status, buildPrompt({ pullRequestNumber, combinedCommentBody: localizedCombinedCommentBody, commentHistory, originalTaskSpec: localizedOriginalTaskSpec, worktreeInfo: state.worktreeInfo, repoOwner, repoName, commentCount: state.unprocessedComments.length, commandMode: job.data.commandMode || 'default', instructionFix, instructionReport: instructionReportPrompt(instructions), reviewCommentsSection, scopeDecisionsSection, scopeExclusionsSection, visualPreviewSettings }), repositoryWorkflowPrompt(repositoryWorkflow)].filter(Boolean).join('\n\n');
+        const prompt = reviewed ? [reviewed.prompt, repositoryWorkflowPrompt(repositoryWorkflow)].filter(Boolean).join('\n\n') : [publication.status, buildPrompt({ pullRequestNumber, combinedCommentBody: localizedCombinedCommentBody, commentHistory, originalTaskSpec: localizedOriginalTaskSpec, worktreeInfo: state.worktreeInfo, repoOwner, repoName, commentCount: state.unprocessedComments.length, commandMode: job.data.commandMode || 'default', instructionFix, instructionReport: instructionReportPrompt(instructions), reviewCommentsSection, scopeDecisionsSection, scopeExclusionsSection, visualPreviewSettings }), repositoryWorkflowPrompt(repositoryWorkflow)].filter(Boolean).join('\n\n');
 
         const { worktreePath, branchName } = state.worktreeInfo;
         // An allowed `needsWrite` plugin command's single-use write grant is consumed by this run only.
@@ -460,6 +472,12 @@ async function executeProcessing(params: ExecuteProcessingParams): Promise<JobRe
             reasoningLevel: job.data.reasoningLevel, repositoryWorkflow, applyRepositoryWorkflow: true, expectedRuntime: agentRuntime,
             // Bind the launched container's immutable identity to the handoff, so
             // recovery never trusts a different container's evidence for this task.
+            beforeLaunch: reviewed ? async () => {
+                const localHead = (await createHooklessGit(worktreePath).revparse(['HEAD'])).trim();
+                if (localHead !== reviewed.state.commit || publication.continuation) throw new Error('Reviewed coder worktree changed');
+                await verifyReviewedCoder(job.data);
+                if ((await stateManager.getTaskState(taskId))?.state === TaskStates.CANCELLED || await redisClient.get(lockKey) !== lockToken) throw new Error('Reviewed coder lost its PR lease or was cancelled');
+            } : undefined,
             onContainerInfo: containerId => markExecutionHandoffContainer(state, containerId),
             // Read library items only (follow-ups carry no write authorization, except
             // the explicit single-use grant of an allowed `needsWrite` plugin command);
@@ -468,7 +486,9 @@ async function executeProcessing(params: ExecuteProcessingParams): Promise<JobRe
             extensions: taskRunExtensionRequest({ kind: 'pull_request', repository: `${repoOwner}/${repoName}`, labels: prData!.data.labels, base: commandExtensionBase }),
         }));
         state.claudeResult = claudeResult;
-        await markExecutionHandoffAgentExited(state, claudeResult.success === true, claudeResult.success === true ? noChangeAnalysisSummary(claudeResult) : null);
+        const completed = claudeResult.success === true && !(reviewed && workflowReportsBlockers(repositoryWorkflow)
+            && (await import('@propr/core')).detectBlockerReport(claudeResult, true));
+        await markExecutionHandoffAgentExited(state, completed, completed ? noChangeAnalysisSummary(claudeResult) : null);
 
         // The run's spend is recorded whatever happens next; the failure handler's
         // record of the same result is a no-op (one execution id, one row).
@@ -558,6 +578,10 @@ async function runReviewCommandMode(
 }
 
 async function processAdmittedPRCommentJob(job: Job<CommentJobData>): Promise<JobResult> {
+    if (!job.data.reviewedCoder) {
+        const state = await reviewedPlanForPr(job.data.repoOwner + '/' + job.data.repoName, job.data.pullRequestNumber);
+        if (state && state.stage !== 'code-review') return { status: 'skipped', reason: 'plan_under_review' };
+    }
     const context = await initializePRJobContext(job);
     return processInitializedPRCommentJob(job, context);
 }

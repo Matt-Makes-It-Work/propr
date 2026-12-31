@@ -250,7 +250,12 @@ export async function processDurableIssueDispatch(
                     if (!await ledger.ownsJob(owner)) throw lostClaim();
                     return withdrawal === null;
                 };
-                if (!await prepareIntakeDispatch(scoped, current)) {
+                const prepared = await prepareIntakeDispatch(scoped, current);
+                if (prepared === 'coder-queued') {
+                    if (!await finish('completed', 'coder_queued')) throw lostClaim();
+                    return { status: 'dispatched' };
+                }
+                if (!prepared) {
                     canRetryAdmission = false;
                     if (!await finish('failed', 'intake_not_ready')) throw lostClaim();
                     return { status: 'skipped', reason: 'intake_not_ready' };
