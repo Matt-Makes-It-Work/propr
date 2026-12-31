@@ -18,13 +18,13 @@ test('transactional adoption preserves numbers, reuses exact ownership, and reje
   const input = { repository: 'test/repo', issueNumber: 10, userId: 'u', request: async (route: string, params: Record<string, unknown>) => {
     assert.ok(route.startsWith('GET '));
     const issue = (number: number) => ({ number, title: 'Issue ' + number, state: number === 1 ? 'closed' : 'open', body: '' });
-    if (route.endsWith('sub_issues')) return { data: params.issue_number === 10 ? numbers.map(issue) : [] };
+    if (route.endsWith('sub_issues')) return { data: [10, 20].includes(Number(params.issue_number)) ? numbers.map(issue) : [] };
     if (route.endsWith('blocked_by')) {
       if (!cycle && params.issue_number === 3) return { data: [1, 2].map(number => ({ number, repository: { full_name: 'test/repo' } })) };
       const blocker = params.issue_number === 2 && cycle ? 1 : params.issue_number === 1 ? 2 : null;
       return { data: blocker ? [{ id: blocker, number: blocker, repository: { full_name: 'test/repo' } }] : [] };
     }
-    return { data: issue(10) };
+    return { data: issue(Number(params.issue_number)) };
   } };
   const run = () => conn.transaction(trx => importGitHubEpic({ ...input, trx }));
   await assert.rejects(conn.transaction(trx => importGitHubEpic({ ...input, trx, maxIssues: 2 })), /issue limit/);
@@ -47,6 +47,8 @@ test('transactional adoption preserves numbers, reuses exact ownership, and reje
   assert.deepEqual(await writes(), before);
   await assert.rejects(conn.transaction(trx => importGitHubEpic({ ...input, userId: 'another owner',
     repository: 'TEST/REPO', trx })), ImportOwnershipConflictError);
+  await assert.rejects(conn.transaction(trx => importGitHubEpic({ ...input, issueNumber: 20, trx })), ImportOwnershipConflictError);
+  assert.deepEqual(await writes(), before);
   numbers = [2, 4];
   await assert.rejects(run(), (e: unknown) => e instanceof ImportOwnershipConflictError && e.overlaps[0].issueNumber === 2);
   numbers = [];

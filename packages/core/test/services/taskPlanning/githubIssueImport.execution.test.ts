@@ -28,9 +28,9 @@ beforeEach(async () => {
   starts.length = 0;
   for (const table of ['epic_execution_queue_issues','epic_execution_queues','plan_issues','task_drafts']) await database(table).delete();
 });
-async function adopt(reason: string, options: { external?: boolean | 'closed'; fallback?: boolean; unreadable?: boolean; lone?: boolean } = {}) {
+async function adopt(reason: string, options: { allClosed?: boolean; external?: boolean | 'closed'; fallback?: boolean; unreadable?: boolean; lone?: boolean } = {}) {
   const issue = (number: number) => ({ id: number, number, title: 'Issue ' + number,
-    body: '## Acceptance criteria\n- [ ] Works', state: number === 1 && reason !== 'open' ? 'closed' : 'open', state_reason: reason });
+    body: '## Acceptance criteria\n- [ ] Works', state: (number === 1 || (options.allClosed && number === 2)) && reason !== 'open' ? 'closed' : 'open', state_reason: reason });
   const request = async (route: string, params: Record<string, unknown>) => {
     if (options.fallback && route.endsWith('sub_issues')) throw Object.assign(Error('unavailable'), { status: 404 });
     if (route.endsWith('sub_issues')) return { data: !options.lone && params.issue_number === 10 ? [issue(1),issue(2)] : [] };
@@ -125,6 +125,16 @@ test('a childless imported issue runs with a separate tracking issue', async () 
   await createEpicExecutionQueue({ draftId, repository: 'a/r', issues: [10] }, deps);
   await startEpicQueueHead(draftId, deps);
   assert.deepEqual(starts, [10]);
+});
+
+test('an all-skipped imported epic stays executed and cannot land', async () => {
+  const { draftId } = await adopt('not_planned', { allClosed: true });
+  const { checkAndUpdateDraftStatus } = await import('../../../src/services/taskPlanning/draftStatus.js');
+  const { recordNonEpicPlanLanding } = await import('../../../src/services/taskPlanning/planLanding.js');
+  await checkAndUpdateDraftStatus(draftId);
+  assert.equal((await recordNonEpicPlanLanding(draftId)).recorded, false);
+  assert.deepEqual(await database('task_drafts').where({ draft_id: draftId }).first('status', 'landed_at'),
+    { status: 'executed', landed_at: null });
 });
 
 test('an imported plan starts with outstanding work and lands when that work merges', async () => {

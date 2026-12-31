@@ -71,7 +71,7 @@ export async function checkImportOwnership(conn: Knex, { repository, userId, ana
     if (draft && Number(count?.n) === numbers.length) {
       try {
         const context = typeof draft.context_config === 'string' ? JSON.parse(draft.context_config) : draft.context_config;
-        if (context?.githubImport?.rootIssueNumber && context.dependencyLinks?.source === 'github_import') return draftId;
+        if (context?.githubImport?.rootIssueNumber === analysis.rootIssueNumber && context.dependencyLinks?.source === 'github_import') return draftId;
       } catch {
         // Invalid legacy context cannot establish import ownership.
       }
