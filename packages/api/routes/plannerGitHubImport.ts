@@ -1,12 +1,14 @@
+import { createInitiativeRoutes } from './plannerInitiatives.js';
 import type { Request, Response } from 'express';
 import type { Knex } from 'knex';
-import { analyzeHierarchyImport, getAuthenticatedOctokit, IdempotencyConflictError, IMPORT_HIERARCHY_LIMITS, ImportOwnershipConflictError, assertSafeRef, IssueHierarchyTooLargeError, loadMonitoredReposRaw, persistImportedPlan, readGitHubIssueHierarchy, withImportReceipt } from '@propr/core';
+import { ImportDependencyCycleError, importGitHubInitiative, analyzeHierarchyImport, getAuthenticatedOctokit, IdempotencyConflictError, IMPORT_HIERARCHY_LIMITS, ImportOwnershipConflictError, assertSafeRef, IssueHierarchyTooLargeError, loadMonitoredReposRaw, persistImportedPlan, readGitHubIssueHierarchy, readVerifiedRepositoryDefaultBranch, withImportReceipt } from '@propr/core';
 import { GitHubMetadataAuthorizationError, resolveGitHubMetadataToken, verifyGitHubRepositoryAccess } from '../githubMetadataAuth.js';
 
 import { importBody, previewQuery } from '../openapi/plannerGitHubImport.js';
 
 export function createGitHubImportRoutes(deps: {
   db: Knex;
+  implementIssue?: import('../mcp/adapter.js').WorkflowHandler;
   configuredRepositories?: () => Promise<string[]>;
   verifyAccess?: (req: Request, repository: string) => Promise<void>;
   octokit?: typeof getAuthenticatedOctokit;
@@ -49,7 +51,10 @@ export function createGitHubImportRoutes(deps: {
           const hierarchy = await readGitHubIssueHierarchy({ ...IMPORT_HIERARCHY_LIMITS, ...input, repository, request: (route, params) => client.request(route, params) });
           const analysis = analyzeHierarchyImport(hierarchy.root, repository, input);
           analysis.warnings = [...hierarchy.warnings, ...analysis.warnings.filter(w => !hierarchy.warnings.some(h => h.code === w.code && h.issueNumber === w.issueNumber))];
-          return { ...hierarchy, ...analysis.classification, analysis };
+          const [owner, repo] = repository.split('/');
+          const targetBranch = !preview && analysis.importable && input.mode === 'initiative'
+            ? await readVerifiedRepositoryDefaultBranch(client, { owner, repo }) : undefined;
+          return { ...hierarchy, ...analysis.classification, analysis, targetBranch };
         } catch (error) {
           if (error instanceof IssueHierarchyTooLargeError) throw error;
           if ((error as {status?: number}).status === 404 || (error as Error).message === 'The root must be a GitHub issue') throw Object.assign(new Error('Issue not found.'), {status:404});
@@ -59,8 +64,13 @@ export function createGitHubImportRoutes(deps: {
       try {
         if (preview) return res.json(await read());
         const key = req.get('Idempotency-Key');
-        const run = async (trx: Knex.Transaction, { root, analysis }: Awaited<ReturnType<typeof read>>) => {
-          const error = analysis.errors[0] ?? (analysis.mode === 'initiative' ? { code: 'IMPORT_REQUIRES_INITIATIVE_MODE', message: 'Initiative import is unavailable.' } : null);
+        const run = async (trx: Knex.Transaction, { root, analysis, targetBranch }: Awaited<ReturnType<typeof read>>) => {
+          if (input.mode === 'initiative') {
+            if (!targetBranch && analysis.importable) throw Object.assign(new Error('Could not resolve the repository default branch.'), { status: 502 });
+            const initiative = await importGitHubInitiative(trx, root, { ...input, repository, userId, targetBranch: targetBranch ?? '' });
+            return { ...initiative, warnings: analysis.warnings };
+          }
+          const error = analysis.errors[0] ?? (analysis.mode === 'initiative' ? { code: 'IMPORT_REQUIRES_INITIATIVE_MODE', message: 'Import this hierarchy with initiative mode.' } : null);
           if (error) throw Object.assign(new Error(error.message), { rejection: error, analysis });
           const result = await persistImportedPlan(trx, { repository, userId, baseBranch: input.baseBranch, analysis: analysis.groups[0] });
           return { ...result, rootIssue: root.number, items: analysis.groups[0].items, warnings: analysis.warnings };
@@ -69,6 +79,8 @@ export function createGitHubImportRoutes(deps: {
           : read().then(snapshot => deps.db.transaction(trx => run(trx, snapshot))));
         return res.status(result.reused ? 200 : 201).json(result);
       } catch (error) {
+        if (error instanceof Error && 'code' in error && 'status' in error && [400,409].includes(Number(error.status))) return fail(Number(error.status), String(error.code), error.message, 'details' in error ? error.details : undefined);
+        if (error instanceof ImportDependencyCycleError) return fail(409, error.code, error.message, { level: error.level, issueNumbers: error.issueNumbers, analysis: 'analysis' in error ? error.analysis : undefined });
         if (error instanceof ImportOwnershipConflictError) return fail(409, error.code, error.message, { conflicts: error.overlaps });
         if (error instanceof IdempotencyConflictError) return fail(409, error.code, error.message);
         if (error instanceof IssueHierarchyTooLargeError) return fail(422, error.code, error.message);
@@ -80,5 +92,5 @@ export function createGitHubImportRoutes(deps: {
       }
     };
   }
-  return { preview: handler(true), importIssues: handler(false) };
+  return { ...createInitiativeRoutes(deps.db, deps.implementIssue), preview: handler(true), importIssues: handler(false) };
 }

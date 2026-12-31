@@ -140,6 +140,7 @@ describe('OpenAPI spec generated from the route registry', () => {
     assert.equal(deleteTask['x-propr-query-type'], 'DeleteTaskQuery');
     assert.equal(legacy['x-propr-query-type'], 'DeleteTaskQuery');
     const types = renderClientTypes(document);
+    assert.match(types, /export type InitiativeList = \{[^}]+\}\[\];/);
     assert.equal(types.match(/export interface DeleteTaskQuery\b/g)?.length, 1);
     assert.doesNotMatch(types, /DeleteTaskLegacyPathQuery/);
     for (const operation of specOperations.values()) {

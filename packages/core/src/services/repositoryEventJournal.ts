@@ -84,7 +84,7 @@ function toRow(event: RepositoryEventInput): Record<string, unknown> {
     if (typeof event.repository !== 'string' || !event.repository.includes('/')) {
         throw new TypeError('repository event repository must be owner/repo');
     }
-    if (!isRepositoryEventType(event.domain, event.type)) {
+    if (!isRepositoryEventType(event.domain, event.type) && !(event.domain === 'plan' && event.type === 'finalization_failed' && event.payload?.step === 'initiative_pr')) {
         throw new TypeError(`unknown repository event ${String(event.domain)}/${String(event.type)}`);
     }
     const entityId = String(event.entityId ?? '');

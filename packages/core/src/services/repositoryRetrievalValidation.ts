@@ -135,3 +135,15 @@ export function buildPagination(offset: number, limit: number, total: number): R
   const next = offset + limit;
   return { offset, limit, totalMatches: total, nextOffset: next < total ? next : null };
 }
+
+export function isSafeBranchName(value: string): boolean {
+  return !/[\s~^:?*[\\]/.test(value) &&
+    !hasControlCharacter(value) &&
+    !value.startsWith('/') &&
+    !value.endsWith('/') &&
+    !value.endsWith('.') &&
+    !value.includes('..') &&
+    !value.includes('//') &&
+    !value.includes('@{') &&
+    !value.split('/').some(segment => segment.endsWith('.lock'));
+}

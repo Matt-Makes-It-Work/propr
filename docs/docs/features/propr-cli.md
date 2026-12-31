@@ -696,3 +696,7 @@ The CLI package also exports its modules for programmatic use from Node.js — s
 
 - [Issue To Pull Request Walkthrough](/docs/tutorials/end-to-end-workflow)
 - [API reference](/docs/operations/api-reference)
+
+Use `propr plan import-issues owner/repo#100 --initiative` to import an initiative. Add `--children-are-epics` to interpret untyped children as epics or `--integration-branch <name>` to choose the shared branch. Use `--preview` to inspect the grouping before import.
+
+Use `propr plan initiative list` or `propr plan initiative get <id>` to inspect imported initiatives. Run `propr plan initiative start <id> --settings '<json>'` with your plan execution settings. Use `--acknowledge-preflight` to retry a preflight refusal. Use `propr plan initiative abandon <id>` to retire an unstarted import.

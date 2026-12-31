@@ -1,23 +1,6 @@
+import { isSafeBranchName } from '@propr/core';
+
 type ValidationResult<T> = { ok: true; value: T } | { ok: false; error: string };
-
-function hasControlCharacter(value: string): boolean {
-  return [...value].some(char => {
-    const code = char.charCodeAt(0);
-    return code < 32 || code === 127;
-  });
-}
-
-function isSafeBranchName(value: string): boolean {
-  return !/[\s~^:?*[\\]/.test(value) &&
-    !hasControlCharacter(value) &&
-    !value.startsWith('/') &&
-    !value.endsWith('/') &&
-    !value.endsWith('.') &&
-    !value.includes('..') &&
-    !value.includes('//') &&
-    !value.includes('@{') &&
-    !value.split('/').some(segment => segment.endsWith('.lock'));
-}
 
 export function normalizeOptionalBranchName(value: unknown, fieldName: string, repoName: string): ValidationResult<string | undefined> {
   if (value === undefined) return { ok: true, value: undefined };
