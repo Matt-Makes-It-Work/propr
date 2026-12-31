@@ -79,7 +79,7 @@ export const EpicQueueActionError = component('EpicQueueActionError', z.object({
 }), 'A refused queue action.');
 
 const PREFLIGHT_CODES = ['ISSUE_COUNT_EXCEEDED', 'MISSING_ACCEPTANCE_CRITERIA', 'UNMET_DEPENDENCY', 'DEPENDENCY_CYCLE',
-  'SHORT_ISSUE_BODY', 'GRAPH_WITHOUT_DEPENDENCIES', 'NO_SPEND_CEILING'] as const;
+  'DEPENDENCIES_UNVERIFIED', 'SHORT_ISSUE_BODY', 'GRAPH_WITHOUT_DEPENDENCIES', 'NO_SPEND_CEILING'] as const;
 
 export const PlanPreflightFinding = component('PlanPreflightFinding', z.object({
   code: z.enum(PREFLIGHT_CODES),

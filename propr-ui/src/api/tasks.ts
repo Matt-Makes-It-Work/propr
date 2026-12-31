@@ -34,6 +34,7 @@ export type PlanIssueStatus =
   | 'in_refinement'
   | 'refinement_processing'
   | 'merged'
+  | 'skipped'
   | 'closed'
   | null;
 

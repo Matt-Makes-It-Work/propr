@@ -1,3 +1,4 @@
+import { PUBLISHED_DRAFT_STATUS } from '../config/planIssueManager.js';
 import { loadEpicTrackingIssueEnabled } from '../config/configManagerEpicTrackingIssue.js';
 import { db } from '../db/connection.js';
 import { getAuthenticatedOctokit } from '../auth/githubAuth.js';
@@ -334,7 +335,7 @@ export async function executeDraft(draftId: string, userId: string, correlationI
     await trx('task_drafts')
       .where({ draft_id: draftId })
       .update({
-        status: pending ? 'failed' : 'executed',
+        status: pending ? 'failed' : PUBLISHED_DRAFT_STATUS,
         plan_json: JSON.stringify(planJson),
         context_config: JSON.stringify(updatedConfig),
         updated_at: trx.fn.now()

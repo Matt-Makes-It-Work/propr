@@ -1,3 +1,4 @@
+import type { createGitHubImportRoutes } from './routes/plannerGitHubImport.js';
 import type { createAgentExecutionCapabilityRoutes } from './routes/agentExecutionCapabilityRoutes.js';
 import type { Express, RequestHandler } from 'express';
 import type * as routes from './routes/index.js';
@@ -50,6 +51,7 @@ interface OperationalRouteDeps extends IntegrationSignalRouteDeps {
   llmLogsRoutes: ReturnType<typeof routes.createLlmLogsRoutes>;
   llmMetricsRoutes: ReturnType<typeof routes.createLLMMetricsRoutes>;
   notificationRoutes: ReturnType<typeof routes.createNotificationRoutes>;
+  githubImportRoutes: ReturnType<typeof createGitHubImportRoutes>;
   plannerRoutes: ReturnType<typeof routes.createPlannerRoutes>;
   previewMediaRoutes: ReturnType<typeof createPreviewMediaRoutes>;
   queueRoutes: ReturnType<typeof routes.createQueueRoutes>;
@@ -189,6 +191,7 @@ export function createOperationalRouteEntries(deps: OperationalRouteDeps): Route
     llmLogsRoutes,
     llmMetricsRoutes,
     notificationRoutes,
+    githubImportRoutes,
     plannerRoutes,
     previewMediaRoutes,
     queueRoutes,
@@ -322,6 +325,8 @@ export function createOperationalRouteEntries(deps: OperationalRouteDeps): Route
     ['get', '/api/github/repos/:owner/:repo/workflows', githubRoutes.getWorkflows],
     ['get', '/api/planner/drafts', plannerRoutes.listDrafts],
     ['get', '/api/planner/drafts/repositories', plannerRoutes.listRepositories],
+    ['get', '/api/planner/github-issues/hierarchy', githubImportRoutes.preview],
+    ['post', '/api/planner/drafts/import-github', githubImportRoutes.importIssues],
     ['post', '/api/planner/drafts', plannerRoutes.createDraft],
     ['get', '/api/planner/drafts/:id', plannerRoutes.getDraft],
     ['put', '/api/planner/drafts/:id', plannerRoutes.updateDraft],

@@ -59,6 +59,7 @@ export { enableConfigReadCache, invalidateConfigReadCache } from './config/confi
 export { recordPlanIssueDependencies } from './config/planIssueDependencies.js';
 export * from './services/planDependencyLinks.js';
 export {
+    PLANNER_DRAFTS_TABLE, PLANNER_DRAFT_OWNER_COLUMN, PUBLISHED_DRAFT_STATUS, type ImportDisposition,
     createPlanIssue,
     getPlanIssuesByDraft,
     getPlanIssuesByDraftPaginated,
@@ -956,3 +957,8 @@ export { sweepCleanBranchUpdates } from './webhook/cleanBranchUpdate.js';
 export * from './services/syntheticReviewerPool.js';
 
 export { updateUltrafixHandoffLabel } from './services/ultrafixHandoffLabel.js';
+export * from './services/taskPlanning/githubIssueHierarchy.js';
+export * from './services/taskPlanning/githubIssueImport.js';
+export { assertSafeRef } from './services/repositoryRetrievalValidation.js';
+export * from './services/taskPlanning/githubIssueImportAnalysis.js';
+export * from './services/taskPlanning/importReceipts.js';

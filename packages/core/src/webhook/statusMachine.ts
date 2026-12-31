@@ -15,7 +15,7 @@ export { PlanIssueStatus };
  * Terminal statuses that cannot be transitioned from.
  * Once an issue reaches one of these statuses, it is considered complete.
  */
-export const TERMINAL_STATUSES: readonly PlanIssueStatus[] = [PlanIssueStatus.MERGED, PlanIssueStatus.CLOSED] as const;
+export const TERMINAL_STATUSES: readonly PlanIssueStatus[] = [PlanIssueStatus.MERGED, PlanIssueStatus.CLOSED, PlanIssueStatus.SKIPPED] as const;
 
 /**
  * Determines the new status for a plan issue based on a PR event.
@@ -47,7 +47,7 @@ export function determinePRStatusUpdate(
 ): PlanIssueStatus | null {
     // Never downgrade from terminal statuses - prevents race conditions where
     // delayed PR events (e.g., 'opened') run after the PR is already merged
-    if (currentStatus === PlanIssueStatus.MERGED || currentStatus === PlanIssueStatus.CLOSED) {
+    if (isTerminalStatus(currentStatus)) {
         return null;
     }
 
@@ -70,7 +70,7 @@ export function determinePRStatusUpdate(
  * @returns true if the status is terminal, false otherwise
  */
 export function isTerminalStatus(status: PlanIssueStatus): boolean {
-    return status === PlanIssueStatus.MERGED || status === PlanIssueStatus.CLOSED;
+    return TERMINAL_STATUSES.includes(status);
 }
 
 /**

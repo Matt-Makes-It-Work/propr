@@ -67,7 +67,8 @@ export async function refreshSettledDispatchPlans(database: Knex, now = Date.now
                     const statuses: string[] = await trx('plan_issues').where({ draft_id: receipt.draft_id }).pluck('status');
                     const activePr = statuses.some(status => ['under_review', 'in_refinement', 'refinement_processing'].includes(status));
                     if (statuses.length) {
-                        if (statuses.every(status => status === 'merged') ? draft.status !== 'merged' : activePr
+                        const merged = statuses.includes('merged') && statuses.every(status => status === 'merged' || status === 'skipped');
+                        if (merged ? draft.status !== 'merged' : activePr
                             ? draft.status !== 'pr_created' : ['merged', 'pr_created'].includes(draft.status)) return 0;
                     }
                 }

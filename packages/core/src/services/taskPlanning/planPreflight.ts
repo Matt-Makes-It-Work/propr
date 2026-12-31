@@ -10,7 +10,7 @@ import { extractAcceptanceCriteria } from '@propr/shared';
 export type PlanPreflightLevel = 'error' | 'warning';
 
 export const PLAN_PREFLIGHT_ERROR_CODES = ['ISSUE_COUNT_EXCEEDED', 'MISSING_ACCEPTANCE_CRITERIA', 'UNMET_DEPENDENCY', 'DEPENDENCY_CYCLE'] as const;
-export const PLAN_PREFLIGHT_WARNING_CODES = ['SHORT_ISSUE_BODY', 'GRAPH_WITHOUT_DEPENDENCIES', 'NO_SPEND_CEILING'] as const;
+export const PLAN_PREFLIGHT_WARNING_CODES = ['DEPENDENCIES_UNVERIFIED', 'SHORT_ISSUE_BODY', 'GRAPH_WITHOUT_DEPENDENCIES', 'NO_SPEND_CEILING'] as const;
 export type PlanPreflightCode = (typeof PLAN_PREFLIGHT_ERROR_CODES)[number] | (typeof PLAN_PREFLIGHT_WARNING_CODES)[number];
 
 export interface PlanPreflightFinding {
@@ -41,6 +41,8 @@ export interface PlanPreflightItem {
 export interface PlanPreflightIssue {
   issueNumber: number;
   status: string;
+  disposition?: string | null;
+  dependencyReadComplete?: boolean | null;
   /** Prerequisite issue numbers (`plan_issues.depends_on_issues`). */
   dependsOn: readonly number[];
   /** Prerequisite plan item ids whose issue was never published. */
@@ -104,8 +106,8 @@ function bodyFindings(issueNumber: number, body: string): PlanPreflightFinding[]
   return findings;
 }
 
-function dependencyFindings(issue: PlanPreflightIssue, selected: ReadonlySet<number>, merged: ReadonlySet<number>): PlanPreflightFinding[] {
-  const missing = issue.dependsOn.filter(number => !selected.has(number) && !merged.has(number)).map(number => `#${number}`);
+function dependencyFindings(issue: PlanPreflightIssue, selected: ReadonlySet<number>, merged: ReadonlySet<number>, notPlanned: ReadonlySet<number>): PlanPreflightFinding[] {
+  const missing = issue.dependsOn.filter(number => !selected.has(number) && !merged.has(number) && !notPlanned.has(number)).map(number => `#${number}`);
   const unpublished = (issue.unpublishedDependsOn ?? []).map(id => `"${id}" (never published)`);
   const unmet = [...missing, ...unpublished];
   if (!unmet.length) return [];
@@ -139,12 +141,17 @@ export function runPlanPreflight(input: PlanPreflightInput): PlanPreflightResult
   const selected = new Set(input.selected);
   const issueByNumber = new Map(input.issues.map(issue => [issue.issueNumber, issue]));
   const bodyByNumber = new Map(input.items.map(item => [item.issueNumber, item.body ?? '']));
-  const merged = new Set(input.issues.filter(issue => issue.status === MERGED).map(issue => issue.issueNumber));
+  const merged = new Set(input.issues.filter(issue => issue.status === MERGED || issue.disposition === 'closed_completed').map(issue => issue.issueNumber));
+  const notPlanned = new Set(input.issues.filter(issue => issue.disposition === 'closed_not_planned').map(issue => issue.issueNumber));
   const selectedIssues = input.selected.map(number => issueByNumber.get(number) ?? { issueNumber: number, status: 'pending', dependsOn: [] });
   const findings = [
     ...countFinding(input.selected.length, input.settings.maxIssues),
     ...input.selected.flatMap(number => bodyFindings(number, bodyByNumber.get(number) ?? '')),
-    ...selectedIssues.flatMap(issue => dependencyFindings(issue, selected, merged)),
+    ...selectedIssues.flatMap(issue => dependencyFindings(issue, selected, merged, notPlanned)),
+    ...selectedIssues.flatMap(issue => issue.dependsOn.filter(n => issueByNumber.get(n)?.disposition === 'closed_not_planned')
+      .map(n => finding('UNMET_DEPENDENCY', issue.issueNumber, `#${n} was closed as not planned. Reopen it or skip it with satisfiesDependents.`))),
+    ...selectedIssues.filter(issue => issue.dependencyReadComplete === false)
+      .map(issue => finding('DEPENDENCIES_UNVERIFIED', issue.issueNumber, 'GitHub dependencies could not be verified during import.')),
     ...cycleFinding(input.dependencyCycle),
     ...graphFinding(input, selectedIssues),
     ...spendFinding(input.settings),

@@ -1,3 +1,4 @@
+import { PLANNER_DRAFTS_TABLE, PLANNER_DRAFT_OWNER_COLUMN } from '@propr/core';
 import type { Request, Response } from 'express';
 import type { FlatRequest } from '../requestTypes.js';
 import { Knex } from 'knex';
@@ -215,9 +216,9 @@ export function createPlannerRoutes(deps: PlannerRoutesDeps) {
     try {
       const draftId = crypto.randomUUID();
       const name = mode === 'import' ? 'Imported plan' : prompt || 'Untitled Plan';
-      await db!('task_drafts')
+      await db!(PLANNER_DRAFTS_TABLE)
         .insert({
-          draft_id: draftId, user_id: req.user!.id, repository, initial_prompt: prompt, name,
+          draft_id: draftId, [PLANNER_DRAFT_OWNER_COLUMN]: req.user!.id, repository, initial_prompt: prompt, name,
           ...(mode !== undefined && { context_config: JSON.stringify({ mode }) }),
         });
 

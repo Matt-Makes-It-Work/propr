@@ -1,3 +1,4 @@
+import type { Knex } from 'knex';
 import { getEventPublisher } from '../utils/eventPublisher.js';
 import { db } from '../db/connection.js';
 import logger from '../utils/logger.js';
@@ -19,6 +20,18 @@ async function checkAndUpdateDraftStatus(draftId: string): Promise<void> {
  * - MERGED: PR has been merged
  * - CLOSED: Issue/PR closed without merge
  */
+export const PUBLISHED_DRAFT_STATUS = 'executed';
+export const PLANNER_DRAFTS_TABLE = 'task_drafts';
+export const PLANNER_DRAFT_OWNER_COLUMN = 'user_id';
+export type ImportDisposition = 'open' | 'closed_completed' | 'closed_not_planned';
+
+interface ImportColumns {
+    import_disposition?: ImportDisposition | null;
+    skip_reason?: 'closed_before_import' | null;
+    external_blockers?: string | null;
+    dependency_read_complete?: boolean | null;
+}
+
 export enum PlanIssueStatus {
     PENDING = 'pending',
     PROCESSING = 'processing',
@@ -26,13 +39,14 @@ export enum PlanIssueStatus {
     IN_REFINEMENT = 'in_refinement',
     REFINEMENT_PROCESSING = 'refinement_processing',
     MERGED = 'merged',
+    SKIPPED = 'skipped',
     CLOSED = 'closed'
 }
 
 /**
  * Represents a plan issue record in the database.
  */
-export interface PlanIssue {
+export interface PlanIssue extends ImportColumns {
     id: number;
     issue_dispatch_id?: string | null;
     draft_id: string;
@@ -54,7 +68,8 @@ export interface PlanIssue {
 /**
  * Input for creating a new plan issue.
  */
-export interface CreatePlanIssueInput {
+export interface CreatePlanIssueInput extends ImportColumns {
+    status?: PlanIssueStatus;
     draft_id: string;
     repository: string;
     issue_number: number;
@@ -103,30 +118,28 @@ export interface PaginatedPlanIssuesResult {
 /**
  * Creates a new plan issue record.
  */
-export async function createPlanIssue(input: CreatePlanIssueInput): Promise<PlanIssue> {
+export async function createPlanIssue(input: CreatePlanIssueInput, conn: Knex = db): Promise<PlanIssue> {
     try {
         const selection = await resolvePlanIssueDefaultSelection({
             agent_alias: input.agent_alias ?? null,
             model_name: input.model_name ?? null
         });
 
-        const [id] = await db('plan_issues').insert({
-            draft_id: input.draft_id,
-            repository: input.repository,
-            issue_number: input.issue_number,
+        const [id] = await conn('plan_issues').insert({
+            ...input,
             agent_alias: selection.agent_alias,
             model_name: selection.model_name,
             run_ultrafix: input.run_ultrafix ?? null,
             ultrafix_goal: input.ultrafix_goal ?? null,
             ultrafix_max_cycles: input.ultrafix_max_cycles ?? null,
-            status: PlanIssueStatus.PENDING,
+            status: input.status ?? PlanIssueStatus.PENDING,
             followup_count: 0,
-            created_at: db.fn.now(),
-            updated_at: db.fn.now()
+            created_at: conn.fn.now(),
+            updated_at: conn.fn.now()
         });
 
-        const planIssue = await db('plan_issues').where({ id }).first();
-        await getEventPublisher().publishActivity({ domain: 'plan', entityId: String(id), repository: input.repository, change: 'created' });
+        const planIssue = await conn('plan_issues').where({ id }).first();
+        if (!conn.isTransaction) await getEventPublisher().publishActivity({ domain: 'plan', entityId: String(id), repository: input.repository, change: 'created' });
         logger.info({ planIssue }, 'Created plan issue');
         return planIssue;
     } catch (error) {

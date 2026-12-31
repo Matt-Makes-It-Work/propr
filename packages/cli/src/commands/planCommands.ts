@@ -1,3 +1,4 @@
+import { registerImportIssues } from './plan/importIssues.js';
 /**
  * Plan Management Commands
  *
@@ -278,6 +279,8 @@ Examples:
   $ propr plan delete abc123                 # Delete a plan
   $ propr plan abort abc123                  # Abort generation
 `);
+
+  registerImportIssues(plan);
 
   // plan list
   plan

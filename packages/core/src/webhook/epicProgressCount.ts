@@ -85,7 +85,7 @@ export function computeEpicMergeProgress(
         if (counted.has(issue.issue_number)) continue;
         counted.add(issue.issue_number);
         const issueMerged = mergedIssues.has(issue.issue_number);
-        if (!issueMerged && issue.status === PlanIssueStatus.CLOSED) {
+        if (issue.status === PlanIssueStatus.SKIPPED || (!issueMerged && issue.status === PlanIssueStatus.CLOSED)) {
             excluded++;
             continue;
         }
