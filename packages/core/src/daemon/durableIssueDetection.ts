@@ -1,3 +1,4 @@
+import { issuePlanningStrategy } from './issuePlanningStrategy.js';
 import type { Logger } from 'pino';
 import type { Knex } from 'knex';
 import type { Redis } from 'ioredis';
@@ -132,7 +133,7 @@ export async function admitDurableDetectedIssue(
             source: { kind: 'label', timelineEvent },
             data: {
                 ...data, ...issueUpdateJobFields(issue, Date.now()), userId: actor.userId, durableTriggerEventId: timelineEvent,
-                ...(!submission && !plan?.occurrence && { intakePlanning: { issue: { ...issue, triggeredBy: actor.login, triggeredById: actor.userId, renewedTrigger: trigger }, triggers } }),
+                ...(!submission && !plan?.occurrence && { intakePlanning: { strategy: issuePlanningStrategy(current.labels), issue: { ...issue, triggeredBy: actor.login, triggeredById: actor.userId, renewedTrigger: trigger }, triggers } }),
                 durableTriggerExclusions: exclusions,
                 durableRouteLabels: current.labels.filter(label => !markers.includes(label)),
                 ...(markers.length ? { durableLabels: { add: [], remove: markers } } : {}),

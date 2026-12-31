@@ -1,3 +1,4 @@
+import { issuePlanningStrategy } from './issuePlanningStrategy.js';
 import { Redis } from 'ioredis';
 import type { Logger } from 'pino';
 import type { PaginatedOctokitInstance } from '../auth/githubAuth.js';
@@ -204,7 +205,7 @@ async function processLegacyDetectedIssue(
         const timestamp = Date.now();
         const issueJob = {
             ...receipt,
-            ...(!pendingCommand && { intakePlanning: { issue: { ...issue, renewedTrigger: triggeringLabel }, triggers: primaryProcessingLabels } }),
+            ...(!pendingCommand && { intakePlanning: { strategy: issuePlanningStrategy(issue.labels), issue: { ...issue, renewedTrigger: triggeringLabel }, triggers: primaryProcessingLabels } }),
             legacyProcessingMarkers: primaryProcessingLabels.map(label => `${label}-processing`),
             repoOwner: issue.repoOwner,
             repoName: issue.repoName,

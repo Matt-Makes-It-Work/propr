@@ -138,6 +138,13 @@ async function resolveDefaultAgentForDispatcher(correlatedLogger: Logger): Promi
 export async function prepareIntakeDispatch(job: Job<IssueJobData>, isCurrent?: () => Promise<boolean>): Promise<boolean> {
     const request = job.data.intakePlanning;
     if (!request) return true;
+    if (request.strategy === 'reviewed-plan') {
+        throw new Error('Reviewed plan requires a planner and two peer reviews before implementation');
+    }
+    if (request.strategy === 'skip-plan') {
+        await job.updateData({ ...job.data, intakePlanning: undefined });
+        return true;
+    }
     const { planIssueIntake } = await import('@propr/core');
     const approved = await planIssueIntake(request.issue, request.triggers, undefined, isCurrent);
     if (!approved || (isCurrent && !await isCurrent())) return false;
