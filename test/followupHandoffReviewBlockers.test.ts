@@ -1,3 +1,5 @@
+import { createHooklessGit } from '../packages/core/src/git/hooklessGit.js';
+import { configureGitAuthentication } from '../packages/core/src/git/repoBranching.js';
 import assert from 'node:assert/strict';
 import { after, beforeEach, mock, test } from 'node:test';
 import knex from 'knex';
@@ -96,9 +98,8 @@ await mock.module('@propr/core', {
             git(worktreePath, 'commit', '-m', message);
             return { commitHash: git(worktreePath, 'rev-parse', 'HEAD') };
         },
-        createHooklessGit: (cwd: string) => ({
-            raw: async (args: string[]) => git(cwd, ...args),
-        }),
+        createHooklessGit,
+        configureGitAuthentication,
         releaseBranchFromSettledWorktree: async (_git: unknown, branchName: string, worktreePath: string) => {
             if (refuseBranchRelease) return false;
             if (git(worktreePath, 'status', '--porcelain', '--untracked-files=all') !== '') return false;
@@ -800,6 +801,89 @@ test('F20: unavailable remote evidence retains the committed handoff and pushes 
     assert.equal(retained?.status, HANDOFF_ACTIVE);
     assert.equal(retained?.phase, 'committed');
 });
+
+for (const mode of ['accepted', 'rejected', 'provider error', 'blank']) {
+    test(`retained recovery fetch with ${mode} credential`, async t => {
+        const h = await createHarness();
+        const base = originHead(h.fx);
+        const record = await seedHandoff(h, { binding: { headSha: base } });
+        await agentEdit(h.fx);
+        const localHead = commitInWorktree(h.fx);
+        const committed = await advanceFollowupHandoff({ database }, record, { phase: 'committed', commit_hash: localHead });
+        assert.ok(committed);
+
+        git(h.fx.dir, 'clone', '-b', BRANCH, h.fx.origin, 'writer');
+        const writer = path.join(h.fx.dir, 'writer');
+        git(writer, 'commit', '--allow-empty', '-m', 'external change');
+        git(writer, 'push', 'origin', BRANCH);
+        const remote = originHead(h.fx);
+        const tracking = () => git(h.fx.wt, 'rev-parse', `refs/remotes/origin/${BRANCH}`);
+        const config = () => [
+            git(h.fx.wt, 'remote', 'get-url', 'origin'),
+            git(h.fx.wt, 'config', '--show-origin', '--get-regexp', '^(remote|http|credential)\\.'),
+        ];
+        assert.equal(tracking(), base);
+        const before = config();
+        const token = 'private-fixture-token';
+        const encoded = Buffer.from(`x-access-token:${token}`).toString('base64');
+        const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+        const trace = path.join(h.fx.dir, 'calls');
+        await writeFile(trace, '');
+        await writeFile(path.join(h.fx.dir, 'git'), `#!/bin/sh
+for arg do
+    if [ "$arg" = fetch ]; then
+        if [ "$GIT_CONFIG_KEY_1" != 'http.https://github.com/.extraheader' ] || [ "$GIT_CONFIG_VALUE_1" != 'AUTHORIZATION: basic ${encoded}' ]; then
+            echo unauthorized >> '${trace}'
+            exit 1
+        fi
+        echo authenticated >> '${trace}'
+        ${mode === 'accepted' ? 'break' : 'echo "fatal: authentication rejected" >&2; exit 1'}
+    fi
+done
+if [ "$arg" != fetch ] && [ "$GIT_CONFIG_VALUE_1" = 'AUTHORIZATION: basic ${encoded}' ]; then echo leaked >> '${trace}'; fi
+exec '${realGit}' "$@"
+`, { mode: 0o755 });
+        const oldPath = process.env.PATH;
+        process.env.PATH = h.fx.dir + path.delimiter + oldPath;
+        t.after(() => { process.env.PATH = oldPath; });
+        const provider = mock.fn(async () => {
+            if (mode === 'provider error') throw new Error(token);
+            return mode === 'blank' ? '  ' : token;
+        });
+        h.gitOps.remoteBranchHead = createFollowupHandoffGitOps(provider).remoteBranchHead;
+        const diagnostics: unknown[] = [];
+        const capture = (...args: unknown[]) => diagnostics.push(args);
+        const summary = await recoverInterruptedFollowupHandoffs({
+            ...h.deps, log: { info: capture, warn: capture, error: capture, debug: capture },
+        });
+        assert.equal(provider.mock.callCount(), 1);
+        assert.equal(await fsPromises.readFile(trace, 'utf8'),
+            ['accepted', 'rejected'].includes(mode) ? 'authenticated\n' : '');
+        assert.deepEqual(config(), before);
+        assert.equal(tracking(), mode === 'accepted' ? remote : base);
+        assert.equal(h.counters.pushes, 0);
+        assert.equal(h.counters.released, 0);
+        const retained = await loadFollowupHandoff({ database }, KEY);
+        assert.ok(retained);
+        if (mode === 'accepted') {
+            assert.equal(retained.status_reason, 'head_advanced_externally');
+            assert.equal(summary.awaitingOperator, 1);
+        } else {
+            assert.equal(summary.errors, 1);
+            assert.equal(summary.published + summary.settled + summary.cleanupPending + summary.noChanges, 0);
+            assert.equal(h.octokit.comments.length, 0);
+            assert.equal(retained.status, HANDOFF_ACTIVE);
+            assert.equal(retained.phase, 'committed');
+            // Recovery adopts the lease before it reads publication evidence.
+            assert.deepEqual(retained, {
+                ...committed, generation: committed.generation + 1,
+                lock_token: retained.lock_token, updated_at: retained.updated_at,
+            });
+        }
+        const output = JSON.stringify([diagnostics, retained], (_, value) => value instanceof Error ? value.message : value);
+        assert.ok(!output.includes(token) && !output.includes(encoded));
+    });
+}
 
 test('F20: a gate that cannot verify the predecessor reschedules the successor instead of racing it', async () => {
     const h = await createHarness();

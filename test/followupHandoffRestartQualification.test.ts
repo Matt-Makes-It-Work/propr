@@ -1,3 +1,5 @@
+import { createHooklessGit } from '../packages/core/src/git/hooklessGit.js';
+import { configureGitAuthentication } from '../packages/core/src/git/repoBranching.js';
 import assert from 'node:assert/strict';
 import { after, mock, test } from 'node:test';
 import knex from 'knex';
@@ -61,7 +63,8 @@ await mock.module('@propr/core', {
             git(worktreePath, 'commit', '-m', message);
             return { commitHash: git(worktreePath, 'rev-parse', 'HEAD') };
         },
-        createHooklessGit: (cwd: string) => ({ raw: async (args: string[]) => git(cwd, ...args) }),
+        createHooklessGit,
+        configureGitAuthentication,
         releaseBranchFromSettledWorktree: async (_git: unknown, branchName: string, worktreePath: string) => {
             if (git(worktreePath, 'status', '--porcelain', '--untracked-files=all') !== '') return false;
             git(worktreePath, 'fetch', 'origin', `+refs/heads/${branchName}:refs/remotes/origin/${branchName}`);

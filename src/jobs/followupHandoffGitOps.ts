@@ -67,9 +67,14 @@ export interface FollowupHandoffGitOps {
     restoreMissingWorktree?(localRepoPath: string, worktreePath: string, branchName: string): Promise<boolean>;
 }
 
-async function fetchRemoteBranch(worktreePath: string, branchName: string): Promise<boolean> {
+async function fetchRemoteBranch(worktreePath: string, branchName: string, getToken: () => Promise<string>): Promise<boolean> {
     try {
-        await createHooklessGit(worktreePath).raw(['fetch', 'origin', `+refs/heads/${branchName}:refs/remotes/origin/${branchName}`]);
+        const token = await getToken();
+        if (!token?.trim()) return false;
+        const { configureGitAuthentication } = await import('@propr/core');
+        const git = createHooklessGit(worktreePath);
+        configureGitAuthentication(git, token);
+        await git.raw(['fetch', 'origin', `+refs/heads/${branchName}:refs/remotes/origin/${branchName}`]);
         return true;
     } catch {
         return false;
@@ -95,7 +100,7 @@ function porcelainPaths(status: string): string[] {
  * release refuses any dirty status, which would otherwise strand such a branch
  * behind a no-change or published recovery. Files and commits all stay.
  */
-async function releaseGeneratedOnlyWorktree(worktreePath: string, branchName: string): Promise<boolean> {
+async function releaseGeneratedOnlyWorktree(worktreePath: string, branchName: string, getToken: () => Promise<string>): Promise<boolean> {
     // Lazy import: test suites replace @propr/core with enumerated mocks.
     const { isGeneratedRuntimePath } = await import('@propr/core');
     // A deleted worktree holds nothing to inspect (simple-git throws on a missing directory).
@@ -105,7 +110,7 @@ async function releaseGeneratedOnlyWorktree(worktreePath: string, branchName: st
         if ((await worktreeGit.raw(['branch', '--show-current'])).trim() !== branchName) return false;
         const dirty = porcelainPaths(await worktreeGit.raw(['status', '--porcelain', '-z', '--untracked-files=all']));
         if (dirty.length === 0 || !dirty.every(file => isGeneratedRuntimePath(file))) return false;
-        if (!await fetchRemoteBranch(worktreePath, branchName)) return false;
+        if (!await fetchRemoteBranch(worktreePath, branchName, getToken)) return false;
         const unpushed = (await worktreeGit.raw(['rev-list', '--count', 'HEAD', '--not', `refs/remotes/origin/${branchName}`])).trim();
         if (unpushed !== '0') return false;
         await worktreeGit.raw(['checkout', '--detach']);
@@ -187,7 +192,7 @@ export function createFollowupHandoffGitOps(getToken: () => Promise<string>): Fo
             // Offline comparison against the last known remote ref is still safe
             // here: it can only overestimate the unpushed work, and the push that
             // publishes it revalidates against freshly fetched remote evidence.
-            await fetchRemoteBranch(worktreePath, branchName);
+            await fetchRemoteBranch(worktreePath, branchName, getToken);
             try {
                 const unpushed = await createHooklessGit(worktreePath).raw(['rev-list', '--count', 'HEAD', '--not', `refs/remotes/origin/${branchName}`]);
                 return unpushed.trim() !== '0';
@@ -203,7 +208,7 @@ export function createFollowupHandoffGitOps(getToken: () => Promise<string>): Fo
             // Publication-binding validation treats this as current authority, so
             // an unreachable remote fails closed instead of answering with a
             // cached ref another contributor may have advanced past.
-            if (!await fetchRemoteBranch(worktreePath, branchName)) {
+            if (!await fetchRemoteBranch(worktreePath, branchName, getToken)) {
                 throw new Error(`Could not fetch refs/heads/${branchName} from origin; current remote publication evidence is unavailable`);
             }
             try {
@@ -232,7 +237,7 @@ export function createFollowupHandoffGitOps(getToken: () => Promise<string>): Fo
         },
         async releaseSettledWorktree(localRepoPath, branchName, worktreePath) {
             return await releaseBranchFromSettledWorktree(createHooklessGit(localRepoPath), branchName, worktreePath)
-                || await releaseGeneratedOnlyWorktree(worktreePath, branchName);
+                || await releaseGeneratedOnlyWorktree(worktreePath, branchName, getToken);
         },
         async detachWorktreeHead(worktreePath) {
             await createHooklessGit(worktreePath).raw(['checkout', '--detach']);
