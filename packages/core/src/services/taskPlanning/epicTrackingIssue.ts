@@ -105,6 +105,7 @@ export async function attachEpicSubIssues(
 ): Promise<SubIssueAttachResult> {
     const attached: number[] = [];
     for (const issueNumber of issueNumbers) {
+        if (issueNumber === trackingIssue) continue;
         let childId: number | null;
         try {
             const child = await request('GET /repos/{owner}/{repo}/issues/{issue_number}', { owner, repo, issue_number: issueNumber });
@@ -217,7 +218,7 @@ export async function ensureEpicTrackingIssue(
             const known = storedSubIssues(context);
             if (issues.some(issue => !known.has(issue.number))) {
                 const request = deps.request ?? await defaultRequest();
-                await attachMissingSubIssues({ draftId, owner, repo, trackingIssue: existing, issues, known }, { database, request, log });
+                await attachMissingSubIssues({ draftId, owner, repo, trackingIssue: existing, issues, known, adopted: Boolean(context.adoptedTrackingIssue) }, { database, request, log });
             }
             return existing;
         }
@@ -409,12 +410,25 @@ const showsAlready = (written: { issues: ReadonlyArray<{ number: number; done: b
 
 /** Attaches the plan issues that are not recorded as sub-issues yet, and records those attached. */
 async function attachMissingSubIssues(
-    { draftId, owner, repo, trackingIssue, issues, known }:
-        { draftId: string; owner: string; repo: string; trackingIssue: number; issues: ReadonlyArray<{ number: number }>; known: ReadonlySet<number> },
+    { draftId, owner, repo, trackingIssue, issues, known, adopted }:
+        { draftId: string; owner: string; repo: string; trackingIssue: number; issues: ReadonlyArray<{ number: number }>; known: ReadonlySet<number>; adopted?: boolean },
     { database, request, log }: { database: Knex; request: TrackingIssueRequest; log: Log },
 ): Promise<void> {
-    const missing = issues.map(issue => issue.number).filter(number => !known.has(number));
+    let missing = issues.map(issue => issue.number).filter(number => number !== trackingIssue && !known.has(number));
     if (!missing.length) return;
+    if (adopted) {
+        // Fallback task-list references may already be native children now.
+        for (let page = 1; missing.length; page++) {
+            const { data } = await request('GET /repos/{owner}/{repo}/issues/{issue_number}/sub_issues',
+                { owner, repo, issue_number: trackingIssue, per_page: 100, page });
+            if (!Array.isArray(data)) throw new Error('Expected a GitHub sub-issue list');
+            const existing = new Set(data.map(child => child.number));
+            const present = missing.filter(number => existing.has(number));
+            if (present.length) await storeAttached(database, draftId, trackingIssue, present, log);
+            missing = missing.filter(number => !existing.has(number));
+            if (data.length < 100) break;
+        }
+    }
     const { attached } = await attachEpicSubIssues(request, { owner, repo, trackingIssue, issueNumbers: missing }, log);
     if (attached.length) await storeAttached(database, draftId, trackingIssue, attached, log);
 }
@@ -447,7 +461,8 @@ export async function syncEpicTrackingIssue(
         const context = parseContext(draft.context_config);
         let issues = await readPlanIssues(database, draftId);
         const request = deps.request ?? await defaultRequest();
-        await attachMissingSubIssues({ draftId, owner, repo, trackingIssue, issues, known: storedSubIssues(context) }, { database, request, log });
+        await attachMissingSubIssues({ draftId, owner, repo, trackingIssue, issues, known: storedSubIssues(context), adopted: Boolean(context.adoptedTrackingIssue) }, { database, request, log });
+        if (context.adoptedTrackingIssue) return;
         // An epic PR this caller just opened wins over the plan's record, which may still name an earlier one.
         const linkedEpicPR = (stored: unknown) => positiveInteger(deps.epicPrNumber) ?? positiveInteger(parseContext(stored).epicPrNumber);
         let epicPrNumber = linkedEpicPR(draft.context_config);

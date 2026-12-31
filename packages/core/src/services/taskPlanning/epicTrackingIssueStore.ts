@@ -37,7 +37,8 @@ export function positiveInteger(value: unknown): number | null {
 
 /** The plan's tracking issue number (`context_config.epicTrackingIssue`), or null without one. */
 export function storedEpicTrackingIssue(contextConfig: unknown): number | null {
-    return positiveInteger(parseContext(contextConfig)[EPIC_TRACKING_ISSUE_KEY]);
+    const context = parseContext(contextConfig);
+    return positiveInteger(context.adoptedTrackingIssue) ?? positiveInteger(context[EPIC_TRACKING_ISSUE_KEY]);
 }
 
 /** When an unrecorded creation was first attempted, or null when none is pending. */

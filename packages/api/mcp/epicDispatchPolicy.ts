@@ -26,7 +26,7 @@ export interface EpicDispatch {
  * graph starts the first ready issue (it establishes the epic branch) and lets the queue
  * start the rest as their `dependsOn` prerequisites merge, at most `maxParallel` at once.
  */
-export function planEpicDispatch({ issues, planOrder, useEpic, epicExecution, epicAdvanceOn, modelCount, maxParallel, dependencies, mergedIssues, unpublishedPrerequisites,
+export function planEpicDispatch({ issues, planOrder, useEpic, epicExecution, epicAdvanceOn, modelCount, maxParallel, dependencies, mergedIssues, skippedIssues, unpublishedPrerequisites,
   externalBlockers }: {
   issues: number[]; planOrder: number[]; useEpic: boolean;
   epicExecution?: EpicExecutionRequest; epicAdvanceOn?: EpicAdvancePolicy; modelCount: number;
@@ -35,6 +35,7 @@ export function planEpicDispatch({ issues, planOrder, useEpic, epicExecution, ep
   dependencies?: ReadonlyMap<number, readonly number[]>;
   /** Plan issues that are already merged; they satisfy prerequisites outside the selection. */
   mergedIssues?: ReadonlySet<number>;
+  skippedIssues?: ReadonlySet<number>;
   /** Plan item ids each plan issue depends on that never got an issue (their publication failed). */
   unpublishedPrerequisites?: ReadonlyMap<number, readonly string[]>;
   /** Open issues outside the plan blocking each plan issue; such an issue is not started while one is open. */
@@ -57,7 +58,7 @@ export function planEpicDispatch({ issues, planOrder, useEpic, epicExecution, ep
   if (unpublished.length) throw new McpError('PRECONDITION_FAILED', `A graph epic needs every prerequisite published, but ${unpublished.join('; ')}, which has no issue because its publication failed. Leave the dependant out of the selection or run the issues as a sequential epic.`, 409);
   const dependsOn = new Map(ordered.map(number => [number, [...(dependencies?.get(number) ?? [])]]));
   const external = new Map(ordered.map(number => [number, [...(externalBlockers?.get(number) ?? [])]]));
-  const { dispatchNow, queued } = orderGraphDispatch(ordered, dependsOn, mergedIssues ?? new Set(), external);
+  const { dispatchNow, queued } = orderGraphDispatch(ordered, dependsOn, mergedIssues ?? new Set(), external, skippedIssues);
   return { mode, advanceOn, dispatchNow, queued, maxParallel: maxParallel ?? null, dependsOn,
     ...([...external.values()].some(blockers => blockers.length) ? { externalBlockers: external } : {}) };
 }
@@ -68,10 +69,10 @@ export function planEpicDispatch({ issues, planOrder, useEpic, epicExecution, ep
  * each issue once its outside blockers close. Refused when no issue can start even then.
  */
 function orderGraphDispatch(ordered: number[], dependsOn: Map<number, number[]>, mergedOutside: ReadonlySet<number>,
-  external: Map<number, EpicExternalBlocker[]>): { dispatchNow: number[]; queued: number[] } {
+  external: Map<number, EpicExternalBlocker[]>, skippedIssues?: ReadonlySet<number>): { dispatchNow: number[]; queued: number[] } {
   const graph = orderGraphExecution({ issues: ordered, dependsOn, mergedOutside, externalBlockers: external });
   if (graph.order !== null) return { dispatchNow: [graph.head], queued: graph.order.slice(1) };
-  const internal = orderGraphExecution({ issues: ordered, dependsOn, mergedOutside });
+  const internal = orderGraphExecution({ issues: ordered, dependsOn, mergedOutside: new Set([...mergedOutside, ...(skippedIssues ?? [])]) });
   if (internal.order !== null) return { dispatchNow: [], queued: internal.order };
   const waits = [...graph.waiting].map(([issue, prerequisites]) => `#${issue} waits for ${[...prerequisites.map(number => `#${number}`),
     ...(graph.waitingExternal.get(issue) ?? []).map(blocker => `${externalBlockerLabel(blocker)} (outside the plan)`)].join(', ')}`);

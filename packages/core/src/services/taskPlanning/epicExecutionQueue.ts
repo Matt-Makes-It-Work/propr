@@ -84,6 +84,9 @@ export async function createEpicExecutionQueue(input: {
     head_started_at: null, finalized_at: null, finalization_started_at: null, created_at: timestamp, updated_at: timestamp,
   };
   await atomically(database, async trx => {
+    const skipped = await trx('plan_issues').where({ draft_id: input.draftId, status: 'skipped' }).orderBy('id');
+    const numbers = [...new Set([...input.issues, ...skipped.map(issue => Number(issue.issue_number))])];
+    row.issues = JSON.stringify(numbers);
     const inserted = await trx('epic_execution_queues').insert(row).onConflict('draft_id').ignore().returning('draft_id');
     if (!inserted.length) {
       const replaced = await trx('epic_execution_queues').where({ draft_id: input.draftId })
@@ -95,12 +98,18 @@ export async function createEpicExecutionQueue(input: {
       if (!replaced) throw new Error('An active epic execution queue already exists for this plan.');
       await trx(EPIC_QUEUE_ISSUES).where({ draft_id: input.draftId }).whereNot({ execution_id: executionId }).delete();
     }
-    await trx(EPIC_QUEUE_ISSUES).insert(initialIssueRows({ draftId: input.draftId, executionId, issues: input.issues, parallel,
+    await trx(EPIC_QUEUE_ISSUES).insert(initialIssueRows({ draftId: input.draftId, executionId, issues: numbers, parallel,
       ready, headStartedAt: input.headStartedAt ?? null, timestamp, dependsOn: graph ? input.dependsOn ?? new Map() : undefined,
       externalBlockers: graph ? input.externalBlockers : undefined }));
+    for (const issue of skipped) {
+      await trx(EPIC_QUEUE_ISSUES).where({ execution_id: executionId, issue_number: issue.issue_number }).update({
+        state: 'skipped', dispatched_at: null, blocked_at: null, blocked_kind: null, blocked_reason: null,
+        skip_satisfies_dependents: issue.import_disposition === 'closed_completed',
+      });
+    }
     // Journaled with the execution itself, in the caller's transaction (the MCP claim) when there is one.
     await appendRepositoryEvent(trx, epicQueueStartedEvent({ draftId: input.draftId, executionId, repository: input.repository,
-      issues: input.issues, advanceOn: row.advance_on, parallel }, timestamp));
+      issues: numbers, advanceOn: row.advance_on, parallel }, timestamp));
   });
   const created = await getEpicExecutionQueue(input.draftId, { database });
   if (created?.executionId !== executionId) throw new Error('Epic execution was replaced before setup');

@@ -16638,6 +16638,7 @@ components:
             - MISSING_ACCEPTANCE_CRITERIA
             - UNMET_DEPENDENCY
             - DEPENDENCY_CYCLE
+            - DEPENDENCIES_UNVERIFIED
             - SHORT_ISSUE_BODY
             - GRAPH_WITHOUT_DEPENDENCIES
             - NO_SPEND_CEILING

@@ -733,3 +733,5 @@ export { normalizeEpicSubPrCoverage } from './epicReviewCoverage.js';
 export * from './ultrafixRoles.js';
 
 export { DEFAULT_BRANCH_SELECTOR, matchesMonitoredBranch, selectMonitoredBranch } from './monitoredBranch.js';
+
+export const IMPORT_HIERARCHY_LIMITS = { maxIssues: 200, maxDepth: 3 } as const;

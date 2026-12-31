@@ -16,13 +16,13 @@ type PlanItemReference = { id?: unknown; dependsOn?: unknown; issue_number?: unk
 export async function recordPlanIssueDependencies(
   draftId: string,
   plan: ReadonlyArray<PlanItemReference>,
-  database: Knex = db,
+  conn: Knex = db,
 ): Promise<void> {
   const resolved = resolvePlanItemIssueDependencies(plan,
     plan.map(task => typeof task.issue_number === 'number' ? task.issue_number : null));
   for (const entry of resolved) {
     if (entry.issueNumber === null) continue;
-    await database('plan_issues').where({ draft_id: draftId, issue_number: entry.issueNumber })
+    await conn('plan_issues').where({ draft_id: draftId, issue_number: entry.issueNumber })
       .update({ plan_item_id: entry.itemId, depends_on_issues: serializeDependsOnIssues(entry.dependsOnIssues, entry.unresolvedDependsOn) });
   }
 }
