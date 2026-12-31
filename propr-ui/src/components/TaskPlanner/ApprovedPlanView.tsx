@@ -159,7 +159,7 @@ export const ApprovedPlanView: React.FC<ApprovedPlanViewProps> = ({
   }, []);
   const handleIssuesChange = useCallback((newIssues: PlanIssue[]) => _setIssues(newIssues), []);
   // Prerequisites can change until the plan starts (the server checks it too).
-  const planStarted = draft.status === 'pr_created' || draft.status === 'merged' || issues.some(issue => issue.status !== 'pending');
+  const planStarted = draft.status === 'pr_created' || draft.status === 'merged' || issues.some(issue => issue.status !== 'pending' && issue.status !== 'skipped');
   const prerequisites = useMemo(() => draft.dependsOnPlans ?? [], [draft.dependsOnPlans]);
 
   const handleCreationComplete = useCallback((createdCount: number, failedCount: number) => {

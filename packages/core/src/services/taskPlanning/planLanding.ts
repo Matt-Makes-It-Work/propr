@@ -315,7 +315,7 @@ export async function recordNonEpicPlanLanding(draftId: string, options: RecordP
             { context_config?: unknown; landed_at?: unknown } | undefined;
         if (!draft || draft.landed_at || planUsesEpic(draft.context_config)) return { recorded: false };
         const issues = await database('plan_issues').where({ draft_id: draftId }).select('status') as Array<{ status: string }>;
-        if (!issues.length || !issues.every(issue => issue.status === 'merged')) return { recorded: false };
+        if (!issues.length || !issues.every(issue => issue.status === 'merged' || issue.status === 'skipped')) return { recorded: false };
         return await recordPlanLanding({
             draftId, baseBranch: planBaseBranchFromConfig(draft.context_config), epicPrNumber: null, mergeSha: null,
         }, options);

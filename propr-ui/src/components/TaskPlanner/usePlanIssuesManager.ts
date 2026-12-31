@@ -81,7 +81,7 @@ export function usePlanIssuesManager({ draftId, tasks, onRefresh, useEpic, autoM
     const sorted = [...issuesWithDefaults].sort((a, b) => a.issue_number - b.issue_number);
     let firstUnmergedIssueNumber: number | null = null;
     for (const issue of sorted) {
-      if (issue.status !== 'merged') {
+      if (issue.status !== 'merged' && issue.status !== 'skipped') {
         firstUnmergedIssueNumber = issue.issue_number;
         break;
       }
@@ -133,7 +133,7 @@ export function usePlanIssuesManager({ draftId, tasks, onRefresh, useEpic, autoM
     if (!chainExecution) return unmerged;
     for (const issue of sortedIssues) {
       if (issue.issue_number >= issueNumber) break;
-      if (issue.status !== 'merged') {
+      if (issue.status !== 'merged' && issue.status !== 'skipped') {
         unmerged.push({
           issue_number: issue.issue_number,
           title: issueTitles[issue.issue_number]

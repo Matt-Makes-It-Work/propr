@@ -138,6 +138,7 @@ const issueKinds: Record<PlanIssueStatus, ListStatusKind> = {
   under_review: 'attention',
   in_refinement: 'attention',
   merged: 'merged',
+  skipped: 'neutral',
   closed: 'neutral',
 };
 

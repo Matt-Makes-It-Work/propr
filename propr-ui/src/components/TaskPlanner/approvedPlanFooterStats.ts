@@ -28,6 +28,7 @@ export function buildFooterStats(issues: PlanIssue[], queueStatusOf: (issue: Pla
   for (const issue of issues) {
     if (issue.status === 'merged') stats.merged++;
     else if (issue.status === 'closed') stats.closed++;
+    else if (issue.status === 'skipped') stats.skipped++;
     else if (issue.status === 'under_review') stats.underReview++;
     else if (RUNNING_STATUSES.has(issue.status)) stats.processing++;
     else if (issue.status === 'pending') stats[queueStatusOf(issue) ?? 'pending']++;

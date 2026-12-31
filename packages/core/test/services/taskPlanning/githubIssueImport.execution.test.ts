@@ -13,12 +13,12 @@ const { evaluatePlanPreflight } = await import('../../../src/services/taskPlanni
 const { ensureEpicTrackingIssue, syncEpicTrackingIssue } = await import('../../../src/services/taskPlanning/epicTrackingIssue.js');
 const { closeEpicTrackingIssueOnLanding } = await import('../../../src/services/taskPlanning/epicTrackingIssueClosure.js');
 const { skipEpicQueueIssue } = await import('../../../src/services/taskPlanning/epicQueueActions.js');
-await database.raw('create table task_drafts (draft_id text primary key, user_id text, repository text, name text, initial_prompt text, status text, context_config text, plan_json text, updated_at text, paused boolean default false)');
+await database.raw('create table task_drafts (draft_id text primary key, user_id text, repository text, name text, initial_prompt text, status text, context_config text, plan_json text, updated_at text, landed_at text, landed_merge_sha text, landing_retry text, landing_retry_at text, paused boolean default false)');
 for (const migration of ['20251217000000_add_system_configs','20261112160000_create_repository_events','20260120000000_add_plan_issues', '20260121000000_add_task_id_to_plan_issues',
   '20261003000000_add_epic_execution_queues','20261003010000_add_epic_queue_finalization','20261003020000_add_epic_queue_use_epic',
   '20261003030000_add_epic_queue_parallel','20261003040000_add_epic_queue_recovery_intent','20261112120000_add_plan_issue_dependencies',
   '20261112130000_add_epic_queue_issue_states','20261112140000_add_epic_queue_graph','20261113000000_add_epic_queue_blocked_events',
-  '20261206030000_add_epic_queue_external_blockers','20261231062800_plan_issue_import_columns']) {
+  '20261205000000_allow_plan_repository_events','20261206030000_add_epic_queue_external_blockers','20261231062800_plan_issue_import_columns']) {
   await (await import('../../../src/db/migrations/' + migration + '.js')).up(database);
 }
 
@@ -123,4 +123,28 @@ test('a childless imported issue runs with a separate tracking issue', async () 
   await createEpicExecutionQueue({ draftId, repository: 'a/r', issues: [10] }, deps);
   await startEpicQueueHead(draftId, deps);
   assert.deepEqual(starts, [10]);
+});
+
+test('an imported plan starts with outstanding work and lands when that work merges', async () => {
+  const { planHasStarted } = await import('../../../src/services/taskPlanning/planPrerequisites.js');
+  const { checkAndUpdateDraftStatus } = await import('../../../src/services/taskPlanning/draftStatus.js');
+  const { draftId } = await adopt('completed');
+  assert.equal(await planHasStarted(draftId), false);
+  await checkAndUpdateDraftStatus(draftId);
+  const draft = () => database('task_drafts').where({ draft_id: draftId }).first();
+  assert.equal((await draft()).landed_at, null);
+  await database('plan_issues').where({ draft_id: draftId, issue_number: 2 }).update({ status: 'merged' });
+  await checkAndUpdateDraftStatus(draftId);
+  const { computeEpicMergeProgress } = await import('../../../src/webhook/epicProgressCount.js');
+  const { epicBodyIssueNumbers } = await import('../../../src/webhook/epicPRBody.js');
+  const { determinePRStatusUpdate } = await import('../../../src/webhook/statusMachine.js');
+  const issues = await database('plan_issues').where({ draft_id: draftId }).orderBy('issue_number');
+  assert.equal(determinePRStatusUpdate('opened', false, issues[0].status), null);
+  assert.deepEqual(epicBodyIssueNumbers(issues), [2]);
+  assert.deepEqual(computeEpicMergeProgress([], null, issues), {
+    merged: 1, total: 1, excluded: 1, mergedPullRequests: [],
+  });
+  const landed = await draft();
+  assert.equal(landed.status, 'merged');
+  assert.ok(landed.landed_at);
 });

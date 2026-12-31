@@ -33,7 +33,7 @@ export async function checkAndUpdateDraftStatus(draftId: string): Promise<void> 
     }
 
     // Check if all issues are merged
-    const allMerged = planIssues.every(issue => issue.status === 'merged');
+    const allMerged = planIssues.every(issue => issue.status === 'merged' || issue.status === 'skipped');
 
     // Check if any issue has an active PR (under_review, in_refinement, or refinement_processing)
     const activePrStatuses = ['under_review', 'in_refinement', 'refinement_processing'];
