@@ -16,7 +16,7 @@ test('repository intake persists the reviewed specification, replays approvals a
         await saveSettings({ github_user_whitelist: ["author"] });
         const { loadSettingsFromConfig } = await import("../src/daemon/configLoader.js");
         await loadSettingsFromConfig();
-        const { planIssueIntake, hasReviewedPlanOwner } = await import('../src/daemon/intakePlanning.js');
+        const { planIssueIntake, hasReviewedPlanOwner, publishReviewedPlanHold } = await import('../src/daemon/intakePlanning.js');
         const { appendRepositoryEvent } = await import('../src/services/repositoryEventJournal.js');
         const { NotificationService } = await import('../src/services/notificationService.js');
         const inbox = new NotificationService({ database: db, publishUpdate: async () => undefined });
@@ -63,6 +63,18 @@ test('repository intake persists the reviewed specification, replays approvals a
             appendRepositoryEvent: (database: typeof db, event: Parameters<typeof appendRepositoryEvent>[1]) => appendRepositoryEvent(database, event, { publish: false }),
             createNotificationEvent: inbox.createNotificationEvent.bind(inbox),
         } as unknown as NonNullable<Parameters<typeof planIssueIntake>[2]>;
+        await publishReviewedPlanHold(issue, ['AI'], 'event-1', undefined, deps);
+        assert.deepEqual(labels, []);
+        labels = ['AI'];
+        await publishReviewedPlanHold(issue, ['AI'], 'event-1', undefined, deps);
+        labels = ['AI', 'AI-cancelled'];
+        await publishReviewedPlanHold(issue, ['AI'], 'event-2', undefined, deps);
+        const holds = comments.filter(c => c.body.includes('propr-reviewed-plan-hold'));
+        assert.equal(holds.length, 1);
+        assert.deepEqual(labels, ['AI', 'AI-cancelled']);
+        comments.splice(comments.indexOf(holds[0]), 1);
+        labels = ['AI'];
+
         const run = () => planIssueIntake(issue, ['AI'], deps);
         // The worker may lose its reserved trigger while generation is in flight.
         assert.equal(await planIssueIntake(issue, ['AI'], deps, async () => calls.length === 0), null);

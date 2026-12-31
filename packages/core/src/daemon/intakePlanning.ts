@@ -47,6 +47,47 @@ export async function planIssueIntake(issue: DetectedIssue, triggers: string[], 
     }
 }
 
+function intakeLiveness(issue: DetectedIssue, triggers: string[], octokit: Awaited<ReturnType<typeof services.getAuthenticatedOctokit>>) {
+    const params = { owner: issue.repoOwner, repo: issue.repoName, issue_number: issue.number };
+    const exclusions = excludeLabelsFor(triggers);
+    const trigger = issue.renewedTrigger ?? triggers.find(label => issue.labels.includes(label));
+    return async () => {
+        const { data } = await octokit.request('GET /repos/{owner}/{repo}/issues/{issue_number}', params);
+        const names = data.labels.map(label => typeof label === 'string' ? label : label.name);
+        if (data.state !== 'open' || !trigger || !names.includes(trigger) || exclusions.some(label => names.includes(label))) return false;
+        if (!issue.legacyPollEventId) return true;
+        const evidence = await readTriggerApplicationEvidence({ owner: params.owner, repo: params.repo, issueNumber: issue.number,
+            octokit, targetLabels: [trigger], staleMarkers: exclusions });
+        if (!evidence.activeApplicationId && !evidence.staleSinceApplied) throw new Error('Cannot verify the queued polling trigger');
+        return evidence.activeApplicationId === issue.legacyPollEventId && !evidence.staleSinceApplied;
+    };
+}
+
+export async function publishReviewedPlanHold(issue: DetectedIssue, triggers: string[], occurrence: string,
+    verifyDispatch?: () => Promise<boolean>, deps = services): Promise<void> {
+    const release = await acquireDispatchLock(db, 'intake-' + issue.id);
+    if (!release) throw new Error('Issue intake planning is already running');
+    try {
+        const octokit = await deps.getAuthenticatedOctokit();
+        const current = verifyDispatch ?? intakeLiveness(issue, triggers, octokit);
+        const params = { owner: issue.repoOwner, repo: issue.repoName, issue_number: issue.number };
+        const marker = '<!-- propr-reviewed-plan-hold:' + createHash('sha256').update(occurrence).digest('hex') + ' -->';
+        const bot = (await deps.detectVerifiedBotUsername()).toLowerCase();
+        const comments = await octokit.paginate('GET /repos/{owner}/{repo}/issues/{issue_number}/comments', params);
+        if (!comments.some(c => c.user?.login.toLowerCase() === bot && c.body?.includes(marker))) {
+            if (!await current()) return;
+            await octokit.request('POST /repos/{owner}/{repo}/issues/{issue_number}/comments', { ...params,
+                body: marker + '\nImplementation is on hold because the reviewed-plan workflow is unavailable.' });
+        }
+        const trigger = issue.renewedTrigger ?? triggers.find(label => issue.labels.includes(label));
+        if (trigger && await current()) {
+            await octokit.request('DELETE /repos/{owner}/{repo}/issues/{issue_number}/labels/{name}', { ...params, name: trigger });
+        }
+    } finally {
+        await release();
+    }
+}
+
 async function prepareIntakePlan(issue: DetectedIssue, triggers: string[], config: RepoToMonitor, deps: typeof services, verifyDispatch?: () => Promise<boolean>): Promise<DetectedIssue | null> {
     const repository = config.name;
     const repositoryKey = repository.toLowerCase();
@@ -60,18 +101,8 @@ async function prepareIntakePlan(issue: DetectedIssue, triggers: string[], confi
     if ((await readLinks(db)).some(isManual)) return issue;
     const octokit = await deps.getAuthenticatedOctokit();
     const params = { owner: issue.repoOwner, repo: issue.repoName, issue_number: issue.number };
-    const exclusions = excludeLabelsFor(triggers);
     const trigger = issue.renewedTrigger ?? triggers.find(label => issue.labels.includes(label));
-    const isCurrent = verifyDispatch ?? (async () => {
-        const { data } = await octokit.request('GET /repos/{owner}/{repo}/issues/{issue_number}', params);
-        const names = data.labels.map(label => typeof label === 'string' ? label : label.name);
-        if (data.state !== 'open' || !trigger || !names.includes(trigger) || exclusions.some(label => names.includes(label))) return false;
-        if (!issue.legacyPollEventId) return true;
-        const evidence = await readTriggerApplicationEvidence({ owner: params.owner, repo: params.repo, issueNumber: issue.number,
-            octokit, targetLabels: [trigger], staleMarkers: exclusions });
-        if (!evidence.activeApplicationId && !evidence.staleSinceApplied) throw new Error('Cannot verify the queued polling trigger');
-        return evidence.activeApplicationId === issue.legacyPollEventId && !evidence.staleSinceApplied;
-    });
+    const isCurrent = verifyDispatch ?? intakeLiveness(issue, triggers, octokit);
     const { data: current } = await octokit.request('GET /repos/{owner}/{repo}/issues/{issue_number}', params);
     const labels = current.labels.map(label => typeof label === 'string' ? label : label.name);
     if (current.state !== 'open' || !trigger || !labels.includes(trigger)) return null;

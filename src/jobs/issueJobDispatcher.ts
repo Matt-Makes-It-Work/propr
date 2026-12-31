@@ -144,12 +144,9 @@ export async function prepareIntakeDispatch(job: Job<IssueJobData>, isCurrent?: 
             await job.updateData({ ...job.data, intakePlanning: undefined });
             return true;
         }
-        const octokit = await getAuthenticatedOctokit();
-        if (isCurrent && !await isCurrent()) return false;
-        await octokit.request('POST /repos/{owner}/{repo}/issues/{issue_number}/comments', {
-            owner: request.issue.repoOwner, repo: request.issue.repoName, issue_number: request.issue.number,
-            body: 'Implementation is on hold because the reviewed-plan workflow is unavailable. Retry explicitly after the workflow is available.',
-        });
+        const { publishReviewedPlanHold } = await import('@propr/core');
+        await publishReviewedPlanHold(request.issue, request.triggers,
+            job.data.durableTriggerEventId ?? job.data.legacyPollEventId ?? String(job.id), isCurrent);
         return false;
     }
     if (request.strategy === 'skip-plan') {
