@@ -98,6 +98,7 @@ export const PlanDeferredGenerationProgress = component('PlanDeferredGenerationP
 const onPrerequisitesLanded = z.enum(['none', 'generate', 'generate_and_start']);
 
 export const PlannerDraft = component('PlannerDraft', z.object({
+  initiative: z.object({ id: z.string(), name: z.string() }).nullable(),
   draft_id: z.string(), repository: z.string(), name: z.string().nullable(),
   status: z.string(),
   spend: PlanSpend.nullable().describe('What the plan has cost so far; null when it could not be read.'),

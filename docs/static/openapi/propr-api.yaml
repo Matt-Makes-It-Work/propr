@@ -29,8 +29,8 @@ info:
     name: Apache-2.0
     identifier: Apache-2.0
   x-route-coverage:
-    total: 388
-    documented: 148
+    total: 392
+    documented: 152
     undocumented: 240
 servers:
   - url: "{origin}"
@@ -8151,7 +8151,7 @@ paths:
   /api/planner/drafts/import-github:
     post:
       operationId: importGitHubIssues
-      summary: Adopt an existing GitHub epic
+      summary: Import a GitHub epic or initiative
       tags:
         - Planner
       security:
@@ -9337,6 +9337,118 @@ paths:
           $ref: "#/components/responses/EnvelopeUnexpectedError"
       x-propr-query-type: GitHubIssueImportQuery
       x-propr-auth: member
+  /api/planner/initiatives:
+    get:
+      operationId: listInitiatives
+      summary: List your initiatives
+      tags:
+        - Planner
+      security:
+        - sessionCookie: []
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Initiatives
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/InitiativeList"
+        "401":
+          $ref: "#/components/responses/LegacyUnauthorized"
+        default:
+          $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-auth: member
+      x-legacy-error: true
+  /api/planner/initiatives/{id}:
+    get:
+      operationId: getInitiative
+      summary: Read initiative and member plans
+      tags:
+        - Planner
+      security:
+        - sessionCookie: []
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Initiative detail
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/InitiativeDetail"
+        "401":
+          $ref: "#/components/responses/LegacyUnauthorized"
+        default:
+          $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-auth: member
+      x-legacy-error: true
+  /api/planner/initiatives/{id}/abandon:
+    post:
+      operationId: abandonInitiative
+      summary: Abandon an unstarted initiative
+      tags:
+        - Planner
+      security:
+        - sessionCookie: []
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Initiative abandoned
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/InitiativeAbandonResult"
+        "401":
+          $ref: "#/components/responses/LegacyUnauthorized"
+        default:
+          $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-auth: member
+      x-legacy-error: true
+  /api/planner/initiatives/{id}/start:
+    post:
+      operationId: startInitiative
+      summary: Start eligible member plans
+      tags:
+        - Planner
+      security:
+        - sessionCookie: []
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/InitiativeStartSettings"
+      responses:
+        "200":
+          description: Member start outcomes
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/InitiativeStartResult"
+        "401":
+          $ref: "#/components/responses/LegacyUnauthorized"
+        default:
+          $ref: "#/components/responses/LegacyUnexpectedError"
+      x-propr-auth: member
+      x-legacy-error: true
   /api/planner/preview:
     post:
       operationId: postApiPlannerPreview
@@ -15787,6 +15899,8 @@ components:
           type: boolean
         baseBranch:
           type: string
+        integrationBranch:
+          type: string
       required:
         - repository
         - issueNumber
@@ -16118,55 +16232,353 @@ components:
           type: boolean
       additionalProperties: {}
     ImportedGitHubIssues:
+      anyOf:
+        - type: object
+          properties:
+            draftId:
+              type: string
+            reused:
+              type: boolean
+            rootIssue:
+              type: number
+            items:
+              type: array
+              items:
+                type: object
+                properties:
+                  issue_number:
+                    type: number
+                  title:
+                    type: string
+                  dependsOn:
+                    type: array
+                    items:
+                      type: string
+                required:
+                  - issue_number
+                  - title
+                  - dependsOn
+                additionalProperties: {}
+            warnings:
+              type: array
+              items:
+                type: object
+                properties:
+                  code:
+                    type: string
+                  message:
+                    type: string
+                  issueNumber:
+                    type: number
+                required:
+                  - code
+                  - message
+                  - issueNumber
+                additionalProperties: false
+          required:
+            - draftId
+            - reused
+            - rootIssue
+            - items
+            - warnings
+          additionalProperties: false
+        - type: object
+          properties:
+            initiativeId:
+              type: string
+            members:
+              type: array
+              items:
+                type: object
+                properties:
+                  draftId:
+                    type:
+                      - string
+                      - "null"
+                  name:
+                    type: string
+                  alreadyDone:
+                    type: boolean
+                required:
+                  - draftId
+                  - name
+                  - alreadyDone
+                additionalProperties: false
+            integrationBranch:
+              type: string
+            targetBranch:
+              type: string
+            reused:
+              type: boolean
+            warnings:
+              type: array
+              items:
+                type: object
+                properties:
+                  code:
+                    type: string
+                  message:
+                    type: string
+                  issueNumber:
+                    type: number
+                required:
+                  - code
+                  - message
+                  - issueNumber
+                additionalProperties: false
+          required:
+            - initiativeId
+            - members
+            - integrationBranch
+            - targetBranch
+            - reused
+            - warnings
+          additionalProperties: false
+    InitiativeAbandonResult:
       type: object
       properties:
-        draftId:
+        status:
           type: string
-        reused:
-          type: boolean
+          const: abandoned
+      required:
+        - status
+      additionalProperties: false
+    InitiativeDetail:
+      type: object
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        repository:
+          type: string
         rootIssue:
           type: number
-        items:
+        integrationBranch:
+          type: string
+        targetBranch:
+          type: string
+        status:
+          type: string
+        rootIssueUrl:
+          type: string
+        pullRequest:
+          anyOf:
+            - type: object
+              properties:
+                number:
+                  type: number
+                url:
+                  type: string
+                reviewState:
+                  type: string
+                  enum:
+                    - draft
+                    - ready
+                    - merged
+                    - closed
+              required:
+                - number
+                - url
+                - reviewState
+              additionalProperties: false
+            - type: "null"
+        spendTotalUsd:
+          type: number
+        spendLowerBound:
+          type: boolean
+        executionSettings: {}
+        members:
           type: array
           items:
             type: object
             properties:
-              issue_number:
-                type: number
-              title:
+              memberId:
                 type: string
-              dependsOn:
+              draftId:
+                type:
+                  - string
+                  - "null"
+              name:
+                type: string
+              epicIssue:
+                type:
+                  - number
+                  - "null"
+              epicIssueUrl:
+                type:
+                  - string
+                  - "null"
+              alreadyDone:
+                type: boolean
+              planStatus:
+                type:
+                  - string
+                  - "null"
+              landedAt:
+                type:
+                  - string
+                  - "null"
+              epicPullRequest:
+                anyOf:
+                  - type: object
+                    properties:
+                      number:
+                        type: number
+                      url:
+                        type: string
+                    required:
+                      - number
+                      - url
+                    additionalProperties: false
+                  - type: "null"
+              dependsOnPlans:
                 type: array
                 items:
-                  type: string
+                  type: object
+                  properties:
+                    draftId:
+                      type: string
+                    name:
+                      type:
+                        - string
+                        - "null"
+                    landed:
+                      type: boolean
+                  required:
+                    - draftId
+                    - name
+                    - landed
+                  additionalProperties: false
+              spendUsd:
+                type: number
+              start:
+                type: object
+                properties:
+                  outcome:
+                    anyOf:
+                      - type: string
+                        enum:
+                          - started
+                          - waiting
+                          - refused
+                      - type: "null"
+                  detail: {}
+                required:
+                  - outcome
+                  - detail
+                additionalProperties: false
             required:
-              - issue_number
-              - title
-              - dependsOn
-            additionalProperties: {}
-        warnings:
+              - memberId
+              - draftId
+              - name
+              - epicIssue
+              - epicIssueUrl
+              - alreadyDone
+              - planStatus
+              - landedAt
+              - epicPullRequest
+              - dependsOnPlans
+              - spendUsd
+              - start
+            additionalProperties: false
+      required:
+        - id
+        - name
+        - repository
+        - rootIssue
+        - integrationBranch
+        - targetBranch
+        - status
+        - rootIssueUrl
+        - pullRequest
+        - spendTotalUsd
+        - spendLowerBound
+        - executionSettings
+        - members
+      additionalProperties: false
+    InitiativeList:
+      type: array
+      items:
+        type: object
+        properties:
+          id:
+            type: string
+          name:
+            type: string
+          repository:
+            type: string
+          rootIssue:
+            type: number
+          integrationBranch:
+            type: string
+          targetBranch:
+            type: string
+          status:
+            type: string
+        required:
+          - id
+          - name
+          - repository
+          - rootIssue
+          - integrationBranch
+          - targetBranch
+          - status
+        additionalProperties: false
+    InitiativeStartResult:
+      type: object
+      properties:
+        initiativeId:
+          type: string
+        members:
           type: array
           items:
             type: object
             properties:
-              code:
+              draftId:
                 type: string
-              message:
+              outcome:
                 type: string
-              issueNumber:
-                type: number
+                enum:
+                  - started
+                  - waiting
+                  - refused
+              detail:
+                type: object
+                properties:
+                  waitingFor:
+                    type: array
+                    items: {}
+                  refusal:
+                    type: object
+                    properties:
+                      code:
+                        type: string
+                      preflight: {}
+                    required:
+                      - code
+                    additionalProperties: false
+                additionalProperties: {}
             required:
-              - code
-              - message
-              - issueNumber
+              - draftId
+              - outcome
+              - detail
             additionalProperties: false
       required:
-        - draftId
-        - reused
-        - rootIssue
-        - items
-        - warnings
+        - initiativeId
+        - members
       additionalProperties: false
+    InitiativeStartSettings:
+      type: object
+      properties:
+        useEpic:
+          type: boolean
+          const: true
+        acknowledgePreflight:
+          type: boolean
+      required:
+        - useEpic
+      additionalProperties: {}
     InstanceDatabaseExport:
       type: object
       properties:
@@ -17490,6 +17902,19 @@ components:
     PlannerDraft:
       type: object
       properties:
+        initiative:
+          anyOf:
+            - type: object
+              properties:
+                id:
+                  type: string
+                name:
+                  type: string
+              required:
+                - id
+                - name
+              additionalProperties: false
+            - type: "null"
         draft_id:
           type: string
         repository:
@@ -17567,6 +17992,7 @@ components:
             - type: "null"
           description: How far the deferred generation got; null before it ran.
       required:
+        - initiative
         - draft_id
         - repository
         - name

@@ -8,7 +8,7 @@ import { readGitHubIssueHierarchy, type HierarchyInput, type HierarchyIssue, typ
 
 export class ImportDependencyCycleError extends Error {
   readonly code = 'DEPENDENCY_CYCLE';
-  constructor(readonly issueNumbers: number[]) { super('Dependency cycle: ' + issueNumbers.join(' -> ')); }
+  constructor(readonly issueNumbers: number[], readonly level: 'plan' | 'issue' = 'issue') { super('Dependency cycle: ' + issueNumbers.join(' -> ')); }
 }
 export class ImportOwnershipConflictError extends Error {
   readonly code = 'ISSUES_ALREADY_IN_PLAN';
@@ -57,12 +57,17 @@ export function analyzeEpicImport(root: HierarchyIssue, repository: string, { ad
 }
 
 export interface PersistImportedPlanInput {
-  repository: string; userId: string; baseBranch?: string; analysis: ReturnType<typeof analyzeEpicImport>;
+  repository: string; userId: string; baseBranch?: string; initiativeId?: string; initiativeRoot?: number; analysis: ReturnType<typeof analyzeEpicImport>;
 }
-export async function checkImportOwnership(conn: Knex, { repository, userId, analysis }: PersistImportedPlanInput) {
+export async function checkImportOwnership(conn: Knex, { repository, userId, analysis, initiativeRoot }: PersistImportedPlanInput) {
   const numbers = analysis.items.map(item => item.issue_number);
   const overlaps: { issueNumber: number; draftId: string }[] = await conn('plan_issues').whereRaw('lower(repository) = lower(?)', [repository])
-    .whereIn('issue_number', numbers).select({ issueNumber: 'issue_number', draftId: 'draft_id' });
+    .modify(query => {
+      if (initiativeRoot !== undefined) query.whereNotIn('draft_id', conn('plan_initiative_members as m')
+        .join('plan_initiatives as i', 'i.id', 'm.initiative_id').whereNull('i.active_root_key')
+        .where({ 'i.root_issue': initiativeRoot, 'i.created_by': userId }).whereRaw('lower(i.repository) = lower(?)', [repository])
+        .whereNotNull('m.draft_id').select('m.draft_id'));
+    }).whereIn('issue_number', numbers).select({ issueNumber: 'issue_number', draftId: 'draft_id' });
   if (!overlaps.length) return null;
   const draftId = overlaps[0].draftId;
   if (overlaps.length === numbers.length && new Set(overlaps.map(o => o.issueNumber)).size === numbers.length && overlaps.every(o => o.draftId === draftId)) {
@@ -85,6 +90,7 @@ export async function persistImportedPlan(conn: Knex, input: PersistImportedPlan
   const { repository, userId, analysis: { items, trackingParent, name, initialPrompt } } = input;
   const draftId = randomUUID();
   const context = {
+    ...(input.initiativeId && { initiativeId: input.initiativeId }),
     ...(input.baseBranch && { baseBranch: input.baseBranch }),
     githubImport: { rootIssueNumber: input.analysis.rootIssueNumber },
     dependencyLinks: { source: 'github_import', readComplete: items.every(i => i.dependencyReadComplete), readAt: new Date().toISOString() },

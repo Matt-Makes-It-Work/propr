@@ -611,7 +611,7 @@ export function setupRoutes(): void {
     repositoryMediaRoutes,
     reviewScoreRoutes,
     pullRequestReadinessRoutes,
-    githubImportRoutes: createGitHubImportRoutes({ db }),
+    githubImportRoutes: createGitHubImportRoutes({ db, implementIssue: plannerRoutes.implementIssue }),
     repositoryEventRoutes,
     costExportRoutes,
     statsRoutes,

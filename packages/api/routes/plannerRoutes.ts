@@ -255,6 +255,8 @@ export function createPlannerRoutes(deps: PlannerRoutesDeps) {
       Object.assign(parsedDraft, await readPlanPauseAndCeiling(draft, db!, (parsedDraft.spend as { totalUsd?: number } | null)?.totalUsd));
       parsedDraft.preflight = await readPlanPreflight(req.params.id, draft.status, db!);
       parsedDraft.landedAt = draft.landed_at ?? null;
+      parsedDraft.initiative = await db!('plan_initiative_members as m').join('plan_initiatives as i', 'm.initiative_id', 'i.id')
+        .where({ 'm.draft_id': draft.draft_id, 'i.created_by': req.user!.id }).first('i.id', 'i.name') ?? null;
       parsedDraft.epicTrackingIssue = storedEpicTrackingIssue(draft.context_config);
       parsedDraft.dependsOnPlans = await listPlanPrerequisites(draft.draft_id, { database: db! });
       parsedDraft.waitingStart = await readPlanWaitingState(draft.draft_id, { database: db! });

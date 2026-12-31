@@ -37,6 +37,10 @@ export async function createEpicPRWithDraftFallback(
     const block = await initialPullRequestStatusBlock(repository, { epic: { ...progress, nextIssue } });
     if (block) opts = { ...opts, body: `${block}\n\n${opts.body}` };
   }
+  return createPullRequestPreferDraft(octokit, opts);
+}
+
+export async function createPullRequestPreferDraft(octokit: Pick<OctokitLike, 'request'>, opts: CreatePROptions): Promise<{ data: { number: number; html_url: string; draft?: boolean } }> {
   try {
     return await octokit.request('POST /repos/{owner}/{repo}/pulls', {
       ...opts,

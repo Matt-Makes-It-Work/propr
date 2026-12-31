@@ -1,3 +1,4 @@
+import { reconcileInitiativePullRequests } from './initiativePullRequest.js';
 import { randomUUID } from 'node:crypto';
 import type { Knex } from 'knex';
 import { db } from '../../db/connection.js';
@@ -420,6 +421,7 @@ export async function reconcileEpicExecutionQueues(deps: EpicQueueDependencies =
     .catch(error => logger.warn({ error: (error as Error).message }, 'Failed to reconcile plan landings'));
   // Tracking issues of landed plans whose closure failed: a landing notifies its subscribers only once.
   await reconcileEpicTrackingIssueClosures({ database });
+  await reconcileInitiativePullRequests(database).catch(error => logger.warn({ error }, "Failed to reconcile initiative PRs"));
   // Deferred plans (onPrerequisitesLanded) whose landing hook never ran or whose chain a stopped process
   // left mid-way; in the background, since a generation takes minutes.
   sweepDeferredPlansInBackground();

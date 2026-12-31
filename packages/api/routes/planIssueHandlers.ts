@@ -326,49 +326,51 @@ async function recordStartedImplementationSettings(draftId: string, overrides: I
 const planStartContext = (req: FlatRequest): PlanStartContext => (req as FlatRequest & { planStart?: PlanStartContext }).planStart ?? {};
 
 export function createImplementIssueHandler(deps: PlanIssueDeps, { enqueueEpics = true }: { enqueueEpics?: boolean } = {}) {
-  return async function implementIssue(req: FlatRequest, res: Response): Promise<void> {
-    const draftId = req.params.id;
-    const issueNumber = parseInt(req.params.issueNumber, 10);
-    if (Number.isNaN(issueNumber)) { res.status(400).json({ error: 'Invalid issue number' }); return; }
-    // The admission of a start the waiting branch let through; a refused start gives it up.
-    let admission = NO_START_ADMISSION;
-    try {
-      const target = await loadImplementationTarget({ deps, req, draftId, issueNumber });
-      const expectedMode = await readIssueDispatchMode(db);
-      if (expectedMode === 'transition') throw new ImplementationRequestError(503, 'Issue dispatch is paused for cutover');
-      // The waiting branch (the public route only; MCP checked its own start): while a prerequisite plan has not
-      // landed nothing starts, and the request is stored and replayed through this route when the last one lands.
-      admission = enqueueEpics ? await sendWaitingImplementStart(req, res, draftId, issueNumber) : NO_START_ADMISSION;
-      if (admission.sent) return;
-      const { useEpic, autoMerge } = resolveImplementationSettings(target.implementationSettings, target.contextConfig);
-      // A finalization policy belongs to an epic: refused before anything starts on a plan without one.
-      if (epicOnCompleteRequiresEpic(target.implementationSettings.epicOnComplete, useEpic)) throw new ImplementationRequestError(400, EPIC_ON_COMPLETE_REQUIRES_EPIC);
-      const internal = planStartContext(req);
-      // In durable mode this is a read-only routing snapshot; only the accepted parent may create the ref.
-      const baseBranch = await preparePlanStartBaseBranch({ owner: target.owner, repo: target.repo, contextConfig: target.contextConfig,
-        correlationId: `implement-${draftId}-${issueNumber}`, readOnly: expectedMode === 'durable', frozenBranch: internal.baseBranch });
-      // The plan spend ceiling: stored when given, then checked once before anything is dispatched.
-      const ceiling = await applyRequestPlanSpendCeiling(draftId, target.body.maxPlanCostUsd);
-      const implement = (queue?: PlanStartContext['queue']) => implementLoadedIssue({ ...target, draftId, issueNumber, baseBranch,
-        start: { expectedMode, ...internal, ...(queue && { queue }) }, planBudgetUsd: ceiling?.remainingUsd ?? null });
-      const selectedHead = target.models?.[0] ?? buildEffectivePlanIssue(target.planIssue, target.body);
-      // epicExecution: sequential (default) or graph; maxParallel: a graph's in-flight limit.
-      const scheduling = parseEpicScheduling(target.body as Record<string, unknown>, Boolean(useEpic), target.models?.length ?? 0);
-      const repository = `${target.owner}/${target.repo}`;
-      // Only the unattended (epic or auto-merge) paths call it; one issue started by hand runs no preflight.
-      const preflight = restStartPreflight({ draftId, repository, mode: useEpic ? scheduling.mode : 'auto-merge', body: target.body });
-      const queued = { draftId, issueNumber, repository, contextConfig: target.contextConfig, implement, preflight: preflight.run,
-        headSelection: selectedHead.agent_alias && selectedHead.model_name ? { agent_alias: selectedHead.agent_alias, model_name: selectedHead.model_name } : undefined };
-      if (enqueueEpics) await assertConsistentWithRunningEpic(draftId, Boolean(useEpic));
-      const result: unknown = enqueueEpics && useEpic ? await enqueueEpicImplementation({ ...queued, autoMerge, scheduling })
-        : enqueueEpics && autoMerge ? await enqueueAutoMergeImplementation(queued) : await implement();
-      await recordStartedImplementationSettings(draftId, target.implementationSettings);
-      res.json(await preflight.finish(withBaseBranch(result, baseBranch), req.user!.login || req.user!.id));
-    } catch (error) {
-      await admission.release();
-      sendImplementIssueError(res, error);
-    }
-  };
+  return (req: FlatRequest, res: Response) => startPlanFresh(req, res, deps, enqueueEpics);
+}
+
+export async function startPlanFresh(req: FlatRequest, res: Response, deps: PlanIssueDeps, enqueueEpics = true): Promise<void> {
+  const draftId = req.params.id;
+  const issueNumber = parseInt(req.params.issueNumber, 10);
+  if (Number.isNaN(issueNumber)) { res.status(400).json({ error: 'Invalid issue number' }); return; }
+  // The admission of a start the waiting branch let through; a refused start gives it up.
+  let admission = NO_START_ADMISSION;
+  try {
+    const target = await loadImplementationTarget({ deps, req, draftId, issueNumber });
+    const expectedMode = await readIssueDispatchMode(db);
+    if (expectedMode === 'transition') throw new ImplementationRequestError(503, 'Issue dispatch is paused for cutover');
+    // The waiting branch (the public route only; MCP checked its own start): while a prerequisite plan has not
+    // landed nothing starts, and the request is stored and replayed through this route when the last one lands.
+    admission = enqueueEpics ? await sendWaitingImplementStart(req, res, draftId, issueNumber) : NO_START_ADMISSION;
+    if (admission.sent) return;
+    const { useEpic, autoMerge } = resolveImplementationSettings(target.implementationSettings, target.contextConfig);
+    // A finalization policy belongs to an epic: refused before anything starts on a plan without one.
+    if (epicOnCompleteRequiresEpic(target.implementationSettings.epicOnComplete, useEpic)) throw new ImplementationRequestError(400, EPIC_ON_COMPLETE_REQUIRES_EPIC);
+    const internal = planStartContext(req);
+    // In durable mode this is a read-only routing snapshot; only the accepted parent may create the ref.
+    const baseBranch = await preparePlanStartBaseBranch({ owner: target.owner, repo: target.repo, contextConfig: target.contextConfig,
+      correlationId: `implement-${draftId}-${issueNumber}`, readOnly: expectedMode === 'durable', frozenBranch: internal.baseBranch });
+    // The plan spend ceiling: stored when given, then checked once before anything is dispatched.
+    const ceiling = await applyRequestPlanSpendCeiling(draftId, target.body.maxPlanCostUsd);
+    const implement = (queue?: PlanStartContext['queue']) => implementLoadedIssue({ ...target, draftId, issueNumber, baseBranch,
+      start: { expectedMode, ...internal, ...(queue && { queue }) }, planBudgetUsd: ceiling?.remainingUsd ?? null });
+    const selectedHead = target.models?.[0] ?? buildEffectivePlanIssue(target.planIssue, target.body);
+    // epicExecution: sequential (default) or graph; maxParallel: a graph's in-flight limit.
+    const scheduling = parseEpicScheduling(target.body as Record<string, unknown>, Boolean(useEpic), target.models?.length ?? 0);
+    const repository = `${target.owner}/${target.repo}`;
+    // Only the unattended (epic or auto-merge) paths call it; one issue started by hand runs no preflight.
+    const preflight = restStartPreflight({ draftId, repository, mode: useEpic ? scheduling.mode : 'auto-merge', body: target.body });
+    const queued = { draftId, issueNumber, repository, contextConfig: target.contextConfig, implement, preflight: preflight.run,
+      headSelection: selectedHead.agent_alias && selectedHead.model_name ? { agent_alias: selectedHead.agent_alias, model_name: selectedHead.model_name } : undefined };
+    if (enqueueEpics) await assertConsistentWithRunningEpic(draftId, Boolean(useEpic));
+    const result: unknown = enqueueEpics && useEpic ? await enqueueEpicImplementation({ ...queued, autoMerge, scheduling })
+      : enqueueEpics && autoMerge ? await enqueueAutoMergeImplementation(queued) : await implement();
+    await recordStartedImplementationSettings(draftId, target.implementationSettings);
+    res.json(await preflight.finish(withBaseBranch(result, baseBranch), req.user!.login || req.user!.id));
+  } catch (error) {
+    await admission.release();
+    sendImplementIssueError(res, error);
+  }
 }
 export function createUpdateIssueHandler(deps: PlanIssueDeps) {
   return async function updateIssueHandler(req: FlatRequest, res: Response): Promise<void> {

@@ -1,3 +1,4 @@
+import { reconcileInitiativeForPullRequest } from '../services/taskPlanning/initiativePullRequest.js';
 import type { PullRequestEvent } from '@octokit/webhooks-types';
 import type { Knex } from 'knex';
 import { db } from '../db/connection.js';
@@ -16,6 +17,7 @@ export async function recordPlanLandingOnEpicClose(
     correlatedLogger: Pick<typeof logger, 'info' | 'warn'>,
     { database = db }: { database?: Knex } = {},
 ): Promise<string[]> {
+    if (payload.action === 'closed') await reconcileInitiativeForPullRequest(payload.repository.full_name, payload.pull_request.number, database).catch(error => correlatedLogger.warn({ error }, 'Initiative reconciliation failed'));
     if (payload.action !== 'closed' || !payload.pull_request.merged) return [];
     const headBranch = payload.pull_request.head?.ref;
     if (!headBranch || !isEpicBranch(headBranch)) return [];

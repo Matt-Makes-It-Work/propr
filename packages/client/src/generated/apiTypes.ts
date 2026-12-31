@@ -1178,6 +1178,7 @@ export interface GitHubIssueImportRequest {
   issueNumber: number;
   childrenAreEpics?: boolean;
   baseBranch?: string;
+  integrationBranch?: string;
 }
 
 /** Liveness probe result. */
@@ -1293,7 +1294,7 @@ export interface ImplementPlanIssueRequest {
   [key: string]: unknown;
 }
 
-export interface ImportedGitHubIssues {
+export type ImportedGitHubIssues = {
   draftId: string;
   reused: boolean;
   rootIssue: number;
@@ -1308,6 +1309,100 @@ export interface ImportedGitHubIssues {
     message: string;
     issueNumber: number;
   }[];
+} | {
+  initiativeId: string;
+  members: Array<{
+    draftId: string | null;
+    name: string;
+    alreadyDone: boolean;
+  }>;
+  integrationBranch: string;
+  targetBranch: string;
+  reused: boolean;
+  warnings: {
+    code: string;
+    message: string;
+    issueNumber: number;
+  }[];
+};
+
+export interface InitiativeAbandonResult {
+  status: "abandoned";
+}
+
+export interface InitiativeDetail {
+  id: string;
+  name: string;
+  repository: string;
+  rootIssue: number;
+  integrationBranch: string;
+  targetBranch: string;
+  status: string;
+  rootIssueUrl: string;
+  pullRequest: {
+    number: number;
+    url: string;
+    reviewState: "draft" | "ready" | "merged" | "closed";
+  } | null;
+  spendTotalUsd: number;
+  spendLowerBound: boolean;
+  executionSettings: unknown;
+  members: Array<{
+    memberId: string;
+    draftId: string | null;
+    name: string;
+    epicIssue: number | null;
+    epicIssueUrl: string | null;
+    alreadyDone: boolean;
+    planStatus: string | null;
+    landedAt: string | null;
+    epicPullRequest: {
+      number: number;
+      url: string;
+    } | null;
+    dependsOnPlans: Array<{
+      draftId: string;
+      name: string | null;
+      landed: boolean;
+    }>;
+    spendUsd: number;
+    start: {
+      outcome: "started" | "waiting" | "refused" | null;
+      detail: unknown;
+    };
+  }>;
+}
+
+export interface InitiativeList {
+  id: string;
+  name: string;
+  repository: string;
+  rootIssue: number;
+  integrationBranch: string;
+  targetBranch: string;
+  status: string;
+}[]
+
+export interface InitiativeStartResult {
+  initiativeId: string;
+  members: Array<{
+    draftId: string;
+    outcome: "started" | "waiting" | "refused";
+    detail: {
+      waitingFor?: unknown[];
+      refusal?: {
+        code: string;
+        preflight?: unknown;
+      };
+      [key: string]: unknown;
+    };
+  }>;
+}
+
+export interface InitiativeStartSettings {
+  useEpic: true;
+  acknowledgePreflight?: boolean;
+  [key: string]: unknown;
 }
 
 export interface InstanceDatabaseExport {
@@ -1727,6 +1822,10 @@ export interface PlanWaitingStartResponse {
 
 /** A plan draft with its parsed plan, configuration, spend and, once published, its start preflight. */
 export interface PlannerDraft {
+  initiative: {
+    id: string;
+    name: string;
+  } | null;
   draft_id: string;
   repository: string;
   name: string | null;

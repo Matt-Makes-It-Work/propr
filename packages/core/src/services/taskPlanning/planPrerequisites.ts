@@ -115,6 +115,7 @@ export async function planHasStarted(draftId: string, { database = db }: Databas
 }
 
 export interface SetPlanPrerequisitesOptions extends DatabaseOption {
+    conn?: Knex.Transaction;
     /**
      * The caller may add a plan only when it can read it under the plan access rules. Called for
      * each prerequisite not already on the plan; false refuses it as not found.
@@ -134,7 +135,7 @@ export interface SetPlanPrerequisitesOptions extends DatabaseOption {
  * start's waiting check, and a change made after an admission is refused.
  */
 export async function setPlanPrerequisites(draftId: string, prerequisiteIds: readonly string[],
-    { database = db, canRead, now = Date.now }: SetPlanPrerequisitesOptions): Promise<PlanPrerequisite[]> {
+    { conn, database = conn ?? db, canRead, now = Date.now }: SetPlanPrerequisitesOptions): Promise<PlanPrerequisite[]> {
     const requested = [...new Set(prerequisiteIds)];
     if (requested.includes(draftId)) throw new PlanPrerequisiteError('PLAN_PREREQUISITE_SELF', 'A plan cannot depend on itself.', 400, { planId: draftId });
     if (requested.length > MAX_PLAN_PREREQUISITES) {

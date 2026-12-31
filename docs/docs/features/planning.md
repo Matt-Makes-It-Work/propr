@@ -349,3 +349,11 @@ This makes Planner Studio useful as a planning layer on its own, even for teams 
 
 - [Planner Studio Walkthrough](/docs/tutorials/planner-studio)
 - [Repository Knowledge](/docs/features/repository-knowledge)
+
+## Import Existing GitHub Issues
+
+Use `propr plan import-issues owner/repo#100 --preview` to inspect a GitHub issue hierarchy. Import an epic to adopt its existing issues as a plan. For an initiative, add `--initiative`. Each open epic group gets a plan, and features attached directly to the initiative share a separate plan. Completed groups appear in the membership list without a draft.
+
+The plans share an integration branch, named `initiative/<issue>-<slug>` by default. Set `--integration-branch <name>` to choose another branch. The repository default branch is the target. Each active initiative reserves its root issue and integration branch.
+
+When the first newly completed member lands, ProPR opens the Initiative PR from the integration branch to the default branch. Once all members have landed, review and merge that PR to complete the root issue. A merged, closed or abandoned initiative releases its root for re-import. You can abandon an initiative before any member starts or waits.

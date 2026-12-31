@@ -1,3 +1,4 @@
+import { initiativeDocs } from './plannerInitiatives.js';
 import { z } from 'zod';
 import { apiSchemas, apiQuerySets } from './schemas.js';
 import type { RouteDoc } from './types.js';
@@ -5,7 +6,7 @@ const options = z.object({
   repository: z.string().regex(/^[\w.-]+\/[\w.-]+$/),
   mode: z.enum(['epic', 'initiative']).optional(),
 });
-export const importBody = options.extend({ issueNumber: z.number().int().positive(), childrenAreEpics: z.boolean().optional(), baseBranch: z.string().optional() }).strict();
+export const importBody = options.extend({ issueNumber: z.number().int().positive(), childrenAreEpics: z.boolean().optional(), baseBranch: z.string().optional(), integrationBranch: z.string().optional() }).strict();
 export const previewQuery = options.extend({ issue: z.string().regex(/^[1-9]\d*$/), childrenAreEpics: z.enum(['true','false']).optional() }).strict();
 
 apiSchemas.add(importBody, { id: 'GitHubIssueImportRequest' });
@@ -28,7 +29,7 @@ const preview = classification.extend({
   }),
 });
 apiSchemas.add(preview, { id: 'GitHubIssueImportPreview' });
-const imported = z.object({ draftId: z.string(), reused: z.boolean(), rootIssue: z.number(), items: z.array(item), warnings: z.array(warning) });
+const imported = z.union([z.object({ draftId: z.string(), reused: z.boolean(), rootIssue: z.number(), items: z.array(item), warnings: z.array(warning) }), z.object({ initiativeId: z.string(), members: z.array(z.object({ draftId: z.string().nullable(), name: z.string(), alreadyDone: z.boolean() })), integrationBranch: z.string(), targetBranch: z.string(), reused: z.boolean(), warnings: z.array(warning) })]);
 apiSchemas.add(imported, { id: 'ImportedGitHubIssues' });
 
 const failures = {
@@ -38,13 +39,14 @@ const failures = {
   502: { description: 'GitHub unavailable.' },
 };
 export const githubImportDocs: Record<string, RouteDoc> = {
+  ...initiativeDocs,
   'GET /api/planner/github-issues/hierarchy': {
     operationId: 'previewGitHubIssueImport', summary: 'Preview a GitHub issue hierarchy', tags: ['Planner'],
     errors: 'envelope', query: previewQuery,
     responses: { ...failures, 200: { description: 'Hierarchy, classification and validation results.', schema: preview } },
   },
   'POST /api/planner/drafts/import-github': {
-    operationId: 'importGitHubIssues', summary: 'Adopt an existing GitHub epic', tags: ['Planner'], errors: 'envelope',
+    operationId: 'importGitHubIssues', summary: 'Import a GitHub epic or initiative', tags: ['Planner'], errors: 'envelope',
     headers: [{ name: 'Idempotency-Key', description: 'Replay a prior import.' }], requestBody: { schema: importBody },
     responses: { ...failures, 409: { description: 'Dependency cycle, unsupported mode, ownership or idempotency conflict.' },
       200: { description: 'Existing plan.', schema: imported }, 201: { description: 'Imported plan.', schema: imported } },

@@ -1,3 +1,4 @@
+import { registerInitiativeLandingHook } from './initiativePullRequest.js';
 /**
  * Closing the epic tracking issue (see `epicTrackingIssue.ts`) once its plan lands.
  *
@@ -169,4 +170,5 @@ const closeOnLanding = async (landing: PlanLanding) => { await closeEpicTracking
 /** Subscribes the tracking issue closure to plan landings; subscribing again changes nothing. */
 export function registerEpicTrackingIssueLandingSubscriber(): void {
     subscribePlanLanded(closeOnLanding);
+    registerInitiativeLandingHook();
 }
