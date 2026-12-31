@@ -1,3 +1,4 @@
+import { githubImportDocs } from './plannerGitHubImport.js';
 import { CreatedPlannerDraft, CreatePlannerDraftRequest } from './schemas.js';
 import { EpicQueueActionError, EpicQueueActionResult, EpicQueueBlockedEventPage, EpicQueueBlockedEventsQuery, EpicQueueRetryRequest,
   EpicQueueSkipRequest, ImplementPlanIssueRequest, PlanIssuesQuery, PlanStartRefusal, QueueRemainingRequest } from './schemasPlanQueue.js';
@@ -13,6 +14,7 @@ const refusals = {
 };
 
 export const PLAN_QUEUE_ROUTE_DOCS: Record<string, RouteDoc> = {
+  ...githubImportDocs,
   'POST /api/planner/drafts/:id/peer-review': {
     operationId: 'peerReviewPlan',
     summary: 'Run a reviewer panel on a plan in review',

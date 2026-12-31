@@ -57,7 +57,7 @@ export function analyzeEpicImport(root: HierarchyIssue, repository: string, { ad
 }
 
 export interface PersistImportedPlanInput {
-  repository: string; userId: string; analysis: ReturnType<typeof analyzeEpicImport>;
+  repository: string; userId: string; baseBranch?: string; analysis: ReturnType<typeof analyzeEpicImport>;
 }
 export async function checkImportOwnership(conn: Knex, { repository, userId, analysis }: PersistImportedPlanInput) {
   const numbers = analysis.items.map(item => item.issue_number);
@@ -85,6 +85,7 @@ export async function persistImportedPlan(conn: Knex, input: PersistImportedPlan
   const { repository, userId, analysis: { items, trackingParent, name, initialPrompt } } = input;
   const draftId = randomUUID();
   const context = {
+    ...(input.baseBranch && { baseBranch: input.baseBranch }),
     githubImport: { rootIssueNumber: input.analysis.rootIssueNumber },
     dependencyLinks: { source: 'github_import', readComplete: items.every(i => i.dependencyReadComplete), readAt: new Date().toISOString() },
     ...(trackingParent && { epicTrackingIssue: trackingParent.number, adoptedTrackingIssue: trackingParent.number,

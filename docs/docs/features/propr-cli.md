@@ -262,6 +262,8 @@ propr plan list -l 50 --offset 50                # Page through plans (max 100 p
 propr plan create "Add dark mode" --wait         # Create a plan and wait for generation
 propr plan create "Fix bug" -b develop           # Target a specific branch
 propr plan import --file epic.md --wait          # Upload an existing plan and open it for review
+propr plan import-issues owner/repo#120 --preview --json  # Inspect the hierarchy before adoption
+propr plan import-issues 120 -p owner/repo -b develop     # Adopt the epic on the develop branch
 cat epic.md | propr plan import --stdin --wait --json
 propr plan get <draft-id>                        # Plan details (--json for JSON)
 propr plan generate <draft-id> --wait            # (Re)trigger generation for a draft
@@ -270,6 +272,8 @@ propr plan issues <draft-id>                     # List the plan's issues
 propr plan abort <draft-id>                      # Abort an ongoing generation
 propr plan delete <draft-id> --force             # Delete without confirmation
 ```
+
+`plan import-issues` accepts a GitHub issue URL, `owner/repo#number`, or a number in the selected project. It adopts an existing epic and its sub-issues as a published plan. Preview prints the analysis without creating a draft. Import prints the draft ID and a command to start work. Repeating an import reuses the matching plan.
 
 | Option | Applies to | Description |
 |--------|-----------|-------------|

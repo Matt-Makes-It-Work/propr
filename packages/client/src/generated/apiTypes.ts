@@ -1112,6 +1112,74 @@ export interface FollowupHandoffStatus {
   updatedAt: number;
 }
 
+export interface GitHubIssueImportPreview {
+  classification: "epic" | "initiative" | "single";
+  source: "type" | "shape";
+  ambiguous: boolean;
+  suggestedMode: "epic" | "initiative";
+  allowedModes: Array<"epic" | "initiative">;
+  root: {
+    number: number;
+    title: string;
+    children: unknown[];
+    [key: string]: unknown;
+  };
+  issueCount: number;
+  warnings: {
+    code: string;
+    message: string;
+    issueNumber: number;
+  }[];
+  analysis: {
+    mode: "epic" | "initiative";
+    classification: {
+      classification: "epic" | "initiative" | "single";
+      source: "type" | "shape";
+      ambiguous: boolean;
+      suggestedMode: "epic" | "initiative";
+      allowedModes: Array<"epic" | "initiative">;
+    };
+    importable: boolean;
+    warnings: {
+      code: string;
+      message: string;
+      issueNumber: number;
+    }[];
+    errors: {
+      code: string;
+      message: string;
+      issueNumbers?: number[];
+    }[];
+    groups: Array<{
+      kind: "epic" | "standalone";
+      rootIssueNumber: number;
+      items: {
+        issue_number: number;
+        title: string;
+        dependsOn: string[];
+        [key: string]: unknown;
+      }[];
+      alreadyDone: boolean;
+      dependsOn: number[];
+      trackingParent: {
+        number: number;
+        title: string;
+        children: unknown[];
+        [key: string]: unknown;
+      } | null;
+      [key: string]: unknown;
+    }>;
+  };
+}
+
+export interface GitHubIssueImportRequest {
+  repository: string;
+  mode?: "epic" | "initiative";
+  issueNumber: number;
+  childrenAreEpics?: boolean;
+  baseBranch?: string;
+}
+
 /** Liveness probe result. */
 export interface Health {
   status: "ok";
@@ -1223,6 +1291,23 @@ export interface ImplementPlanIssueRequest {
   /** Start despite preflight errors. Applies to epic and auto-merge starts only; the acknowledgement is recorded in the plan's history. */
   acknowledgePreflight?: boolean;
   [key: string]: unknown;
+}
+
+export interface ImportedGitHubIssues {
+  draftId: string;
+  reused: boolean;
+  rootIssue: number;
+  items: {
+    issue_number: number;
+    title: string;
+    dependsOn: string[];
+    [key: string]: unknown;
+  }[];
+  warnings: {
+    code: string;
+    message: string;
+    issueNumber: number;
+  }[];
 }
 
 export interface InstanceDatabaseExport {
@@ -2989,6 +3074,14 @@ export interface ListTasksQuery {
   assignee?: string;
   /** With `task`: refresh that run's assignees from GitHub first. */
   syncAssignees?: "true" | "false";
+}
+
+/** Query parameters of `previewGitHubIssueImport`. */
+export interface GitHubIssueImportQuery {
+  repository: string;
+  mode?: "epic" | "initiative";
+  issue: string;
+  childrenAreEpics?: "true" | "false";
 }
 
 /** Query parameters of `waitRepositoryEvents`. */

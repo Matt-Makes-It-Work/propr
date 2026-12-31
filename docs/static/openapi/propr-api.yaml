@@ -29,8 +29,8 @@ info:
     name: Apache-2.0
     identifier: Apache-2.0
   x-route-coverage:
-    total: 386
-    documented: 146
+    total: 388
+    documented: 148
     undocumented: 240
 servers:
   - url: "{origin}"
@@ -8148,6 +8148,76 @@ paths:
           $ref: "#/components/responses/LegacyUnexpectedError"
       x-propr-auth: member
       x-legacy-error: true
+  /api/planner/drafts/import-github:
+    post:
+      operationId: importGitHubIssues
+      summary: Adopt an existing GitHub epic
+      tags:
+        - Planner
+      security:
+        - sessionCookie: []
+        - bearerAuth: []
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: false
+          description: Replay a prior import.
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/GitHubIssueImportRequest"
+      responses:
+        "200":
+          description: Existing plan.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ImportedGitHubIssues"
+        "201":
+          description: Imported plan.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ImportedGitHubIssues"
+        "400":
+          description: Invalid input or base branch.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+        "401":
+          $ref: "#/components/responses/EnvelopeUnauthorized"
+        "404":
+          description: Repository inaccessible or issue not found.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+        "409":
+          description: Dependency cycle, unsupported mode, ownership or idempotency conflict.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+        "422":
+          description: The hierarchy exceeds the import limit or has no importable groups.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+        "502":
+          description: GitHub unavailable.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+        default:
+          $ref: "#/components/responses/EnvelopeUnexpectedError"
+      x-propr-auth: member
   /api/planner/drafts/repositories:
     get:
       operationId: getApiPlannerDraftsRepositories
@@ -9192,6 +9262,81 @@ paths:
       x-propr-auth: member
       x-undocumented: true
       x-legacy-error: true
+  /api/planner/github-issues/hierarchy:
+    get:
+      operationId: previewGitHubIssueImport
+      summary: Preview a GitHub issue hierarchy
+      tags:
+        - Planner
+      security:
+        - sessionCookie: []
+        - bearerAuth: []
+      parameters:
+        - name: repository
+          in: query
+          required: true
+          schema:
+            type: string
+            pattern: ^[\w.-]+\/[\w.-]+$
+        - name: mode
+          in: query
+          required: false
+          schema:
+            type: string
+            enum:
+              - epic
+              - initiative
+        - name: issue
+          in: query
+          required: true
+          schema:
+            type: string
+            pattern: ^[1-9]\d*$
+        - name: childrenAreEpics
+          in: query
+          required: false
+          schema:
+            type: string
+            enum:
+              - "true"
+              - "false"
+      responses:
+        "200":
+          description: Hierarchy, classification and validation results.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GitHubIssueImportPreview"
+        "400":
+          description: Invalid input or base branch.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+        "401":
+          $ref: "#/components/responses/EnvelopeUnauthorized"
+        "404":
+          description: Repository inaccessible or issue not found.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+        "422":
+          description: The hierarchy exceeds the import limit or has no importable groups.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+        "502":
+          description: GitHub unavailable.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+        default:
+          $ref: "#/components/responses/EnvelopeUnexpectedError"
+      x-propr-query-type: GitHubIssueImportQuery
+      x-propr-auth: member
   /api/planner/preview:
     post:
       operationId: postApiPlannerPreview
@@ -15405,6 +15550,247 @@ components:
         - updatedAt
       additionalProperties: false
       description: Operator-facing status of one durable follow-up publication handoff.
+    GitHubIssueImportPreview:
+      type: object
+      properties:
+        classification:
+          type: string
+          enum:
+            - epic
+            - initiative
+            - single
+        source:
+          type: string
+          enum:
+            - type
+            - shape
+        ambiguous:
+          type: boolean
+        suggestedMode:
+          type: string
+          enum:
+            - epic
+            - initiative
+        allowedModes:
+          type: array
+          items:
+            type: string
+            enum:
+              - epic
+              - initiative
+        root:
+          type: object
+          properties:
+            number:
+              type: number
+            title:
+              type: string
+            children:
+              type: array
+              items: {}
+          required:
+            - number
+            - title
+            - children
+          additionalProperties: {}
+        issueCount:
+          type: number
+        warnings:
+          type: array
+          items:
+            type: object
+            properties:
+              code:
+                type: string
+              message:
+                type: string
+              issueNumber:
+                type: number
+            required:
+              - code
+              - message
+              - issueNumber
+            additionalProperties: false
+        analysis:
+          type: object
+          properties:
+            mode:
+              type: string
+              enum:
+                - epic
+                - initiative
+            classification:
+              type: object
+              properties:
+                classification:
+                  type: string
+                  enum:
+                    - epic
+                    - initiative
+                    - single
+                source:
+                  type: string
+                  enum:
+                    - type
+                    - shape
+                ambiguous:
+                  type: boolean
+                suggestedMode:
+                  type: string
+                  enum:
+                    - epic
+                    - initiative
+                allowedModes:
+                  type: array
+                  items:
+                    type: string
+                    enum:
+                      - epic
+                      - initiative
+              required:
+                - classification
+                - source
+                - ambiguous
+                - suggestedMode
+                - allowedModes
+              additionalProperties: false
+            importable:
+              type: boolean
+            warnings:
+              type: array
+              items:
+                type: object
+                properties:
+                  code:
+                    type: string
+                  message:
+                    type: string
+                  issueNumber:
+                    type: number
+                required:
+                  - code
+                  - message
+                  - issueNumber
+                additionalProperties: false
+            errors:
+              type: array
+              items:
+                type: object
+                properties:
+                  code:
+                    type: string
+                  message:
+                    type: string
+                  issueNumbers:
+                    type: array
+                    items:
+                      type: number
+                required:
+                  - code
+                  - message
+                additionalProperties: false
+            groups:
+              type: array
+              items:
+                type: object
+                properties:
+                  kind:
+                    type: string
+                    enum:
+                      - epic
+                      - standalone
+                  rootIssueNumber:
+                    type: number
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        issue_number:
+                          type: number
+                        title:
+                          type: string
+                        dependsOn:
+                          type: array
+                          items:
+                            type: string
+                      required:
+                        - issue_number
+                        - title
+                        - dependsOn
+                      additionalProperties: {}
+                  alreadyDone:
+                    type: boolean
+                  dependsOn:
+                    type: array
+                    items:
+                      type: number
+                  trackingParent:
+                    anyOf:
+                      - type: object
+                        properties:
+                          number:
+                            type: number
+                          title:
+                            type: string
+                          children:
+                            type: array
+                            items: {}
+                        required:
+                          - number
+                          - title
+                          - children
+                        additionalProperties: {}
+                      - type: "null"
+                required:
+                  - kind
+                  - rootIssueNumber
+                  - items
+                  - alreadyDone
+                  - dependsOn
+                  - trackingParent
+                additionalProperties: {}
+          required:
+            - mode
+            - classification
+            - importable
+            - warnings
+            - errors
+            - groups
+          additionalProperties: false
+      required:
+        - classification
+        - source
+        - ambiguous
+        - suggestedMode
+        - allowedModes
+        - root
+        - issueCount
+        - warnings
+        - analysis
+      additionalProperties: false
+    GitHubIssueImportRequest:
+      type: object
+      properties:
+        repository:
+          type: string
+          pattern: ^[\w.-]+\/[\w.-]+$
+        mode:
+          type: string
+          enum:
+            - epic
+            - initiative
+        issueNumber:
+          type: integer
+          exclusiveMinimum: 0
+        childrenAreEpics:
+          type: boolean
+        baseBranch:
+          type: string
+      required:
+        - repository
+        - issueNumber
+      additionalProperties: false
     Health:
       type: object
       properties:
@@ -15731,6 +16117,56 @@ components:
           description: Start despite preflight errors. Applies to epic and auto-merge starts only; the acknowledgement is recorded in the plan's history.
           type: boolean
       additionalProperties: {}
+    ImportedGitHubIssues:
+      type: object
+      properties:
+        draftId:
+          type: string
+        reused:
+          type: boolean
+        rootIssue:
+          type: number
+        items:
+          type: array
+          items:
+            type: object
+            properties:
+              issue_number:
+                type: number
+              title:
+                type: string
+              dependsOn:
+                type: array
+                items:
+                  type: string
+            required:
+              - issue_number
+              - title
+              - dependsOn
+            additionalProperties: {}
+        warnings:
+          type: array
+          items:
+            type: object
+            properties:
+              code:
+                type: string
+              message:
+                type: string
+              issueNumber:
+                type: number
+            required:
+              - code
+              - message
+              - issueNumber
+            additionalProperties: false
+      required:
+        - draftId
+        - reused
+        - rootIssue
+        - items
+        - warnings
+      additionalProperties: false
     InstanceDatabaseExport:
       type: object
       properties:
