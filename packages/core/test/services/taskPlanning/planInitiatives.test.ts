@@ -61,8 +61,15 @@ test('typed leaf epics, conflict handling, re-import and retry', async t => {
   assert.equal(imported.members[0].draftId, epic.draftId);
   assert.equal((await db('plan_issues')).length, 2);
   await assert.rejects(run, { code: 'INITIATIVE_ALREADY_ACTIVE', details: { initiativeId: imported.initiativeId } });
+  const draft = db('task_drafts').where({ draft_id: epic.draftId });
+  await draft.clone().update({ start_admission: JSON.stringify({ id: 'active', admittedAt: new Date().toISOString() }) });
+  assert.equal(await abandonInitiative(db, imported.initiativeId, 'u'), 409);
+  assert.equal((await db('plan_issues')).length, 2);
+  await draft.clone().update({ start_admission: null });
   assert.equal(await abandonInitiative(db, imported.initiativeId, 'u'), 200);
+  assert.equal((await db('task_drafts')).length, 0);
   await run();
+  assert.deepEqual(await db('plan_issues').orderBy('issue_number').pluck('issue_number'), [2, 3]);
   await db('plan_initiatives').whereNotNull('active_root_key').update({ status: 'merged', active_root_key: null });
   await run();
   const row = await db('plan_initiatives').whereNotNull('active_root_key').first();

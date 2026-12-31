@@ -186,9 +186,13 @@ export async function abandonInitiative(database: Knex, id: string, userId: stri
       .whereIn('start_outcome', ['started','waiting']).first()) return 409;
     const members = await trx('plan_initiative_members').where({ initiative_id: id }).whereNotNull('draft_id').pluck('draft_id');
     for (const draftId of members) {
-      if (await planHasStarted(draftId, { database: trx }) ||
-        await trx('task_drafts').where({ draft_id: draftId }).whereNotNull('pending_start').first()) return 409;
+      const draft = await lockPlanRow<{ start_admission: unknown; pending_start: unknown }>(
+        trx, draftId, ['start_admission', 'pending_start']);
+      if (draft && (draft.pending_start || planStartInProgress(draft) || await planHasStarted(draftId, { database: trx }))) return 409;
     }
+    if (await trx('task_draft_dependencies').whereIn('depends_on_draft_id', members).whereNotIn('draft_id', members).first()) return 409;
+    await trx('task_drafts').whereIn('draft_id', members).delete();
+    await trx('plan_initiative_members').where({ initiative_id: id }).update({ draft_id: null });
     await query.update({ status: 'abandoned', active_root_key: null });
     return 200;
   });

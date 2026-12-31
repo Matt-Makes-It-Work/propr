@@ -1373,7 +1373,7 @@ export interface InitiativeDetail {
   }>;
 }
 
-export interface InitiativeList {
+export type InitiativeList = {
   id: string;
   name: string;
   repository: string;
@@ -1381,7 +1381,7 @@ export interface InitiativeList {
   integrationBranch: string;
   targetBranch: string;
   status: string;
-}[]
+}[];
 
 export interface InitiativeStartResult {
   initiativeId: string;

@@ -65,7 +65,7 @@ export async function checkImportOwnership(conn: Knex, { repository, userId, ana
     .modify(query => {
       if (initiativeRoot !== undefined) query.whereNotIn('draft_id', conn('plan_initiative_members as m')
         .join('plan_initiatives as i', 'i.id', 'm.initiative_id').whereNull('i.active_root_key')
-        .where({ 'i.root_issue': initiativeRoot, 'i.created_by': userId }).whereRaw('lower(i.repository) = lower(?)', [repository])
+        .where({ 'i.status': 'merged', 'i.root_issue': initiativeRoot, 'i.created_by': userId }).whereRaw('lower(i.repository) = lower(?)', [repository])
         .whereNotNull('m.draft_id').select('m.draft_id'));
     }).whereIn('issue_number', numbers).select({ issueNumber: 'issue_number', draftId: 'draft_id' });
   if (!overlaps.length) return null;
