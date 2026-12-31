@@ -1,6 +1,7 @@
+import type { CommentJobData } from '@propr/core';
 import type { FollowupHandoffRecoveryDeps, ResolvedRecoveryDeps } from './followupHandoffDeps.js';
 import {
-    advanceFollowupHandoff, loadFollowupHandoffs, parseClaimedComments, recordCancelledClaims, retryOwnsClaims,
+    advanceFollowupHandoff, loadFollowupHandoffs, parseClaimedComments, parseHandoffJobData, handoffRepositoryKey, recordCancelledClaims, retryOwnsClaims,
     HANDOFF_ACTIVE, HANDOFF_AWAITING_OPERATOR, HANDOFF_RELEASED,
     type FollowupHandoffRecord,
 } from './followupHandoffStore.js';
@@ -21,6 +22,8 @@ import { taskAttemptEnded } from './followupHandoffTaskState.js';
 
 /** Hold reasons that say only that the attempt's own worktree can no longer publish. */
 const WORKTREE_GAVE_UP_HOLDS = new Set(['worktree_not_on_branch', 'worktree_missing', 'worktree_restore_failed', 'head_advanced_externally', 'recorded_commit_mismatch']);
+// These holds must never be released by age or an ordinary PR comment.
+const REVIEWED_RETRY_HOLDS = new Set(['reviewed_implementation_invalid', 'reviewed_implementation_incomplete', 'reviewed_implementation_missing']);
 const RELEASABLE_HOLDS = new Set([...WORKTREE_GAVE_UP_HOLDS, 'cancelled_by_user']);
 
 /** Holds older than this are released by the background pass even when no new comment is waiting. */
@@ -41,6 +44,17 @@ const HOLD_EXPLANATIONS: Record<string, string> = {
 /** Whether the held attempt is over; a missing task state counts as ended (see taskAttemptEnded). */
 const heldTaskEnded = (record: FollowupHandoffRecord, resolved: ResolvedRecoveryDeps) => taskAttemptEnded(resolved, record.task_id);
 
+async function reviewedRetryReleasable(record: FollowupHandoffRecord, resolved: ResolvedRecoveryDeps, retry?: CommentJobData) {
+    const previous = parseHandoffJobData(record).reviewedCoder;
+    if (!retry?.reviewedCoder || !previous?.occurrence || previous.occurrence === retry.reviewedCoder.occurrence
+        || previous.issue?.number !== retry.reviewedCoder.issue.number || retry.branchName !== record.branch_name
+        || retry.pullRequestNumber !== record.pull_request || handoffRepositoryKey(retry.repoOwner, retry.repoName) !== record.repository
+        || !['agent_running', 'agent_exited', 'committed'].includes(record.phase) || !await heldTaskEnded(record, resolved)) return false;
+    // Verify the newly authorized occurrence against the current draft, plan blob and live issue trigger.
+    await (await import('@propr/core')).verifyReviewedCoder(retry);
+    return true;
+}
+
 /**
  * Whether the job of `currentTaskId` may release this predecessor instead of
  * waiting. A job of the same task is the request's automatic retry: it takes
@@ -48,7 +62,7 @@ const heldTaskEnded = (record: FollowupHandoffRecord, resolved: ResolvedRecovery
  * redelivery whose worktree is still on the branch keeps normal recovery).
  * Any later job releases a hold whose attempt is over and cannot publish.
  */
-export async function predecessorReleasable(record: FollowupHandoffRecord, resolved: ResolvedRecoveryDeps, currentTaskId: string): Promise<boolean> {
+export async function predecessorReleasable(record: FollowupHandoffRecord, resolved: ResolvedRecoveryDeps, currentTaskId: string, retry?: CommentJobData): Promise<boolean> {
     if (record.operator_authorized || retryOwnsClaims(record)) return false;
     const reason = record.status_reason ?? '';
     if (record.status === HANDOFF_ACTIVE) {
@@ -57,6 +71,7 @@ export async function predecessorReleasable(record: FollowupHandoffRecord, resol
     }
     if (record.status !== HANDOFF_AWAITING_OPERATOR) return false;
     if (record.task_id === currentTaskId) return WORKTREE_GAVE_UP_HOLDS.has(reason);
+    if (REVIEWED_RETRY_HOLDS.has(reason)) return reviewedRetryReleasable(record, resolved, retry);
     return RELEASABLE_HOLDS.has(reason) && await heldTaskEnded(record, resolved);
 }
 

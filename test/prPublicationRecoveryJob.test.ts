@@ -97,6 +97,7 @@ await mock.module('../src/jobs/runCostCap.js', { namedExports: {
     pullRequestRunCostCapTarget: () => ({}),
 } });
 await mock.module('@propr/core', { namedExports: {
+    reviewedPlanForPr: async () => undefined, verifyReviewedCoder: assert.fail,
     ...admissionNesting,
     ...pushSalvageExports,
     preventWithdrawnJob: async () => null,
@@ -315,6 +316,7 @@ const modules: Record<string, Record<string, unknown>> = {
     prCommentNoAuthorizedFindings: { handleNoAuthorizedFindings: noOp },
     prTaskTitleHelpers: Object.fromEntries(['buildDeterministicPrTaskSubtitle', 'buildPrTaskTitle', 'buildPrTaskTitleContext', 'buildPrTaskTitleContextHistoryMetadata', 'getPrTaskWorkflowLabel', 'resolvePrTaskWorkflow'].map(name => [name, noOp])),
     prProcessingLock: {
+        renewPRProcessingLock: async () => true,
         acquirePRProcessingLock: async (_redis: unknown, key: string) => { events.push(key); if (heldLocks.has(key)) return false; heldLocks.add(key); return true; },
         acquireCurrentPRProcessingLock: async (_redis: unknown, { lockKey, onContended }: { lockKey: string; onContended: (key: string) => void }, resolveLockKey: () => Promise<string>) => {
             const key = await resolveLockKey();

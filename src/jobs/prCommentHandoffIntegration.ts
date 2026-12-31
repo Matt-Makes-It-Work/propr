@@ -372,7 +372,7 @@ export async function gatePredecessorHandoff(params: PredecessorHandoffGateParam
         // state. Persistent supersession falls through as a blocking reason.
         for (let attempt = 0; ; attempt += 1) {
             adoption = await adoptPredecessorFollowupHandoff(
-                { ...ref, currentTaskId: taskId, log: correlatedLogger, lockToken: params.lockToken, isOwnershipLost: () => leaseLost || params.executionSignal?.aborted === true },
+                { ...ref, currentTaskId: taskId, reviewedRetry: job.data.reviewedCoder ? job.data : undefined, log: correlatedLogger, lockToken: params.lockToken, isOwnershipLost: () => leaseLost || params.executionSignal?.aborted === true },
                 { redis: redisClient, stateManager },
             );
             if (attempt >= 2 || !('resumed' in adoption) || adoption.resumed?.outcome !== 'superseded') break;

@@ -41,6 +41,7 @@ const octokit = { request: mockOctokitRequest };
 
 // --- Modules behind the real check-run handler ---
 
+await mock.module('../packages/core/src/daemon/intakePlanning.js', { namedExports: { reviewedPlanForPr: async () => undefined } });
 await mock.module('simple-git', { namedExports: { simpleGit: mock.fn(() => ({})), SimpleGit: class {} } });
 await mock.module('ioredis', {
     namedExports: {

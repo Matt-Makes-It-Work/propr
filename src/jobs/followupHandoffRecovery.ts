@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { Knex } from 'knex';
-import { db, logger } from '@propr/core';
+import { db, logger, type CommentJobData } from '@propr/core';
 import {
     adoptPRProcessingLock, releasePRProcessingLock, renewPRProcessingLock, startPRProcessingLockHeartbeat,
 } from './prProcessingLock.js';
@@ -176,6 +176,7 @@ export interface PredecessorAdoptionParams {
     repoName: string;
     pullRequestNumber: number;
     currentTaskId: string;
+    reviewedRetry?: CommentJobData;
     log: LoggerLike;
     /** The caller's current PR processing lease token, installed as the handoff's durable owner before any recovery mutation. */
     lockToken: string;
@@ -246,7 +247,7 @@ export async function adoptPredecessorFollowupHandoff(
         }
         // An operator hold is a standing obligation unless its attempt is over
         // and can publish nothing more; then this writer releases it instead.
-        const releasable = await predecessorReleasable(record, resolved, params.currentTaskId);
+        const releasable = await predecessorReleasable(record, resolved, params.currentTaskId, params.reviewedRetry);
         if (record.status === HANDOFF_AWAITING_OPERATOR && !releasable) return { blocked: 'predecessor_awaiting_operator' };
         const inspection = await resolved.inspectLiveness(record.task_id, record);
         const identityConflict = containerIdentityConflict(record, inspection);
@@ -301,6 +302,7 @@ export async function adoptPredecessorFollowupHandoff(
  * held names the branch.
  */
 async function releaseForWriter(record: FollowupHandoffRecord, resolved: ResolvedRecoveryDeps, params: PredecessorAdoptionParams): Promise<PredecessorAdoption> {
+    if (params.isOwnershipLost?.()) return { resumed: { outcome: 'ownership_lost' } };
     const claimIds = await releasePredecessorInline(record, resolved, params.currentTaskId, params.log);
     if (!claimIds) {
         return { blocked: record.status === HANDOFF_AWAITING_OPERATOR ? 'predecessor_awaiting_operator' : 'predecessor_branch_still_held' };

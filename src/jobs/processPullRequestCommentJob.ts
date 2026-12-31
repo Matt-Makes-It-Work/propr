@@ -461,7 +461,9 @@ async function executeProcessing(params: ExecuteProcessingParams): Promise<JobRe
             repoOwner, repoName, pullRequestNumber, head: prData!.data.head, linkedIssues: linkedIssueResult.issueBodies, github: octokit as unknown as IssueBodyGitHub, logger: correlatedLogger,
         });
         const visualPreviewSettings = refineWorkflowPreviews(await loadRepositoryVisualPreviewSettings(`${repoOwner}/${repoName}`), repositoryWorkflow);
-        const prompt = reviewed ? [reviewed.prompt, repositoryWorkflowPrompt(repositoryWorkflow)].filter(Boolean).join('\n\n') : [publication.status, buildPrompt({ pullRequestNumber, combinedCommentBody: localizedCombinedCommentBody, commentHistory, originalTaskSpec: localizedOriginalTaskSpec, worktreeInfo: state.worktreeInfo, repoOwner, repoName, commentCount: state.unprocessedComments.length, commandMode: job.data.commandMode || 'default', instructionFix, instructionReport: instructionReportPrompt(instructions), reviewCommentsSection, scopeDecisionsSection, scopeExclusionsSection, visualPreviewSettings }), repositoryWorkflowPrompt(repositoryWorkflow)].filter(Boolean).join('\n\n');
+        const prompt = reviewed ? (await import('./reviewedCoderChecks.js')).reviewedCoderPrompt({
+            pullRequestNumber, worktreeInfo: state.worktreeInfo, repoOwner, repoName, scopeDecisionsSection, scopeExclusionsSection, visualPreviewSettings,
+        }, reviewed.prompt, repositoryWorkflow) : [publication.status, buildPrompt({ pullRequestNumber, combinedCommentBody: localizedCombinedCommentBody, commentHistory, originalTaskSpec: localizedOriginalTaskSpec, worktreeInfo: state.worktreeInfo, repoOwner, repoName, commentCount: state.unprocessedComments.length, commandMode: job.data.commandMode || 'default', instructionFix, instructionReport: instructionReportPrompt(instructions), reviewCommentsSection, scopeDecisionsSection, scopeExclusionsSection, visualPreviewSettings }), repositoryWorkflowPrompt(repositoryWorkflow)].filter(Boolean).join('\n\n');
 
         const { worktreePath, branchName } = state.worktreeInfo;
         // An allowed `needsWrite` plugin command's single-use write grant is consumed by this run only.
@@ -486,8 +488,10 @@ async function executeProcessing(params: ExecuteProcessingParams): Promise<JobRe
             extensions: taskRunExtensionRequest({ kind: 'pull_request', repository: `${repoOwner}/${repoName}`, labels: prData!.data.labels, base: commandExtensionBase }),
         }));
         state.claudeResult = claudeResult;
-        const completed = claudeResult.success === true && !(reviewed && workflowReportsBlockers(repositoryWorkflow)
-            && (await import('@propr/core')).detectBlockerReport(claudeResult, true));
+        const gap = reviewed && (await import('./reviewedCoderChecks.js')).reviewedCompletionGap(
+            claudeResult, reviewed.state.issueBody, repositoryWorkflow?.config.validation?.length ?? 0,
+        );
+        const completed = claudeResult.success === true && !gap;
         await markExecutionHandoffAgentExited(state, completed, completed ? noChangeAnalysisSummary(claudeResult) : null);
 
         // The run's spend is recorded whatever happens next; the failure handler's
@@ -507,6 +511,7 @@ async function executeProcessing(params: ExecuteProcessingParams): Promise<JobRe
             }
         });
 
+        if (gap) throw new Error('Reviewed implementation is incomplete: ' + gap);
         const postResult = await handlePostExecution(
             { state, job, taskId, stateManager, context: { ...context, publication }, unprocessedReviewComments: selectedReviewComments, llm, redisClient, prProcessingLockKey: lockKey, prProcessingLockToken: lockToken, visualPreviewSettings, linkedIssue: linkedIssueResult.linkedIssue,
                 reportsBlockers: workflowReportsBlockers(repositoryWorkflow), review: repositoryWorkflow?.config.review },

@@ -44,6 +44,8 @@ const octokit = {
     },
 };
 
+let reviewedPlan: { stage: string; commit: string } | undefined;
+await mock.module('../packages/core/src/daemon/intakePlanning.js', { namedExports: { reviewedPlanForPr: async () => reviewedPlan } });
 await mock.module('ioredis', { namedExports: { Redis: function Redis() {
     return {
         on: () => {}, quit: async () => {}, disconnect: () => {},
@@ -98,6 +100,27 @@ beforeEach(() => {
     enabled = true; nonBlocking = []; head = SHA; runs = []; listings = []; comments = []; edits = 0; postError = null; postErrorAfter = Infinity;
     redisValues.clear();
     hookCalls.length = 0;
+});
+
+test('reviewed plan CI cannot start a follow-up or wake UltraFix, even on a late plan event', async () => {
+    runs = [run(1, 'build')];
+    try {
+        reviewedPlan = { stage: 'coding', commit: SHA };
+        await suiteEvent();
+        await runEvent(run(2, 'tests', 'success'));
+        reviewedPlan.stage = 'code-review';
+        await runEvent(runs[0]);
+        await suiteEvent('success');
+        assert.deepEqual(comments, []);
+        assert.deepEqual(hookCalls, []);
+        reviewedPlan.commit = 'older-plan';
+        await runEvent(runs[0]);
+        await suiteEvent('success');
+        assert.equal(comments.length, 1);
+        assert.equal(hookCalls.length, 1);
+    } finally {
+        reviewedPlan = undefined;
+    }
 });
 
 test('a failing suite posts exactly one follow-up with every failing run and its log', async () => {

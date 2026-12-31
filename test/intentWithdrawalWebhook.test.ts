@@ -54,6 +54,7 @@ await mock.module('../packages/core/src/auth/githubAuth.js', { namedExports: {
         throw new Error('GitHub auth not configured');
     } }),
 } });
+await mock.module('../packages/core/src/daemon/intakePlanning.js', { namedExports: { reviewedPlanForPr: async () => undefined } });
 const { initializeWebhookHandler, processWebhookEvent } = await import('../packages/core/src/webhook/webhookHandler.js');
 const { db, closeConnection } = await import('../packages/core/src/db/connection.js');
 const { loadSettingsFromConfig, loadPrimaryProcessingLabelsFromConfig } = await import('../packages/core/src/daemon/configLoader.js');

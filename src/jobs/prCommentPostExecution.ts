@@ -147,6 +147,10 @@ async function commitAndPush(
 
     let reviewDigestSection = '';
     if (commitResult) {
+        if (completionInputs.jobData?.reviewedCoder) {
+            const verified = await (await import('@propr/core')).verifyReviewedCoder(completionInputs.jobData);
+            await (await import('./reviewedCoderChecks.js')).checkReviewedCommit(state.worktreeInfo.worktreePath, verified.state, commitResult.commitHash);
+        }
         // Durable phase checkpoints around the push: restart recovery must know a
         // clean, pushed worktree means completed publication, not missing work.
         await markExecutionHandoffCommitted(state, commitResult.commitHash);
@@ -155,7 +159,6 @@ async function commitAndPush(
             taskId: completionInputs.taskId, worktreePath: state.worktreeInfo.worktreePath, commitHash: commitResult.commitHash,
             validation: state.claudeResult.repositoryValidationResult, review: context.review, correlatedLogger: context.correlatedLogger,
         });
-        if (completionInputs.jobData?.reviewedCoder) await (await import('@propr/core')).verifyReviewedCoder(completionInputs.jobData);
         await context.assertCurrent?.();
         const pushResult = await context.publication.push(state.worktreeInfo.worktreePath, { ...completionInputs, commitResult, changesSummary, commitMessage, reviewDigestSection }, completionInputs.jobData.reviewedCoder ? { rebaseOnNonFastForward: false } : { salvage: context.salvage, integrateConflicts: context.integrateConflicts });
         if (pushResult.commitHash) {
@@ -376,6 +379,8 @@ async function publishPostExecution(params: PostExecutionParams, taskUrl: string
     const terminationReason = resolveAgentTerminationReason(state.claudeResult);
     const terminalReason = taskTerminalReasonForAgentTermination(terminationReason);
     const partial = disposition === 'partial';
+    if (job.data.reviewedCoder && (partial || state.followupHandoff?.agent_completed !== 1))
+        throw new Error('Reviewed implementation is incomplete');
     if (disposition === 'failed') {
         throw new Error(`Agent execution failed: ${state.claudeResult.error ? agentFailureLine(state.claudeResult.error) : 'Unknown error'}`);
     }

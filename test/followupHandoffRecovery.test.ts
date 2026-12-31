@@ -21,6 +21,9 @@ const queuedFollowupJobs: Array<{ name: string; data: Record<string, unknown>; o
 
 await mock.module('@propr/core', {
     namedExports: {
+        verifyReviewedCoder: async (job: { reviewedCoder: { occurrence: string } }) => {
+            if (job.reviewedCoder.occurrence !== 'fresh') throw new Error('Reviewed coder dispatch changed');
+        },
         db: database,
         logger: silentLog,
         TaskStates: {
@@ -965,6 +968,34 @@ const adoptAs = (h: Harness, currentTaskId: string) => adoptPredecessorFollowupH
     { repoOwner: 'acme', repoName: 'widgets', pullRequestNumber: 7, currentTaskId, log: silentLog, lockToken: `${currentTaskId}-token` },
     h.deps,
 );
+
+for (const reason of ['reviewed_implementation_missing', 'reviewed_implementation_incomplete', 'reviewed_implementation_invalid']) {
+    test(`only a verified new occurrence can replace a stopped, unpushed ${reason} handoff`, async () => {
+        const h = await createHarness({ taskStates: { 'task-1': 'failed' } });
+        await seedHandoff(h);
+        const issue = { number: 42 };
+        const job = { repoOwner: 'acme', repoName: 'widgets', pullRequestNumber: 7, branchName: BRANCH };
+        const binding = (occurrence: string) => ({ ...job, reviewedCoder: { occurrence, issue } });
+        await database(PR_FOLLOWUP_HANDOFFS_TABLE).where(KEY).update({
+            status: HANDOFF_AWAITING_OPERATOR, status_reason: reason, phase: 'pushed', job_data: JSON.stringify(binding('old')),
+        });
+        const retry = (occurrence: string, live = false, lost = false) => adoptPredecessorFollowupHandoff({
+            ...job, currentTaskId: 'task-2', reviewedRetry: binding(occurrence) as never,
+            log: silentLog, lockToken: 'new-token', isOwnershipLost: () => lost,
+        }, live ? { ...h.deps, inspectLiveness: async () => ({ liveness: 'running' }) } : h.deps);
+        const blocked = { blocked: 'predecessor_awaiting_operator' };
+        assert.deepEqual(await retry('fresh'), blocked);
+        await database(PR_FOLLOWUP_HANDOFFS_TABLE).where(KEY).update({ phase: 'committed' });
+        assert.deepEqual(await adoptAs(h, 'task-2'), blocked);
+        assert.deepEqual(await retry('old'), blocked);
+        await assert.rejects(retry('stale'), /dispatch changed/);
+        assert.deepEqual(await retry('fresh', true), { blocked: 'predecessor_agent_still_running' });
+        assert.deepEqual(await retry('fresh', false, true), { resumed: { outcome: 'ownership_lost' } });
+        assert.equal((await loadFollowupHandoff({ database }, KEY))?.status, HANDOFF_AWAITING_OPERATOR);
+        assert.deepEqual(await retry('fresh'), {});
+        assert.equal((await loadFollowupHandoff({ database }, KEY))?.status, HANDOFF_RELEASED);
+    });
+}
 
 test('the automatic retry of a failed attempt takes over its own not_on_branch hold instead of waiting forever', async () => {
     const h = await createHarness();

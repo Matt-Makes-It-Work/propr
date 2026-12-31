@@ -105,6 +105,16 @@ function jobIntentTarget(job: { name: string; data: unknown }): IntentTarget | n
     return type ? taskIntentTarget(job.data as Record<string, unknown>, type) : null;
 }
 
+// A reviewed coder still implements the source issue while working on its draft PR.
+function reviewedSourceTarget(job: { name: string; data: unknown }): IntentTarget | null {
+    if (job.name !== 'processPullRequestComment') return null;
+    const binding = (job.data as { reviewedCoder?: { issue: Record<string, unknown>; triggers: string[] } }).reviewedCoder;
+    if (!binding) return null;
+    const issue = binding.issue;
+    const triggeringLabel = issue.renewedTrigger ?? binding.triggers.find(label => Array.isArray(issue.labels) && issue.labels.includes(label));
+    return taskIntentTarget({ ...issue, triggeringLabel }, 'issue');
+}
+
 /** Pages through every non-terminal task state; stopping iteration stops the scan. */
 async function* nonTerminalTasks() {
     let cursor = '0';
@@ -367,7 +377,7 @@ export async function cancelWithdrawnIntent(
         if (matches(candidate)) candidates.set(task.taskId, { taskId: task.taskId, target: candidate });
     }
     for (const job of await queue.getJobs(['waiting', 'delayed', 'active', 'prioritized', 'waiting-children'])) {
-        const candidate = jobIntentTarget(job);
+        const candidate = (target.kind === 'issue' && reviewedSourceTarget(job)) || jobIntentTarget(job);
         if (!matches(candidate)) continue;
         const row = await db('tasks').select('task_id').where({ job_id: String(job.id) }).first();
         const taskId = row?.task_id && candidates.has(row.task_id) ? row.task_id : intentJobTaskId(job as unknown as { id?: string; data: Record<string, unknown> });
@@ -428,6 +438,7 @@ export async function reconcileTaskIntents(redis: Redis, repositories: string[],
     for await (const task of nonTerminalTasks()) add(taskIntentTarget(task.issueRef, task.issueRef.type));
     for (const job of await (await getIssueQueue()).getJobs(['waiting', 'delayed', 'active', 'prioritized', 'waiting-children'])) {
         if (['processGitHubIssue', 'processPullRequestComment', 'processMergeConflict'].includes(job.name)) add(jobIntentTarget(job));
+        add(reviewedSourceTarget(job));
     }
     for (const target of targets.values()) {
         try {

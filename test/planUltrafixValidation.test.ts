@@ -19,6 +19,7 @@ await mock.module('@propr/core', {
         getBotUsername: () => 'propr-dev[bot]',
         getFollowupKeywords: () => [],
         findIssueSubmission: mock.fn(async () => undefined),
+        reviewedPlanForPr: mock.fn(async () => undefined),
         findPlanIssueByRepoAndNumber: mock.fn(async () => planIssue),
         gateAutoMergeArming: mock.fn(async () => ({ arm: false, reason: 'skip' })),
         generateCompletionComment: mock.fn(async () => 'Completed.'),

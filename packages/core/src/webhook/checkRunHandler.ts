@@ -53,6 +53,13 @@ export { mergePR, type MergePROptions, type MergePRResult };
 // Export types and internal functions for testing
 export type { PRMergeContext };
 
+// CI can arrive independently of the PR webhook, even after someone marks a plan ready.
+async function pendingReviewedPlan(owner: string, repo: string, number: number, sha: string, branch?: string): Promise<boolean> {
+    const { reviewedPlanForPr } = await import('../daemon/intakePlanning.js');
+    const plan = await reviewedPlanForPr(owner + '/' + repo, number, branch, sha);
+    return Boolean(plan && (plan.stage !== 'code-review' || plan.commit === sha));
+}
+
 // --- Ultrafix check_run hook ---
 
 type UltrafixCheckRunHook = (owner: string, repo: string, prNumber: number, headSha: string) => Promise<void>;
@@ -81,6 +88,7 @@ export async function triggerUltrafixCheckRunHook(
     if (!_ultrafixCheckRunHook) return false;
     const { owner, repo, prNumber, headSha } = target;
     try {
+        if (await pendingReviewedPlan(owner, repo, prNumber, headSha)) return false;
         await _ultrafixCheckRunHook(owner, repo, prNumber, headSha);
         return true;
     } catch (error) {
@@ -243,6 +251,7 @@ async function unmergeablePROutcome(ctx: PRContext, prInfo: PRAutoMergeInfo & { 
 async function processPRAutoMerge(ctx: PRContext, headSha: string, options: { ignoreWorkIds?: readonly string[] } = {}): Promise<AutoMergeEvaluationOutcome> {
     const { owner, repoName, prNumber, log } = ctx;
     const prInfo = withEvaluatedHead(await getPRAutoMergeInfo(owner, repoName, prNumber), headSha);
+    if (await pendingReviewedPlan(owner, repoName, prNumber, headSha, prInfo.headBranch)) return 'inconclusive';
     const unmergeable = await unmergeablePROutcome(ctx, prInfo);
     if (unmergeable) return unmergeable;
 
@@ -357,6 +366,7 @@ async function followUpOnFailures(ctx: PRContext, failures: CiFailureEvidence[],
             log.debug({ owner, repoName, prNumber, failedCiSha: sha, currentPrHead }, 'Failed CI SHA does not match current PR head, skipping follow-up');
             return;
         }
+        if (await pendingReviewedPlan(owner, repoName, prNumber, sha)) return;
         await postCiFailureFollowups({ owner, repo: repoName, prNumber }, failures, correlationId);
     } catch (error) {
         log.warn({ owner, repoName, prNumber, error: (error as Error).message }, 'Failed to post automatic failed-CI follow-up');

@@ -1,4 +1,3 @@
-import { hasReviewedPlanOwner } from './intakePlanning.js';
 import { issuePlanningStrategy } from './issuePlanningStrategy.js';
 import type { Logger } from 'pino';
 import type { Knex } from 'knex';
@@ -130,7 +129,7 @@ export async function admitDurableDetectedIssue(
     if (plan === null) return noWork('plan_occurrence_ambiguous_or_not_ready');
     try {
         const strategy = issuePlanningStrategy(current.labels);
-        const needsIntake = !submission && !plan?.occurrence && (strategy !== 'reviewed-plan' || !await hasReviewedPlanOwner(issue, database));
+        const needsIntake = !submission && !plan?.occurrence && (strategy !== 'reviewed-plan' || !await (await import('./intakePlanning.js')).hasReviewedPlanOwner(issue, database));
         const admitted = await reserveIssueIngress(ledger, {
             issueId: issue.id, observedGeneration, ...retry, ...plan,
             source: { kind: 'label', timelineEvent },

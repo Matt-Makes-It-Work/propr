@@ -26,7 +26,7 @@ await addContinuations(database);
 await addHandoffAgentRuntime(database);
 const root = await mkdtemp(path.join(tmpdir(), 'followup-handoff-no-change-success-'));
 
-const silentLog = { debug() {}, info() {}, warn() {}, error() {}, child() { return silentLog; } };
+const silentLog = { withCorrelation() { return silentLog; }, debug() {}, info() {}, warn() {}, error() {}, child() { return silentLog; } };
 const git = (cwd: string, ...args: string[]) => execFileSync('git', [
     '-c', 'core.hooksPath=/dev/null', '-c', 'user.name=Test', '-c', 'user.email=test@example.test',
     '-c', 'protocol.file.allow=always', ...args,
@@ -40,16 +40,46 @@ const ANALYSIS = 'The widget already validates its input; no correction was need
 const implementationPr = { state: 'open', draft: false, head: { sha: '' }, labels: [{ name: 'No-Auto-Ultrafix' }] };
 const promote = mock.fn(async () => {});
 const reviews = new Map<string, { name: string; data: Record<string, unknown> }>();
+await database.schema.createTable('reviewed_plan_dispatches', table => {
+    table.text('repository');
+    table.integer('issue');
+    table.text('checkpoint');
+});
+const labels = new Set(['AI']);
+const writes: string[] = [];
+let application = '100';
+const loadPlan = async () => {
+    const row = await database('reviewed_plan_dispatches').first();
+    return row && JSON.parse(row.checkpoint);
+};
 const core = await import('@propr/core');
 await mock.module('@propr/core', {
     namedExports: {
         ...core,
         db: database,
         promoteReviewedImplementation: promote,
-        verifyReviewedCoder: async () => ({ pr: implementationPr }),
+        verifyReviewedCoder: async () => {
+            if (labels.has('AI-done')) throw new Error('no longer current');
+            return { pr: implementationPr, state: await loadPlan() };
+        },
+        reviewedPlanForPr: loadPlan,
+        reviewedIssueAwaitingImplementation: async () => false,
+        readTriggerApplicationEvidence: async () => ({ activeApplicationId: application, staleSinceApplied: false }),
         isAutoUltrafixOnOpenEnabledForRepository: async () => true,
         loadPrReviewModel: async () => 'reviewer',
-        getAuthenticatedOctokit: async () => ({ request: async () => ({ data: implementationPr }) }),
+        getAuthenticatedOctokit: async () => ({ request: async (route: string, args: { labels?: string[], name?: string }) => {
+            if (route.includes('/pulls/')) return { data: implementationPr };
+            if (route.startsWith('POST')) {
+                assert.equal(reviews.size, 1);
+                labels.add(args.labels![0]);
+                writes.push(args.labels![0]);
+            }
+            if (route.startsWith('DELETE')) {
+                labels.delete(args.name!);
+                writes.push('remove:' + args.name);
+            }
+            return { data: { state: 'open', labels: [...labels] } };
+        } }),
         issueQueue: {
             add: async (name: string, data: Record<string, unknown>, options: { jobId: string }) => reviews.set(options.jobId, { name, data }),
             getJob: async (id: string) => reviews.get(id),
@@ -474,16 +504,32 @@ test('reviewed-plan recovery requires a pushed implementation before completing'
     assert.deepEqual(h.stateManager.transitions, []);
 });
 
+test('a pushed reviewed implementation without verified agent completion stays on hold', async () => {
+    const h = await createHarness();
+    const exited = await exitAgent(h, false);
+    const job = { ...JSON.parse(exited.job_data), reviewedCoder: { commit: exited.head_sha } };
+    await database(PR_FOLLOWUP_HANDOFFS_TABLE).where(KEY).update({ job_data: JSON.stringify(job), phase: 'pushed', commit_hash: exited.head_sha });
+    const summary = await recoverInterruptedFollowupHandoffs(h.deps as never);
+    assert.equal(summary.awaitingOperator, 1);
+    assert.equal(promote.mock.callCount(), 0);
+    assert.equal(reviews.size, 0);
+    assert.deepEqual(writes, []);
+});
+
 test('a failed post-push promotion resumes with the recorded SHA and starts the opted-out PR’s configured review', async () => {
     const h = await createHarness();
     const exited = await exitAgent(h, true);
-    const job = { ...JSON.parse(exited.job_data), reviewedCoder: { commit: exited.head_sha } };
+    const job = { ...JSON.parse(exited.job_data), reviewedCoder: { commit: exited.head_sha, occurrence: '100',
+        issue: { number: 42, labels: ['AI'], legacyPollEventId: '100' }, triggers: ['AI'] } };
     await writeFile(path.join(h.fx.wt, 'implementation.txt'), 'implemented');
     git(h.fx.wt, 'add', '.');
     git(h.fx.wt, 'commit', '-m', 'Implementation');
     git(h.fx.wt, 'push', 'origin', BRANCH);
     const head = implementationPr.head.sha = git(h.fx.wt, 'rev-parse', 'HEAD');
     await database(PR_FOLLOWUP_HANDOFFS_TABLE).where(KEY).update({ job_data: JSON.stringify(job), phase: 'pushed', commit_hash: head });
+    await database('reviewed_plan_dispatches').insert({ repository: 'acme/widgets', issue: 42, checkpoint: JSON.stringify({
+        issue: 42, stage: 'code-review', branch: job.branchName, occurrence: '100', commit: exited.head_sha, implementationHead: head,
+    }) });
     const { finishReviewedImplementation } = await import('../src/jobs/reviewedImplementation.js');
     promote.mock.mockImplementationOnce(async () => { throw new Error('verification unavailable'); });
     await assert.rejects(finishReviewedImplementation(job, head, async () => {}), /verification unavailable/);
@@ -493,7 +539,17 @@ test('a failed post-push promotion resumes with the recorded SHA and starts the 
     assert.equal(reviews.size, 1);
     assert.equal([...reviews.values()][0].data.reviewedImplementationHead, head);
     assert.equal((await recoverInterruptedFollowupHandoffs(h.deps as never)).inspected, 0);
+    assert.deepEqual(writes, ['AI-done', 'remove:AI']);
+    assert.deepEqual([...labels], ['AI-done']);
     implementationPr.labels = [];
     await finishReviewedImplementation(job, head, async () => {});
     assert.equal(reviews.size, 1);
+    assert.deepEqual(writes, ['AI-done', 'remove:AI']);
+    labels.add('AI');
+    application = '101';
+    await finishReviewedImplementation(job, head, async () => {});
+    assert.equal(labels.has('AI'), true, 'a new trigger must not be released by the old completion');
+    application = '100';
+    await finishReviewedImplementation(job, head, async () => {});
+    assert.deepEqual(writes, ['AI-done', 'remove:AI', 'remove:AI'], 'resume between adding done and removing the original trigger');
 });

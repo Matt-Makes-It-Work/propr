@@ -1,4 +1,3 @@
-import { hasReviewedPlanOwner } from './intakePlanning.js';
 import { issuePlanningStrategy } from './issuePlanningStrategy.js';
 import { Redis } from 'ioredis';
 import type { Logger } from 'pino';
@@ -205,7 +204,7 @@ async function processLegacyDetectedIssue(
         if (!receipt) return { status: 'ignored', reason: 'duplicate_delivery' };
         const timestamp = Date.now();
         const strategy = issuePlanningStrategy(issue.labels);
-        const needsIntake = !pendingCommand && (strategy !== 'reviewed-plan' || !await hasReviewedPlanOwner(issue));
+        const needsIntake = !pendingCommand && (strategy !== 'reviewed-plan' || !await (await import('./intakePlanning.js')).hasReviewedPlanOwner(issue));
         if (needsIntake && strategy === 'reviewed-plan' && !receipt.legacyPollEventId) {
             const evidence = await readTriggerApplicationEvidence({ octokit: await getAuthenticatedOctokit(),
                 owner: issue.repoOwner, repo: issue.repoName, issueNumber: issue.number, targetLabels: [triggeringLabel], staleMarkers: allExcludeLabels });

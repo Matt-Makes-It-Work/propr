@@ -16,7 +16,8 @@ export async function up(knex) {
            json_extract(plan, '$.branch'), json_extract(plan, '$.pr'), plan
       FROM (
         SELECT json_extract(j.runtime_payload, '$.reviewedPlan') AS plan,
-               row_number() OVER (PARTITION BY a.issue ORDER BY a.generation DESC) AS newest
+               row_number() OVER (PARTITION BY json_extract(j.runtime_payload, '$.reviewedPlan.repository'),
+                   json_extract(j.runtime_payload, '$.reviewedPlan.issue') ORDER BY a.generation DESC) AS newest
           FROM issue_dispatch_jobs j
           JOIN issue_dispatch_attempts a ON a.id = j.dispatch_id
          WHERE j.kind = 'parent' AND json_type(j.runtime_payload, '$.reviewedPlan') = 'object'

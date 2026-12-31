@@ -468,6 +468,8 @@ async function collectAgentOutput(
     }
     if (attachment === 'missing') return { done: await holdForOperator(params, record, 'worktree_missing') };
     if (attachment === 'not_on_branch') return { done: await holdForOperator(params, record, 'worktree_not_on_branch') };
+    if (parseHandoffJobData(record).reviewedCoder && record.agent_completed !== 1)
+        return { done: await holdForOperator(params, record, 'reviewed_implementation_incomplete') };
     let commitHash: string | null = null;
     if (await git.hasUncommittedChanges(record.worktree_path)) {
         // Cancellation or lease loss during the worktree inspection stops the
@@ -530,7 +532,12 @@ async function pushCommittedWork(params: ResumeFollowupHandoffParams, record: Fo
         const current = (await params.octokit.request('GET /repos/{owner}/{repo}/pulls/{pull_number}', {
             owner: data.repoOwner, repo: data.repoName, pull_number: data.pullRequestNumber,
         })).data as { head: { sha: string } };
-        await verifyReviewedCoder(data, current.head.sha === record.commit_hash ? record.commit_hash : undefined);
+        const verified = await verifyReviewedCoder(data, current.head.sha === record.commit_hash ? record.commit_hash : undefined);
+        try {
+            await (await import('./reviewedCoderChecks.js')).checkReviewedCommit(record.worktree_path, verified.state, record.commit_hash);
+        } catch {
+            return { done: await holdForOperator(params, record, 'reviewed_implementation_invalid') };
+        }
     }
     const lateHold = await cancellationHold(params, record);
     if (lateHold) return { done: lateHold };

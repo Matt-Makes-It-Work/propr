@@ -12,6 +12,8 @@ import { beforeEach, mock, test } from 'node:test';
  * facts stubbed.
  */
 const log = { info() {}, warn() {}, error() {}, debug() {}, withCorrelation: () => log };
+let planning = false;
+await mock.module('../packages/core/src/daemon/intakePlanning.js', { namedExports: { reviewedPlanForPr: async () => planning ? { stage: 'coding' } : undefined } });
 await mock.module('../packages/core/src/utils/logger.js', { defaultExport: log });
 await mock.module('../packages/core/src/db/connection.js', { namedExports: { db: {}, closeConnection: async () => {} } });
 
@@ -164,6 +166,16 @@ test('a refusal decided before the labels on a PR that requests auto-merge carri
     assert.deepEqual(recorded(), refused('ultrafix_failed'));
     const [{ arguments: [input] }] = recordAutoMergeDecisionEvent.mock.calls;
     assert.equal((input.decision as { detail?: string }).detail, undefined);
+});
+
+test('a manually readied plan cannot merge on green CI while its implementation is pending', async () => {
+    planning = true;
+    try {
+        assert.equal(await evaluate(), 'inconclusive');
+        assert.equal(mergePR.mock.callCount(), 0);
+    } finally {
+        planning = false;
+    }
 });
 
 test('a merge still records one merged decision', async () => {

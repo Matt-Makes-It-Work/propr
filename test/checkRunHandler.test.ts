@@ -15,6 +15,7 @@ const redisSortedSets = new Map<string, Map<string, number>>();
 const redisConstructorCalls: unknown[][] = [];
 
 // Mock simple-git (transitive dependency)
+await mock.module('../packages/core/src/daemon/intakePlanning.js', { namedExports: { reviewedPlanForPr: async () => undefined } });
 await mock.module('simple-git', {
     namedExports: {
         simpleGit: mock.fn(() => ({})),

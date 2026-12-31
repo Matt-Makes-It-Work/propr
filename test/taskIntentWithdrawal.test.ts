@@ -94,7 +94,7 @@ await mock.module('../packages/core/src/auth/githubAuth.js', { namedExports: { g
     }
     return { data: tracker };
 } }) } });
-await mock.module('../packages/core/src/config/configManager.js', { namedExports: { loadPrimaryProcessingLabels: async () => ['AI', 'build'], loadFollowupIgnoreKeywords: async () => [] } });
+await mock.module('../packages/core/src/config/configManager.js', { namedExports: { hasValidTriggerLabel: (labels: { name: string }[]) => labels.some(label => ['AI', 'build'].includes(label.name)), loadPrimaryProcessingLabels: async () => ['AI', 'build'], loadFollowupIgnoreKeywords: async () => [] } });
 await mock.module('../packages/core/src/daemon/configLoader.js', { namedExports: {
     getBotUsername: () => undefined,
     getFollowupKeywords: () => [],
@@ -144,6 +144,7 @@ await mock.module('../packages/core/src/webhook/mergeConflictDetector.js', { nam
 } });
 await mock.module('../packages/core/src/services/autoMergeGate.js', { namedExports: { handleAutoMergePolicyPullRequestEvent: async () => {} } });
 const cleanupClosedPullRequestBranch = mock.fn(async (..._args: string[]) => {});
+await mock.module('../packages/core/src/daemon/intakePlanning.js', { namedExports: { hasReviewedPlanOwner: async () => false, planIssueIntake: async () => null, reviewedPlanForPr: async () => undefined } });
 await mock.module('../packages/core/src/git/repoManager.js', { namedExports: { cleanupClosedPullRequestBranch } });
 const { initializeWebhookHandler, processWebhookEvent } = await import('../packages/core/src/webhook/webhookHandler.js');
 const discovered: any[] = [];
@@ -193,6 +194,16 @@ test('issue closure cancels active and all queued matrix jobs without touching i
     assert.ok(requests.some(r => r.params.name === 'AI-processing'));
     assert.ok(requests.some(r => r.params.name === 'AI-waiting'));
     assert.ok(requests.some(r => r.params.labels?.includes('AI-cancelled')));
+});
+
+test('withdrawal cancels the reviewed coder but leaves ordinary followups on its PR alone', async () => {
+    const pr = { repoOwner: target.repoOwner, repoName: target.repoName, pullRequestNumber: 87 };
+    addJob('reviewed', { ...pr, reviewedCoder: { issue: { ...target, labels: ['AI'] }, triggers: ['AI'] } }, 'active', 'processPullRequestComment');
+    addJob('ordinary', pr, 'active', 'processPullRequestComment');
+    tracker = { state: 'open', labels: [] };
+    await cancelWithdrawnIntent(target, 'cancelled_label_removed', redis as never);
+    assert.equal(states.get('reviewed').terminalReason, 'cancelled_label_removed');
+    assert.equal(states.has('ordinary'), false);
 });
 
 test('queue pickup before worker state exists uses the canonical child task ID and leaves an abort marker', async () => {

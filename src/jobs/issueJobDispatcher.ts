@@ -148,8 +148,15 @@ export async function checkpointLegacyReviewedPlan(redis: Pick<Awaited<typeof is
         throw new Error('Reviewed-plan dispatch lost its queue claim');
 }
 
+function reviewedCoderKey(state: NonNullable<IssueJobData['reviewedPlan']>) {
+    return createHash('sha256').update(JSON.stringify([state.repository, state.issue, state.occurrence, 'coding', state.revision, state.commit])).digest('hex');
+}
+
 export async function prepareIntakeDispatch(job: Job<IssueJobData>, isCurrent?: () => Promise<boolean>,
-    reviewed = { planIssueIntake, verifyReviewedCoder, queue: issueQueue }, selectRetry = selectRetryRun): Promise<boolean | 'coder-queued'> {
+    reviewed: {
+        planIssueIntake: typeof planIssueIntake; verifyReviewedCoder: typeof verifyReviewedCoder; queue: typeof issueQueue;
+        getAllCustomLabels?: typeof getAllCustomLabels;
+    } = { planIssueIntake, verifyReviewedCoder, queue: issueQueue }, selectRetry = selectRetryRun): Promise<boolean | 'coder-queued'> {
     const request = job.data.intakePlanning;
     if (!request) return true;
     if (request.strategy === 'reviewed-plan') {
@@ -179,21 +186,46 @@ export async function prepareIntakeDispatch(job: Job<IssueJobData>, isCurrent?: 
         const checkpoint = job.data.reviewedPlan;
         const occurrence = selectedRetry ? retryPrefix + selectedRetry.id
             : checkpoint?.occurrence.startsWith(retryPrefix) ? checkpoint.occurrence : triggerEvent;
-        await reviewed.planIssueIntake(request.issue, request.triggers, undefined, isCurrent, {
-            occurrence, explicitRetry: Boolean(selectedRetry || ((job.data.durableTriggerEventId || job.data.legacyPollEventId) && request.issue.triggeredById)),
-            checkpoint: selectedRetry && checkpoint?.occurrence !== occurrence ? undefined : checkpoint,
-            owns: isCurrent ? undefined : owns,
-            save: state => saveData({ ...job.data, reviewedPlan: state }),
+        const labels = job.data.durableRouteLabels ?? request.issue.labels;
+        const [route] = await resolveLabelledModels(labels, {
+            resolveLlmLabel, resolveCustomLabel, getAllCustomLabels: reviewed.getAllCustomLabels ?? getAllCustomLabels,
+        }, logger.withCorrelation(job.data.correlationId ?? occurrence));
+        const { withReviewedPlanBudget } = await import('./runCostCap.js');
+        const taskId = String(job.id);
+        const redis = await queue.client;
+        const budget = await withReviewedPlanBudget(job.data, { taskId, redis: {
+            get: key => redis.get(key),
+            set: (key, value, _mode, seconds) => redis.set(key, value, { EX: seconds }),
+            del: key => redis.del(key),
+        } }, async () => {
+            await reviewed.planIssueIntake(request.issue, request.triggers, undefined, isCurrent, {
+                taskId, occurrence, explicitRetry: Boolean(selectedRetry || ((job.data.durableTriggerEventId || job.data.legacyPollEventId) && request.issue.triggeredById)),
+                checkpoint: selectedRetry && checkpoint?.occurrence !== occurrence ? undefined : checkpoint,
+                owns: isCurrent ? undefined : owns,
+                canResumeCoder: async previous => {
+                    const receipt = await queue.getJob('reviewed-coder-' + reviewedCoderKey(previous));
+                    if (receipt && !['failed', 'completed'].includes(await receipt.getState())) return false;
+                    // A failed queue receipt can still own a recoverable publication.
+                    const { loadFollowupHandoff, HANDOFF_ACTIVE, HANDOFF_RELEASED } = await import('./followupHandoffStore.js');
+                    const handoff = await loadFollowupHandoff({}, { repository: previous.repository, pull_request: previous.pr! });
+                    if (!handoff || handoff.status === HANDOFF_RELEASED) return true;
+                    if (handoff.phase === 'pushed' || handoff.operator_authorized) return false;
+                    return !(handoff.status === HANDOFF_ACTIVE && handoff.agent_completed === 1 && handoff.phase === 'committed');
+                },
+                save: state => saveData({ ...job.data, reviewedPlan: state }),
+            });
         });
         const state = job.data.reviewedPlan;
         if (state?.occurrence !== occurrence || state.hold || state.stage !== 'coding'
             || !state.pr || !state.commit || !state.blob) return false;
-        const key = createHash('sha256').update(JSON.stringify([state.repository, state.issue, occurrence, 'coding', state.revision, state.commit])).digest('hex');
+        const key = reviewedCoderKey(state);
         const coder = {
             repoOwner: job.data.repoOwner, repoName: job.data.repoName, pullRequestNumber: state.pr,
             branchName: state.branch, correlationId: key, userId: job.data.userId,
-            maxCostUsd: job.data.maxCostUsd ?? job.data.durableCostCapOverrideUsd ?? undefined,
-            reviewedCoder: { issue: { ...request.issue, legacyPollEventId: job.data.durableTriggerEventId ?? job.data.legacyPollEventId ?? request.issue.legacyPollEventId },
+            maxCostUsd: budget.maxCostUsd, costBudgetTaskIds: budget.costBudgetTaskIds,
+            llm: route && route.agentAlias + ':' + route.model,
+            reasoningLevel: parseReasoningLevelFromLabels(labels.map(name => ({ name }))),
+            reviewedCoder: { planBudgetUsd: budget.planBudgetUsd, issue: { ...request.issue, legacyPollEventId: job.data.durableTriggerEventId ?? job.data.legacyPollEventId ?? request.issue.legacyPollEventId },
                 triggers: request.triggers, occurrence, revision: state.revision, commit: state.commit, blob: state.blob },
             comments: [],
         };
@@ -205,6 +237,7 @@ export async function prepareIntakeDispatch(job: Job<IssueJobData>, isCurrent?: 
             await queue.add('processPullRequestComment', coder, { jobId, removeOnComplete: false, removeOnFail: false });
             receipt = await queue.getJob(jobId);
         }
+        if (await receipt?.getState?.() === 'failed') return false;
         if (!receipt || receipt.name !== 'processPullRequestComment' || !('reviewedCoder' in receipt.data)
             || receipt.data.reviewedCoder?.commit !== state.commit || receipt.data.reviewedCoder.occurrence !== occurrence
             || receipt.data.reviewedCoder.blob !== state.blob || receipt.data.reviewedCoder.revision !== state.revision
@@ -213,6 +246,9 @@ export async function prepareIntakeDispatch(job: Job<IssueJobData>, isCurrent?: 
             || receipt.data.reviewedCoder.issue.repoOwner !== coder.reviewedCoder.issue.repoOwner || receipt.data.reviewedCoder.issue.repoName !== coder.reviewedCoder.issue.repoName
             || JSON.stringify(receipt.data.reviewedCoder.triggers) !== JSON.stringify(coder.reviewedCoder.triggers)
             || receipt.data.reviewedCoder.issue.legacyPollEventId !== coder.reviewedCoder.issue.legacyPollEventId
+            || receipt.data.reviewedCoder.planBudgetUsd !== budget.planBudgetUsd
+            || receipt.data.llm !== coder.llm || receipt.data.reasoningLevel !== coder.reasoningLevel
+            || JSON.stringify(receipt.data.costBudgetTaskIds) !== JSON.stringify(coder.costBudgetTaskIds)
             || receipt.data.userId !== coder.userId || receipt.data.maxCostUsd !== coder.maxCostUsd
             || receipt.data.reviewedCoder.issue.id !== request.issue.id || receipt.data.branchName !== state.branch || receipt.data.pullRequestNumber !== state.pr) throw new Error('Missing reviewed coder receipt');
         if (!await owns()) return false;
@@ -220,6 +256,7 @@ export async function prepareIntakeDispatch(job: Job<IssueJobData>, isCurrent?: 
         return 'coder-queued';
     }
     if (request.strategy === 'skip-plan') {
+        if (isCurrent && !await isCurrent()) return false;
         await job.updateData({ ...job.data, intakePlanning: undefined });
         return true;
     }
@@ -283,31 +320,9 @@ export async function handleDispatch(job: Job<IssueJobData>, persistMatrix?: Per
     });
 }
 
-async function resolveDispatchTargets(
-    context: { currentIssueData: CurrentIssueData; repoValidation: RepoValidationResult; issueNumber: number; repository: string },
-    deps: DispatcherDeps,
-    correlatedLogger: Logger,
-) {
-    const { currentIssueData, repoValidation, issueNumber } = context;
-    const labels = currentIssueData.data.labels.map(l => l.name);
-
-    const baseLabels = labels.filter(l => l.startsWith('base-'));
+async function resolveLabelledModels(labels: string[], deps: Pick<DispatcherDeps, 'resolveLlmLabel' | 'getAllCustomLabels' | 'resolveCustomLabel'>,
+    correlatedLogger: Logger) {
     const llmLabels = labels.filter(l => l.startsWith('llm-'));
-    const reasoningLevel = parseReasoningLevelFromLabels(currentIssueData.data.labels);
-    const reasoningLevelLabels = labels.filter(isReasoningLevelLabel);
-    if (reasoningLevelLabels.length > 1) {
-        correlatedLogger.warn({
-            issue: issueNumber,
-            reasoningLevel,
-            labels: reasoningLevelLabels
-        }, 'Multiple reasoning level labels found; using highest-priority label');
-    }
-
-    const basesToProcess: BaseToProcess[] = baseLabels.length > 0
-        ? baseLabels.map(l => ({ branch: l.substring('base-'.length), label: l }))
-        // Without a `base-` label (an epic's child), an issue of a plan targets the plan's base branch.
-        : [{ branch: await resolvePlanBaseBranch({ planBaseBranch: await deps.planBaseBranch?.(context.repository, issueNumber), defaultBranch: repoValidation.repoData?.defaultBranch || 'main' }), label: null }];
-
     // Resolve LLM labels and custom labels to agent + model pairs
     const agentModelsToProcess: AgentModelToProcess[] = [];
 
@@ -337,6 +352,35 @@ async function resolveDispatchTargets(
             resolvedModel: resolution.model
         }, 'Resolved custom label');
     }
+
+    return agentModelsToProcess;
+}
+
+async function resolveDispatchTargets(
+    context: { currentIssueData: CurrentIssueData; repoValidation: RepoValidationResult; issueNumber: number; repository: string },
+    deps: DispatcherDeps,
+    correlatedLogger: Logger,
+) {
+    const { currentIssueData, repoValidation, issueNumber } = context;
+    const labels = currentIssueData.data.labels.map(l => l.name);
+
+    const baseLabels = labels.filter(l => l.startsWith('base-'));
+    const reasoningLevel = parseReasoningLevelFromLabels(currentIssueData.data.labels);
+    const reasoningLevelLabels = labels.filter(isReasoningLevelLabel);
+    if (reasoningLevelLabels.length > 1) {
+        correlatedLogger.warn({
+            issue: issueNumber,
+            reasoningLevel,
+            labels: reasoningLevelLabels
+        }, 'Multiple reasoning level labels found; using highest-priority label');
+    }
+
+    const basesToProcess: BaseToProcess[] = baseLabels.length > 0
+        ? baseLabels.map(l => ({ branch: l.substring('base-'.length), label: l }))
+        // Without a `base-` label (an epic's child), an issue of a plan targets the plan's base branch.
+        : [{ branch: await resolvePlanBaseBranch({ planBaseBranch: await deps.planBaseBranch?.(context.repository, issueNumber), defaultBranch: repoValidation.repoData?.defaultBranch || 'main' }), label: null }];
+
+    const agentModelsToProcess = await resolveLabelledModels(labels, deps, correlatedLogger);
 
     // If no LLM or custom labels found, use the default agent
     if (agentModelsToProcess.length === 0) {

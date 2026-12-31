@@ -163,6 +163,9 @@ export interface ReviewedPlanDispatch {
     stage: 'draft' | 'peer-review' | 'synthesis' | 'coding' | 'code-review';
     revision: string;
     requirements: string;
+    issueBody?: string;
+    issueTitle?: string;
+    clarification?: { original: string; question: string };
     base: string;
     baseHead: string;
     branch: string;
@@ -170,6 +173,7 @@ export interface ReviewedPlanDispatch {
     peers?: string[];
     plan?: string;
     implementationHead?: string;
+    reviewStarted?: boolean;
     publishParent?: string;
     commit?: string;
     blob?: string;
@@ -194,6 +198,7 @@ export interface AutoResolveContext {
 export interface CommentJobData extends RepositoryWorkflowDeferralData, AgentCapacityDeferralData {
     reviewedImplementationHead?: string;
     reviewedCoder?: {
+        planBudgetUsd?: number;
         issue: import('../webhook/webhookHandler.js').DetectedIssue;
         triggers: string[];
         occurrence: string;
