@@ -46,10 +46,10 @@ export async function importGitHubInitiative(trx: Knex.Transaction, root: Hierar
   const members = [];
   for (const group of analysis.groups) {
     let draftId = null;
+    let adoption = null;
     if (!group.alreadyDone) {
       const plan = { repository, userId, initiativeId, initiativeRoot: root.number, baseBranch: integrationBranch, analysis: group };
       const existingDraft = await checkImportOwnership(trx, plan);
-      let previousContext;
       if (existingDraft) {
         const draft = await lockPlanRow<{ context_config: unknown; start_admission: unknown; pending_start: unknown }>(
           trx, existingDraft, ['context_config', 'start_admission', 'pending_start']);
@@ -57,10 +57,10 @@ export async function importGitHubInitiative(trx: Knex.Transaction, root: Hierar
           await trx('plan_initiative_members').where({ draft_id: existingDraft }).first()) {
           throw new ImportOwnershipConflictError(group.items.map(item => ({ draftId: existingDraft, issueNumber: item.issue_number })));
         }
-        previousContext = json(draft.context_config);
-      }
-      draftId = (await persistImportedPlan(trx, plan)).draftId;
-      if (existingDraft) {
+        const previousContext = json(draft.context_config);
+        adoption = JSON.stringify({ context: previousContext, prerequisites: await trx('task_draft_dependencies')
+          .where({ draft_id: existingDraft }).select('depends_on_draft_id', 'created_at') });
+        draftId = existingDraft;
         const context = { ...previousContext };
         if (group.kind === 'standalone') {
           delete context.adoptedTrackingIssue;
@@ -68,12 +68,16 @@ export async function importGitHubInitiative(trx: Knex.Transaction, root: Hierar
           delete context.epicTrackingIssueSubIssues;
         }
         await trx('task_drafts').where({ draft_id: draftId }).update({ context_config: JSON.stringify({ ...context, initiativeId, baseBranch: integrationBranch }) });
+      } else {
+        const persisted = await persistImportedPlan(trx, plan);
+        if (persisted.reused) throw new ImportOwnershipConflictError(group.items.map(item => ({ draftId: persisted.draftId, issueNumber: item.issue_number })));
+        draftId = persisted.draftId;
       }
       drafts.set(group.rootIssueNumber, draftId);
     }
     await trx('plan_initiative_members').insert({ id: randomUUID(), initiative_id: initiativeId, draft_id: draftId,
       name: group.name, group_key: group.kind + '-' + group.rootIssueNumber, epic_issue: group.kind === 'epic' ? group.rootIssueNumber : null,
-      position: members.length, already_done: group.alreadyDone });
+      adoption, position: members.length, already_done: group.alreadyDone });
     members.push({ draftId, name: group.name, alreadyDone: group.alreadyDone });
   }
   const memberIds = new Set(drafts.values());
@@ -103,9 +107,17 @@ export async function startInitiative(id: string, settings: Record<string, unkno
   if (!claimed) throw Object.assign(new Error('Initiative start is in progress or no longer available.'), { status: 409 });
   try {
     const members = await database('plan_initiative_members').where({ initiative_id: id, already_done: false })
-      .where(q => q.whereNull('start_outcome').orWhere('start_outcome', 'refused')).orderBy('position');
+      .orderBy('position');
+    const outcomes = new Map(members.map(member => [member.draft_id, member.start_outcome]));
+    const pending = members.filter(member => !member.start_outcome || member.start_outcome === 'refused');
+    const ids = members.map(member => member.draft_id);
+    const edges = await database('task_draft_dependencies').whereIn('draft_id', ids).whereIn('depends_on_draft_id', ids);
     const results = [];
-    for (const member of members) {
+    while (pending.length) {
+      const index = pending.findIndex(member => !edges.some(edge => edge.draft_id === member.draft_id &&
+        pending.some(other => other.draft_id === edge.depends_on_draft_id)));
+      if (index < 0) throw Object.assign(new Error('Initiative dependency cycle.'), { status: 409 });
+      const [member] = pending.splice(index, 1);
       const renewed = await claim().update({ start_claim_until: Date.now() + PLAN_START_ADMISSION_LEASE_MS });
       if (!renewed) throw Object.assign(new Error('Initiative start claim expired.'), { status: 409 });
       const issues: number[] = await database('plan_issues').where({ draft_id: member.draft_id, status: 'pending' }).orderBy('id').pluck('issue_number');
@@ -114,14 +126,25 @@ export async function startInitiative(id: string, settings: Record<string, unkno
       let result: InitiativeStartResult;
       if (waiting) result = { outcome: 'waiting', waitingFor: waiting.waitingFor };
       else if (await planHasStarted(member.draft_id, { database })) result = { outcome: 'started' };
-      else if (issues.length) result = await starter(member.draft_id, issues, row.repository);
+      else if (issues.length) {
+        const prerequisites = await listPlanPrerequisites(member.draft_id, { database });
+        const blocked = prerequisites.some(p => !p.landedAt && outcomes.has(p.planId) &&
+          !['started', 'waiting'].includes(outcomes.get(p.planId)));
+        if (!await claim().update({ start_claim_until: Date.now() + PLAN_START_ADMISSION_LEASE_MS }))
+          throw Object.assign(new Error('Initiative start claim expired.'), { status: 409 });
+        result = blocked ? { outcome: 'refused', refusal: { code: 'PREREQUISITE_NOT_STARTED' } }
+          : await starter(member.draft_id, issues, row.repository);
+      }
       else continue;
       const { outcome, ...detail } = result;
       await database.transaction(async trx => {
+        if (!await trx('plan_initiatives').where({ id, start_claim: token }).forUpdate().first())
+          throw Object.assign(new Error('Initiative start claim expired.'), { status: 409 });
         await trx('plan_initiative_members').where({ id: member.id }).update({ start_outcome: outcome, start_detail_json: JSON.stringify(detail),
           started_at: outcome === 'started' ? trx.fn.now() : null });
         if (outcome !== 'refused') await trx('plan_initiatives').where({ id, status: 'imported' }).update({ status: 'running' });
       });
+      outcomes.set(member.draft_id, outcome);
       results.push({ draftId: member.draft_id, outcome, detail });
     }
     return { initiativeId: id, members: results };
@@ -184,14 +207,22 @@ export async function abandonInitiative(database: Knex, id: string, userId: stri
     if (!initiative) return 404;
     if (Number(initiative.start_claim_until) > Date.now() || initiative.status !== 'imported' || await trx('plan_initiative_members').where({ initiative_id: initiative.id })
       .whereIn('start_outcome', ['started','waiting']).first()) return 409;
-    const members = await trx('plan_initiative_members').where({ initiative_id: id }).whereNotNull('draft_id').pluck('draft_id');
+    const rows = await trx('plan_initiative_members').where({ initiative_id: id }).whereNotNull('draft_id');
+    const members = rows.map(row => row.draft_id);
+    const created = rows.filter(row => !row.adoption).map(row => row.draft_id);
     for (const draftId of members) {
       const draft = await lockPlanRow<{ start_admission: unknown; pending_start: unknown }>(
         trx, draftId, ['start_admission', 'pending_start']);
       if (draft && (draft.pending_start || planStartInProgress(draft) || await planHasStarted(draftId, { database: trx }))) return 409;
     }
-    if (await trx('task_draft_dependencies').whereIn('depends_on_draft_id', members).whereNotIn('draft_id', members).first()) return 409;
-    await trx('task_drafts').whereIn('draft_id', members).delete();
+    if (await trx('task_draft_dependencies').whereIn('depends_on_draft_id', created).whereNotIn('draft_id', members).first()) return 409;
+    for (const row of rows.filter(row => row.adoption)) {
+      const { context, prerequisites } = json(row.adoption);
+      await trx('task_drafts').where({ draft_id: row.draft_id }).update({ context_config: context == null ? null : JSON.stringify(context) });
+      await trx('task_draft_dependencies').where({ draft_id: row.draft_id }).delete();
+      for (const edge of prerequisites) await trx('task_draft_dependencies').insert({ draft_id: row.draft_id, ...edge });
+    }
+    await trx('task_drafts').whereIn('draft_id', created).delete();
     await trx('plan_initiative_members').where({ initiative_id: id }).update({ draft_id: null });
     await query.update({ status: 'abandoned', active_root_key: null });
     return 200;

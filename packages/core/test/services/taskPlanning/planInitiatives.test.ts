@@ -57,6 +57,9 @@ test('typed leaf epics, conflict handling, re-import and retry', async t => {
   await db('plan_issues').where({ draft_id: epic.draftId }).update({ status: 'implementing' });
   await assert.rejects(run, { code: 'ISSUES_ALREADY_IN_PLAN' });
   await db('plan_issues').where({ draft_id: epic.draftId }).update({ status: 'pending' });
+  const original = await db('task_drafts').where({ draft_id: epic.draftId }).first();
+  const originalContext = { ...JSON.parse(original.context_config), baseBranch: 'release', customSetting: true };
+  await db('task_drafts').where({ draft_id: epic.draftId }).update({ context_config: JSON.stringify(originalContext) });
   const imported = await run();
   assert.equal(imported.members[0].draftId, epic.draftId);
   assert.equal((await db('plan_issues')).length, 2);
@@ -67,13 +70,21 @@ test('typed leaf epics, conflict handling, re-import and retry', async t => {
   assert.equal((await db('plan_issues')).length, 2);
   await draft.clone().update({ start_admission: null });
   assert.equal(await abandonInitiative(db, imported.initiativeId, 'u'), 200);
-  assert.equal((await db('task_drafts')).length, 0);
+  assert.deepEqual(await db('task_drafts').pluck('draft_id'), [epic.draftId]);
+  assert.deepEqual(JSON.parse((await draft.clone().first()).context_config), originalContext);
   await run();
   assert.deepEqual(await db('plan_issues').orderBy('issue_number').pluck('issue_number'), [2, 3]);
   await db('plan_initiatives').whereNotNull('active_root_key').update({ status: 'merged', active_root_key: null });
   await run();
   const row = await db('plan_initiatives').whereNotNull('active_root_key').first();
   const requester = { transport: 'rest' as const, userId: 'u' };
+  await assert.rejects(startInitiative(row.id, { useEpic: true }, requester, async () => {
+    await db('plan_initiatives').where({ id: row.id }).update({ start_claim: 'successor' });
+    return { outcome: 'started' };
+  }, db), { status: 409 });
+  assert.equal((await db('plan_initiatives').where({ id: row.id }).first()).start_claim, 'successor');
+  assert.deepEqual(await db('plan_initiative_members').where({ initiative_id: row.id }).pluck('start_outcome'), [null, null]);
+  await db('plan_initiatives').where({ id: row.id }).update({ start_claim: null });
   const start = (acknowledgePreflight: boolean) => startInitiative(row.id, { useEpic: true, acknowledgePreflight }, requester,
     async (_draft, issues) => acknowledgePreflight ? issues[0] === 2 ? { outcome: 'started' } : { outcome: 'waiting', waitingFor: ['Issue 2'] }
       : { outcome: 'refused', refusal: { code: 'PREFLIGHT_FAILED' } }, db);

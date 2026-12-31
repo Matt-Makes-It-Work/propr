@@ -7,7 +7,7 @@ import { closeConnection, importGitHubInitiative } from '@propr/core';
 import { createInitiativeRoutes } from '../../routes/plannerInitiatives.js';
 
 after(closeConnection);
-test('owner scope, first issue start, typed refusal, detail and abandon guard', async t => {
+for (const reversed of [false, true]) test('initiative start with reversed positions = ' + reversed, async t => {
   const database = knex({ client: 'better-sqlite3', connection: { filename: ':memory:' }, useNullAsDefault: true });
   t.after(() => database.destroy());
   await database.migrate.latest({ directory: fileURLToPath(new URL('../../../core/src/db/migrations/', import.meta.url)) });
@@ -15,12 +15,13 @@ test('owner scope, first issue start, typed refusal, detail and abandon guard', 
   const second = { ...leaf, number: 2, title: 'Second epic', blockedBy: [{ number: 1, state: 'open', repository: 'o/r' }] };
   const result = await database.transaction(trx => importGitHubInitiative(trx, { ...leaf, number: 100, children: [leaf,second] },
     { repository: 'o/r', targetBranch: 'main', userId: 'owner' }));
+  if (reversed) await database('plan_initiative_members').where({ epic_issue: 2 }).update({ position: -1 });
   const calls: string[] = [];
   const routes = createInitiativeRoutes(database, async (request, response) => {
     const req = request as Request;
     calls.push(String(req.params.issueNumber));
-    if (!req.body.acknowledgePreflight) return response.status(409).json({ code: 'PREFLIGHT_FAILED', preflight: { errors: ['criteria missing'] } });
     if (req.params.issueNumber === '2') return response.status(202).json({ waiting: true, waitingFor: ['First epic'] });
+    if (!req.body.acknowledgePreflight) return response.status(409).json({ code: 'PREFLIGHT_FAILED', preflight: { errors: ['criteria missing'] } });
     return response.json({});
   });
   async function call(key: keyof typeof routes, userId: string, body = {}) {
@@ -35,15 +36,17 @@ test('owner scope, first issue start, typed refusal, detail and abandon guard', 
   await call('startInitiative', 'owner', { useEpic: true });
   const refused = (await call('getInitiative', 'owner')).data;
   assert.equal(refused.status, 'imported');
-  assert.equal(refused.members[0].start.detail.refusal.code, 'PREFLIGHT_FAILED');
+  assert.deepEqual(calls, ['1']);
+  assert.equal(refused.members.find((m: any) => m.epicIssue === 2).start.detail.refusal.code, 'PREREQUISITE_NOT_STARTED');
+  assert.equal(refused.members.find((m: any) => m.epicIssue === 1).start.detail.refusal.code, 'PREFLIGHT_FAILED');
   await call('startInitiative', 'owner', { useEpic: true, acknowledgePreflight: true });
   await call('startInitiative', 'owner', { useEpic: true, acknowledgePreflight: true });
-  assert.deepEqual(calls, ['1','2','1','2']);
+  assert.deepEqual(calls, ['1','1','2']);
   const detail = (await call('getInitiative', 'owner')).data;
   assert.equal(detail.spendTotalUsd, 0);
-  assert.equal(detail.members[1].epicPullRequest, null);
-  assert.equal(detail.members[1].start.outcome, 'waiting');
-  assert.equal(detail.members[1].dependsOnPlans[0].name, leaf.title);
+  assert.equal(detail.members.find((m: any) => m.epicIssue === 2).epicPullRequest, null);
+  assert.equal(detail.members.find((m: any) => m.epicIssue === 2).start.outcome, 'waiting');
+  assert.equal(detail.members.find((m: any) => m.epicIssue === 2).dependsOnPlans[0].name, leaf.title);
   assert.equal((await call('abandonInitiative', 'owner')).status, 409);
 });
 

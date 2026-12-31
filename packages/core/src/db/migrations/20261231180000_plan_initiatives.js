@@ -18,6 +18,7 @@ export async function up(knex) {
     t.string('id').primary();
     t.string('initiative_id').notNullable().references('id').inTable('plan_initiatives').onDelete('CASCADE');
     t.string('draft_id').unique();
+    t.json('adoption');
     t.text('name').notNullable();
     t.string('group_key').notNullable();
     t.integer('epic_issue');
