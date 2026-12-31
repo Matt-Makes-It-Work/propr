@@ -93,3 +93,18 @@ test('typed leaf epics, conflict handling, re-import and retry', async t => {
   assert.deepEqual((await start(true)).members.map(m => m.outcome), ['started','waiting']);
   assert.equal((await start(true)).members.length, 0);
 });
+
+test('a closed initiative retains ownership of unfinished member issues', async t => {
+  const db = knex({ client: 'better-sqlite3', connection: { filename: ':memory:' }, useNullAsDefault: true });
+  t.after(() => db.destroy());
+  await db.migrate.latest({ directory: fileURLToPath(new URL('../../../src/db/migrations/', import.meta.url)) });
+  const root = issue(100, 'Initiative', [issue(2, 'Epic'), issue(3, 'Epic')]);
+  const run = () => db.transaction(trx => importGitHubInitiative(trx, root, { repository: 'o/r', userId: 'u', targetBranch: 'main' }));
+  const original = await run();
+  await db('plan_initiatives').where({ id: original.initiativeId }).update({ status: 'closed', active_root_key: null });
+  Object.assign(root.children[0], { state: 'closed', stateReason: 'completed' });
+  await assert.rejects(run, { code: 'ISSUES_ALREADY_IN_PLAN' });
+  Object.assign(root.children[1], { state: 'closed', stateReason: 'completed' });
+  const imported = await run();
+  assert.deepEqual(imported.members.map(member => member.alreadyDone), [true, true]);
+});
