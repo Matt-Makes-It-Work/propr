@@ -1,7 +1,7 @@
 import { useCallback, useMemo } from 'react';
 import type { AgentModelPair, PlanIssue } from '../../api/planIssuesApi';
 
-const IDLE_STATUSES = new Set<PlanIssue['status']>(['pending', 'merged', 'closed']);
+const IDLE_STATUSES = new Set<PlanIssue['status']>(['pending', 'merged', 'closed', 'skipped']);
 
 /**
  * With work in flight the server queues every pending issue behind it and starts each in turn,

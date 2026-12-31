@@ -77,7 +77,7 @@ export async function fetchIssueDetails(
  */
 export function epicBodyIssueNumbers(issues: PlanIssue[], mergedIssues: ReadonlySet<number> = new Set()): number[] {
     return issues
-        .filter(issue => issue.status !== PlanIssueStatus.CLOSED || mergedIssues.has(issue.issue_number))
+        .filter(issue => issue.status !== PlanIssueStatus.SKIPPED && (issue.status !== PlanIssueStatus.CLOSED || mergedIssues.has(issue.issue_number)))
         .map(issue => issue.issue_number);
 }
 

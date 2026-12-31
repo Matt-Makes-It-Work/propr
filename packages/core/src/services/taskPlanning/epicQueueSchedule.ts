@@ -19,7 +19,7 @@ export interface EpicExternalBlocker {
   repository: string;
   number: number;
   /** The blocking issue's REST id. */
-  id: number;
+  id?: number;
 }
 
 export interface EpicScheduleIssue {

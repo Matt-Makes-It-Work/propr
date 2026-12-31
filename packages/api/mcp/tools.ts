@@ -671,10 +671,11 @@ async function validatePlanImplementation(principal: McpPrincipal, args: Args,
 /** Each plan issue's recorded prerequisites and the merged issues that satisfy prerequisites outside a selection. */
 async function planGraphInput(db: ToolDeps['db'], args: Args) {
   if (args.epicExecution !== 'graph') return {};
-  const rows = await db('plan_issues').where({ draft_id: args.planId }).select('issue_number', 'status', 'depends_on_issues');
+  const rows = await db('plan_issues').where({ draft_id: args.planId }).select('*');
   return { dependencies: new Map<number, number[]>(rows.map(row => [row.issue_number, parseDependsOnIssues(row.depends_on_issues)])),
     unpublishedPrerequisites: new Map<number, string[]>(rows.map(row => [row.issue_number, parseUnresolvedDependsOn(row.depends_on_issues)])),
-    mergedIssues: new Set<number>(rows.filter(row => row.status === 'merged').map(row => row.issue_number)) };
+    skippedIssues: new Set<number>(rows.filter(row => row.import_disposition === 'closed_not_planned').map(row => row.issue_number)),
+    mergedIssues: new Set<number>(rows.filter(row => row.status === 'merged' || row.import_disposition === 'closed_completed').map(row => row.issue_number)) };
 }
 
 function graphQueueOptions(dispatch: EpicDispatch) {

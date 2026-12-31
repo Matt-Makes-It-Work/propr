@@ -108,7 +108,7 @@ export async function planHasStarted(draftId: string, { database = db }: Databas
     const draft = await database('task_drafts').where({ draft_id: draftId }).first('status') as { status?: string | null } | undefined;
     if (!draft) return false;
     if (['pr_created', 'merged'].includes(draft.status ?? '')) return true;
-    const issue = await database('plan_issues').where({ draft_id: draftId }).whereNot('status', 'pending').first('id');
+    const issue = await database('plan_issues').where({ draft_id: draftId }).whereNotIn('status', ['pending', 'skipped']).first('id');
     if (issue) return true;
     const queue = await database('epic_execution_queues').where({ draft_id: draftId }).first('draft_id').catch(() => undefined);
     return Boolean(queue);

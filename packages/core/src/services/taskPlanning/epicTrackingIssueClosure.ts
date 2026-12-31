@@ -72,6 +72,7 @@ export async function closeEpicTrackingIssueOnLanding(
         const draft = await readDraft(database, landing.draftId);
         if (!draft) return false;
         const context = parseContext(draft.context_config);
+        if (context.adoptedTrackingIssue && context.closeAdoptedTrackingIssueOnLand === false) return false;
         if (context[CLOSED_KEY]) return false;
         const [owner, repo] = (landing.repository || draft.repository).split('/');
         if (!owner || !repo) return false;
@@ -83,9 +84,9 @@ export async function closeEpicTrackingIssueOnLanding(
         try {
             await (await getRequest())('PATCH /repos/{owner}/{repo}/issues/{issue_number}', {
                 owner, repo, issue_number: trackingIssue, state: 'closed', state_reason: 'completed',
-                body: buildEpicTrackingIssueBody({
+                ...(context.adoptedTrackingIssue ? {} : { body: buildEpicTrackingIssueBody({
                     draftId: landing.draftId, brief: draft.initial_prompt, issues, epicPrNumber: positiveInteger(context.epicPrNumber),
-                }),
+                }) }),
             });
         } catch (error) {
             // Only 410 Gone proves the issue was deleted. A 404 can as well mean the installation lost
@@ -112,8 +113,11 @@ async function readOwedClosures(
         .whereNotNull('landed_at')
         .where(owed => owed
             .whereRaw(`json_extract(${SAFE_CONTEXT_CONFIG}, '$.${EPIC_TRACKING_ISSUE_KEY}') IS NOT NULL`)
+            .orWhereRaw(`json_extract(${SAFE_CONTEXT_CONFIG}, '$.adoptedTrackingIssue') IS NOT NULL`)
             .orWhereRaw(`json_extract(${SAFE_CONTEXT_CONFIG}, '$.${CREATION_PENDING_KEY}') IS NOT NULL`))
-        .whereRaw(`json_extract(${SAFE_CONTEXT_CONFIG}, '$.${CLOSED_KEY}') IS NULL`);
+        .whereRaw(`json_extract(${SAFE_CONTEXT_CONFIG}, '$.${CLOSED_KEY}') IS NULL`)
+        .whereRaw(`(json_extract(${SAFE_CONTEXT_CONFIG}, '$.adoptedTrackingIssue') IS NULL OR
+            json_extract(${SAFE_CONTEXT_CONFIG}, '$.closeAdoptedTrackingIssueOnLand') IS NOT 0)`);
     if (after) query.where(later => later.where('landed_at', '>', after.landedAt)
         .orWhere(same => same.where('landed_at', after.landedAt).where('draft_id', '>', after.draftId)));
     if (through) query.where(earlier => earlier.where('landed_at', '<', through.landedAt)

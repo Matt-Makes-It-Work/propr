@@ -10,6 +10,7 @@ export type PlanIssueStatus =
   | 'in_refinement'
   | 'refinement_processing'
   | 'merged'
+  | 'skipped'
   | 'closed';
 
 /**
@@ -391,6 +392,14 @@ export const STATUS_CONFIG: Record<PlanIssueStatus, {
     bgColor: 'bg-slate-50',
     borderColor: 'border-slate-200',
     dotColor: 'bg-slate-400',
+    isActive: false
+  },
+  skipped: {
+    label: 'Skipped',
+    color: 'text-slate-500',
+    bgColor: 'bg-slate-50',
+    borderColor: 'border-slate-200',
+    dotColor: 'bg-slate-300',
     isActive: false
   },
   closed: {

@@ -21,7 +21,7 @@ export interface PlanPreflightReport extends PlanPreflightResult {
   assumes: { issues: number[]; executionMode: PlanPreflightMode };
 }
 
-interface PlanIssueRow { issue_number: number; status: string; depends_on_issues?: unknown; plan_item_id?: string | null; id?: number }
+interface PlanIssueRow { import_disposition?: string; dependency_read_complete?: boolean | number; issue_number: number; status: string; depends_on_issues?: unknown; plan_item_id?: string | null; id?: number }
 
 function parseJson(value: unknown): unknown {
   if (typeof value !== 'string') return value ?? null;
@@ -50,6 +50,7 @@ export function planPreflightItems(planJson: unknown, issues: readonly PlanIssue
 function preflightIssues(rows: readonly PlanIssueRow[]): PlanPreflightIssue[] {
   return rows.map(row => ({
     issueNumber: Number(row.issue_number), status: String(row.status),
+    disposition: row.import_disposition, dependencyReadComplete: row.dependency_read_complete == null ? null : Boolean(row.dependency_read_complete),
     dependsOn: parseDependsOnIssues(row.depends_on_issues), unpublishedDependsOn: parseUnresolvedDependsOn(row.depends_on_issues),
   }));
 }
@@ -67,7 +68,7 @@ export async function evaluatePlanPreflight(draftId: string, options: {
   const draft = await database('task_drafts').where({ draft_id: draftId }).first('plan_json', 'context_config');
   if (!draft) return null;
   const rows: PlanIssueRow[] = await database('plan_issues').where({ draft_id: draftId })
-    .select('id', 'issue_number', 'status', 'depends_on_issues', 'plan_item_id').orderBy('id');
+    .select('*').orderBy('id');
   const context = objectOrEmpty(draft.context_config);
   const selected = options.selected ? [...options.selected] : rows.filter(row => row.status === 'pending').map(row => Number(row.issue_number));
   // A plan set to auto-merge without an epic starts as an auto-merge chain; anything else is assessed as an epic.

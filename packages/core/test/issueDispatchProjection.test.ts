@@ -466,6 +466,20 @@ test('label removal and manual cancellation are not evidence of issue closure', 
     assert.equal((await database('epic_execution_queue_issues').first()).blocked_kind, 'dispatch_failed');
 });
 
+test('an all-skipped refresh is acknowledged only after the merged status is cleared', async () => {
+    const { identity, a, b } = await matrix();
+    await ledger.finish(a, 'completed', 'no_change_completed');
+    await ledger.finish(b, 'completed', 'no_change_auto_merge');
+    await settleProjectedDispatch(ledger, identity);
+    await database('plan_issues').where({ draft_id: 'active' }).update({ status: 'skipped' });
+    const { refreshSettledDispatchPlans } = await import('../src/services/issueDispatchRecovery.js');
+    const refreshTo = async (status: string) => refreshSettledDispatchPlans(database, Date.now, 5, async draftId => {
+        await database('task_drafts').where({ draft_id: draftId }).update({ status });
+    });
+    assert.equal(await refreshTo('merged'), 0);
+    assert.equal(await refreshTo('executed'), 1);
+});
+
 test('a late successful no-change sibling wins over a blocker; its exact queued plan merges on settlement', async () => {
     const { identity, a, b } = await matrix();
     await ledger.finish(a, 'failed', 'blocked');

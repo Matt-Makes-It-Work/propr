@@ -126,7 +126,7 @@ export function parseExternalBlockers(value: string | null | undefined): EpicExt
   try {
     const parsed = JSON.parse(value);
     if (!Array.isArray(parsed)) return [];
-    return parsed.flatMap(entry => entry && typeof entry.repository === 'string' && Number.isSafeInteger(entry.number) && Number.isSafeInteger(entry.id)
+    return parsed.flatMap(entry => entry && typeof entry.repository === 'string' && Number.isSafeInteger(entry.number) && (entry.id == null || Number.isSafeInteger(entry.id))
       ? [{ repository: entry.repository, number: entry.number, id: entry.id }] : []);
   } catch {
     return [];
@@ -217,7 +217,8 @@ async function mergedOutsidePrerequisites(database: Knex, draftId: string, items
   const inExecution = new Set(items.map(item => item.issue_number));
   const outside = [...new Set(items.flatMap(item => parseDependsOn(item.depends_on)))].filter(issue => !inExecution.has(issue));
   if (!outside.length) return [];
-  return database('plan_issues').where({ draft_id: draftId, status: 'merged' }).whereIn('issue_number', outside).pluck('issue_number');
+  const rows = await database('plan_issues').where({ draft_id: draftId }).whereIn('issue_number', outside);
+  return rows.filter(row => row.status === 'merged' || row.import_disposition === 'closed_completed').map(row => row.issue_number);
 }
 
 /** The issue a sequential execution is working on: its first issue that is neither done nor skipped. */
