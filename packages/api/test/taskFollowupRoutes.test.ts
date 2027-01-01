@@ -90,7 +90,7 @@ for (const pending of [false, true]) {
   });
 }
 
-test('API commands refuse unpublished, held and superseded plans before taking over automatic work', async t => {
+test('API follow-ups refuse unpublished, held and superseded plans before taking over automatic work', async t => {
   const { db } = await import('@propr/core');
   const identity = { repository: 'integry/propr', issue: 12 };
   t.after(async () => { await db('reviewed_plan_dispatches').where(identity).delete(); });
@@ -98,12 +98,14 @@ test('API commands refuse unpublished, held and superseded plans before taking o
   for (const [pr, checkpoint] of [
     [null, { stage: 'draft', commit: 'plan' }],
     [7, { pr: 7, stage: 'coding' }],
+    [7, { pr: 7, stage: 'code-review', implementationHead: 'impl' }],
+    [7, { pr: 7, stage: 'code-review', implementationHead: 'impl', reviewStarted: true, reviewStartedAt: Date.parse('2026-10-13T00:00:00Z') }],
     [7, held],
     [8, { pr: 8, stage: 'draft', superseded: { 7: held } }],
   ] as const) {
     await db('reviewed_plan_dispatches').insert({ ...identity, branch: 'acceptance', pr, checkpoint: JSON.stringify(checkpoint) })
       .onConflict(['repository', 'issue']).merge();
-    for (const body of ['/ultrafix', '/review', '/fix', '/merge', '/switch sonnet', '/use sonnet', '/validate F1', '/scope keep logging', '/example-notes']) {
+    for (const body of ['Improve the error message', '/ultrafix', '/review', '/fix', '/merge', '/switch sonnet', '/use sonnet', '/validate F1', '/scope keep logging', '/example-notes']) {
       const result = await postFollowup({ body, target: 'pull_request' }, 'completed-task');
       assert.equal(result.json.state, 'refused');
       assert.match(String(result.json.message), /reviewed plan/);
@@ -210,6 +212,11 @@ test('/use carries the requested model and stripped instructions', async () => {
   assert.equal(job.llm, 'claude-sonnet-4-6');
   assert.deepEqual(job.requestedModels, ['claude-sonnet-4-6']);
   assert.equal(job.comments![0].body, 'Improve the error message');
+  const { getCommentRevisionIdentity } = await import('../../core/src/webhook/commentEventHandler.js');
+  const posted = request.mock.calls.find(call => call.arguments[1].body?.includes('<!-- propr-api-followup:'))!;
+  assert.equal(job.comments![0].sourceRevision, getCommentRevisionIdentity({
+    body: posted.arguments[1].body!, updated_at: '2026-10-13T00:00:00Z',
+  }, 'issue_comment'));
   assert.equal(updateLabels.mock.callCount(), 0);
 });
 

@@ -1,7 +1,7 @@
 import {
     checkCommentIgnore, checkCommentTrigger, COMMENT_BATCH_DELAY_MS, extractLlmFromLabels, filterCommentByAuthor,
-    generateCorrelationId, getCheckRunsStatusForRepo, getCurrentPRHead, getIssueQueue, handleError,
-    hasValidTriggerLabel, loadFollowupIgnoreKeywords, logger, parentScopeFromCommentJob, parentScopeFromIssueBody, resolveModelAlias,
+    generateCorrelationId, getCheckRunsStatusForRepo, getCommentRevisionIdentity, getCurrentPRHead, getIssueQueue, handleError,
+    hasValidTriggerLabel, loadFollowupIgnoreKeywords, loadPrFollowupPlanGate, logger, parentScopeFromCommentJob, parentScopeFromIssueBody, resolveModelAlias,
     pollPublishedIssueUpdates, skipAgentIntake, triggerUltrafixCheckRunHook, wasRefused,
     type AgentIntakeBlocker, type CommentJobData, type UnprocessedComment,
 } from '@propr/core';
@@ -30,6 +30,7 @@ interface PRComment {
     body: string | null;
     user: { id: number; login: string };
     created_at: string;
+    updated_at?: string;
     pull_request_review_id?: number;
     path?: string;
     line?: number;
@@ -265,6 +266,7 @@ async function collectUnprocessedComments(
     const hasProcessingLabel = await hasValidTriggerLabel(pr.labels || []);
     let selectedLlm: string | null = extractModelFromPRLabels(pr, MODEL_LABEL_PATTERN, correlationId);
     const mayFollowUp = createPollingGate(pr.number, commentContext, redisClient);
+    let planGate: Awaited<ReturnType<typeof loadPrFollowupPlanGate>> | undefined;
 
     const ignoreKeywords = await loadFollowupIgnoreKeywords();
     for (const comment of commentsByTime) {
@@ -303,6 +305,13 @@ async function collectUnprocessedComments(
         }
 
         if (await recordPausedIntake(config, `${owner}/${repo}`, pr.number)) break;
+        try {
+            planGate ??= await loadPrFollowupPlanGate({ owner, repo, prNumber: pr.number }, redisClient);
+            if (await planGate(comment, commentType === 'review' ? 'pull_request_review_comment' : 'issue_comment') === 'pending') continue;
+        } catch (error) {
+            correlatedLogger.warn({ pullRequestNumber: pr.number, error: (error as Error).message }, 'PR follow-up plan lookup failed; retrying next poll');
+            break;
+        }
         if (!await mayFollowUp(comment)) continue;
 
         const llm = extractModelFromComment(comment.body ?? '', PR_FOLLOWUP_TRIGGER_KEYWORDS);
@@ -312,6 +321,8 @@ async function collectUnprocessedComments(
 
         unprocessedComments.push({
             id: comment.id,
+            sourceRevision: getCommentRevisionIdentity({ body: comment.body ?? '', updated_at: comment.updated_at ?? comment.created_at },
+                commentType === 'review' ? 'pull_request_review_comment' : 'issue_comment'),
             body: enhancedCommentBody,
             ...commentAdmissionProof(comment, commentContext, pr.number),
             author: commentAuthor,

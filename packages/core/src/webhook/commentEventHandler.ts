@@ -123,9 +123,9 @@ interface StoreCommentConfig { redisClient: Redis; PR_FOLLOWUP_TRIGGER_KEYWORDS:
 interface EnqueueCommentOptions { startup?: Pick<CommentJobData, 'ultrafixPredecessorIds' | 'ultrafixInstructionFix'>; onSubmissionAttempt?: (jobId?: string) => void; payload: IssueCommentEvent | PullRequestReviewCommentEvent; redisClient: Redis; PR_FOLLOWUP_TRIGGER_KEYWORDS: string[]; MODEL_LABEL_PATTERN?: string; correlationId: string; commandMeta?: CommandMeta; prefetchedPRData?: PRBranchAndLabels; ultrafixMeta?: UltrafixCommandMeta; commentRevisionIdentity?: string; jobId?: string; pluginCommand?: PluginCommandRun }
 interface RepoContext { owner: string; repo: string; prNumber: number }
 interface PRBranchAndLabels { branchName: string; prLabels: Label[] }
-type BatchComment = Pick<UnprocessedComment, 'id' | 'body' | 'commandMeta' | 'commandMode' | 'requestedModels' | 'commandInstructions' | 'llmOverride' | 'ultrafixMeta'> & { created_at: string; path?: string; line?: number | null; diff_hunk?: string; pull_request_review_id?: number };
+type BatchComment = Pick<UnprocessedComment, 'id' | 'body' | 'sourceRevision' | 'systemCiFollowup' | 'commandMeta' | 'commandMode' | 'requestedModels' | 'commandInstructions' | 'llmOverride' | 'ultrafixMeta'> & { created_at: string; path?: string; line?: number | null; diff_hunk?: string; pull_request_review_id?: number };
 type CommandJobFields = Pick<CommentJobData, 'commandMeta' | 'commandMode' | 'requestedModels' | 'commandInstructions'>;
-type PRComment = { id: number; created_at: string; updated_at: string; body: string; user: { id?: number; login: string; type?: string }; path?: string; line?: number | null; diff_hunk?: string; pull_request_review_id?: number };
+type PRComment = { systemCiFollowup?: UnprocessedComment['systemCiFollowup']; sourceRevision?: string; id: number; created_at: string; updated_at: string; body: string; user: { id?: number; login: string; type?: string }; path?: string; line?: number | null; diff_hunk?: string; pull_request_review_id?: number };
 type ManualCommandTakeover = { workEpoch: number; hadAutomaticWork: boolean; commentRevisionIdentity: string };
 
 /**
@@ -144,8 +144,7 @@ function commandReceiptKey(context: RepoContext, eventType: CommentEventType, co
 
 // A draft webhook exits before normal command dispatch. Remember only this revision
 // so a later poll cannot replay it, while an edit after promotion is still eligible.
-export async function rememberPendingPlanCommand(redis: Redis, payload: CommentPayload, eventType: CommentEventType) {
-    if (!prCommandAttemptName(payload.comment.body)) return;
+export async function rememberPendingPlanComment(redis: Redis, payload: CommentPayload, eventType: CommentEventType) {
     const [owner, repo] = payload.repository.full_name.split('/');
     const prNumber = 'issue' in payload ? payload.issue.number : payload.pull_request.number;
     await redis.set(commandReceiptKey({ owner, repo, prNumber }, eventType, payload.comment), '1');
@@ -336,18 +335,28 @@ export type CommentDispatchOutcome =
     | { state: 'batched' | 'handled' }
     | { state: 'refused' | 'failed' | 'unknown'; message: string };
 
-// Polling and posted API commands bypass the webhook's plan gate. Wait until
-// initial review startup is durable before allowing commands on the implementation.
-async function commandPlanState({ owner, repo, prNumber }: RepoContext, comment: Pick<PRComment, 'updated_at' | 'created_at'>) {
+// Resolve once per PR in a polling pass, even if it has many prose comments.
+// The receipt also protects legacy checkpoints with no review start timestamp.
+export async function loadPrFollowupPlanGate(context: RepoContext, redis: Redis) {
     const { reviewedPlanForPr } = await import('../daemon/intakePlanning.js');
+    const { owner, repo, prNumber } = context;
     const plan = await reviewedPlanForPr(owner + '/' + repo, prNumber, { getAuthenticatedOctokit });
-    if (!plan) return 'ordinary';
-    if (plan.hold || plan.pr !== prNumber || plan.stage !== 'code-review' || !plan.implementationHead || plan.reviewStarted !== true)
-        return 'pending';
-    // A delayed webhook or the first poll may be the first observation of a draft command.
-    if (plan.reviewStartedAt !== undefined && !(Date.parse(comment.updated_at ?? comment.created_at) > plan.reviewStartedAt))
-        return 'pending';
-    return 'reviewed';
+    return async (comment: { id: number; body: string | null; created_at: string; updated_at?: string }, eventType: CommentEventType, verifiedCiHead?: string) => {
+        if (!plan) return 'ordinary';
+        const updated_at = comment.updated_at ?? comment.created_at;
+        const key = commandReceiptKey(context, eventType, { id: comment.id, body: comment.body ?? '', updated_at });
+        // Only a verified bot failure on this implementation may straddle
+        // startup. A human copying its marker still follows the normal cutoff.
+        if (verifiedCiHead && verifiedCiHead === plan.implementationHead && plan.pr === prNumber
+            && !plan.hold && plan.stage === 'code-review') return plan.reviewStarted ? 'reviewed' : 'pending';
+        if (await redis.get(key)) return 'pending';
+        if (plan.hold || plan.pr !== prNumber || plan.stage !== 'code-review' || !plan.implementationHead || plan.reviewStarted !== true
+            || (plan.reviewStartedAt !== undefined && !(Date.parse(updated_at) > plan.reviewStartedAt))) {
+            await redis.set(key, '1');
+            return 'pending';
+        }
+        return 'reviewed';
+    };
 }
 
 async function handleSlashCommand(opts: SlashCommandHandlerOptions, reviewedImplementation: boolean): Promise<CommentDispatchOutcome> {
@@ -838,7 +847,8 @@ function prepareCiFollowupComment(
     return {
         isSystemCiFollowupComment,
         comment: isSystemCiFollowupComment
-            ? { ...comment, body: stripCiFailureFollowupMarker(comment.body) }
+            ? { ...comment, systemCiFollowup: { head: /<!-- propr:ci-failure-head sha="([a-f0-9]{40})" -->/.exec(comment.body)?.[1] },
+                body: stripCiFailureFollowupMarker(comment.body) }
             : comment,
     };
 }
@@ -1113,11 +1123,14 @@ async function registeredPostedCommentDisposition({ redis, context, comment, con
  * outcome explicitly distinguishes batching, handling, refusal and an unknown claim.
  */
 export async function dispatchPostedFollowup(
-    input: { owner: string; repo: string; prNumber: number; comment: PRComment; userId: string; branchName?: string },
+    input: { owner: string; repo: string; prNumber: number; comment: PRComment; postedBody?: string; userId: string; branchName?: string },
     correlationId: string,
     config: CommentEventConfig,
 ): Promise<CommentDispatchOutcome> {
-    const { owner, repo, prNumber, comment, userId, branchName } = input;
+    const { owner, repo, prNumber, userId, branchName } = input;
+    const comment = { ...input.comment, sourceRevision: getCommentRevisionIdentity({
+        body: input.postedBody ?? input.comment.body, updated_at: input.comment.updated_at,
+    }, 'issue_comment') };
     const parsedCommand = parseSlashCommand(comment.body);
     const claimKey = parsedCommand ? commandClaimKey(input, 'issue_comment', comment) : `pr-comment-processed:${owner}:${repo}:${prNumber}:${comment.id}`;
     const claimed = await claimCommentForProcessing(config.redisClient, claimKey);
@@ -1125,10 +1138,10 @@ export async function dispatchPostedFollowup(
     // The PR identity is in eventContext; issue-comment handlers only read the sender.
     const payload = { sender: { id: userId } } as unknown as IssueCommentEvent;
     const eventContext: CommentContext = { owner, repo, prNumber, eventType: 'issue_comment' };
-    const plan = (parsedCommand || prCommandAttemptName(comment.body)) && await commandPlanState(input, comment);
+    const planGate = await loadPrFollowupPlanGate(input, config.redisClient);
+    const plan = await planGate(comment, 'issue_comment');
     if (plan === 'pending') {
-        await config.redisClient.set(commandReceiptKey(input, 'issue_comment', comment), '1');
-        return { state: 'refused', message: 'The reviewed plan is not ready for manual commands.' };
+        return { state: 'refused', message: 'The reviewed plan is not ready for follow-ups.' };
     }
     if (parsedCommand) {
         const result = await handleSlashCommand({ parsedCommand, comment, commentAuthor: comment.user.login,
@@ -1179,7 +1192,7 @@ async function processPrCommand(opts: Omit<SlashCommentOptions, 'parsedCommand'>
     const commandName = prCommandAttemptName(comment.body);
     // Unlike the short in-flight claim, a completed command must survive the
     // next scan of this PR's entire history. Keep revisions and GitHub's two
-    // comment ID namespaces separate; only command-shaped comments allocate keys.
+    // comment ID namespaces separate.
     if (!commandName) return null;
     const key = commandReceiptKey({ owner, repo, prNumber }, eventType, comment);
     if (await redisClient.get(key)) return { status: 'ignored', reason: 'duplicate_delivery' };
@@ -1187,11 +1200,9 @@ async function processPrCommand(opts: Omit<SlashCommentOptions, 'parsedCommand'>
         const skipped = await skipIfPaused();
         if (skipped) return skipped;
     }
-    const plan = await commandPlanState(gateCheck.repoContext, comment);
-    if (plan === 'pending') {
-        await redisClient.set(key, '1');
-        return { status: 'ignored', reason: 'plan_under_review' };
-    }
+    const planGate = await loadPrFollowupPlanGate(gateCheck.repoContext, redisClient);
+    const plan = await planGate(comment, eventType);
+    if (plan === 'pending') return { status: 'ignored', reason: 'plan_under_review' };
     // /scope handles refusal receipts itself; decisions still reconcile against GitHub.
     const receiptKey = commandName !== 'scope' ? key : undefined;
     if (parsedCommand) {
@@ -1228,7 +1239,8 @@ export async function processCommentEvent(payload: IssueCommentEvent | PullReque
     const eventDetails = getCommentEventDetails(payload, eventType, repoFullName, correlatedLogger);
     if (!eventDetails) return { status: 'ignored', reason: 'not_pull_request_comment' };
 
-    const { prNumber, comment: rawComment } = eventDetails;
+    const { prNumber } = eventDetails;
+    const rawComment = { ...eventDetails.comment, systemCiFollowup: undefined, sourceRevision: getCommentRevisionIdentity(eventDetails.comment, eventType) };
     // A goal creates this inert resource before GitHub assigns the ID it signs.
     if (rawComment.body.trim() === '<!-- propr-parent-execution-pending -->') {
         return { status: 'ignored', reason: 'admission_parent_pending' };
@@ -1307,6 +1319,9 @@ export async function processCommentEvent(payload: IssueCommentEvent | PullReque
     const skipped = await skipIfPaused();
     if (skipped) return skipped;
 
+    const planGate = await loadPrFollowupPlanGate(gateCheck.repoContext, redisClient);
+    if (await planGate(rawComment, eventType, comment.systemCiFollowup?.head) === 'pending') return { status: 'ignored', reason: 'plan_under_review' };
+
     // Gate only comments that would start work, so ordinary discussion on a
     // pull request costs no GitHub call and draws no notice.
     const refusal = await checkFollowupAssignmentGate(gateCheck);
@@ -1383,6 +1398,8 @@ async function storeCommentForBatch(comment: BatchComment, commentAuthor: string
     const pendingComment: UnprocessedComment = {
         id: comment.id,
         createdAt: comment.created_at,
+        sourceRevision: comment.sourceRevision,
+        ...(comment.systemCiFollowup && { systemCiFollowup: comment.systemCiFollowup }),
         body: pendingCommentBody,
         agentAdmissionParentProof: comment.body,
         agentAdmissionParent: parentScopeFromIssueBody(comment.body, { repoOwner: owner, repoName: repo, number: prNumber, commentId: comment.id, commentType: reviewComment ? 'review' : 'issue' }),
@@ -1507,12 +1524,14 @@ function queuedCommentTrackingKey(context: CommentContext, options: EnqueueComme
     return `pr-comment-processed:${context.owner}:${context.repo}:${context.prNumber}:${comment.id}`;
 }
 
-async function enqueueNewCommentJob(comment: { id: number; created_at: string; updated_at: string; body: string; path?: string; line?: number | null; diff_hunk?: string; pull_request_review_id?: number }, commentAuthor: string, eventContext: CommentContext, options: EnqueueCommentOptions): Promise<CommentDispatchOutcome> {
+async function enqueueNewCommentJob(comment: { systemCiFollowup?: UnprocessedComment['systemCiFollowup']; sourceRevision?: string; id: number; created_at: string; updated_at: string; body: string; path?: string; line?: number | null; diff_hunk?: string; pull_request_review_id?: number }, commentAuthor: string, eventContext: CommentContext, options: EnqueueCommentOptions): Promise<CommentDispatchOutcome> {
     const { eventType, prNumber, owner, repo } = eventContext;
     const { payload, redisClient, PR_FOLLOWUP_TRIGGER_KEYWORDS, correlationId, MODEL_LABEL_PATTERN = '^llm-(.+)$', commandMeta, prefetchedPRData, ultrafixMeta, commentRevisionIdentity, pluginCommand } = options;
     const correlatedLogger = logger.withCorrelation(correlationId);
 
     const { unprocessedComment, llmFromKeywords } = prepareComment(comment, commentAuthor, eventType, PR_FOLLOWUP_TRIGGER_KEYWORDS);
+    unprocessedComment.sourceRevision = comment.sourceRevision;
+    if (comment.systemCiFollowup) unprocessedComment.systemCiFollowup = comment.systemCiFollowup;
     const { branchName, prLabels } = prefetchedPRData || await getPRBranchAndLabels(eventType, payload, { owner, repo, prNumber });
     const llm = resolveLlm(llmFromKeywords, prLabels, { modelLabelPattern: MODEL_LABEL_PATTERN, prNumber, correlatedLogger, commandMeta });
     // The /use or /switch model rides on the comment too, so a batch, handoff

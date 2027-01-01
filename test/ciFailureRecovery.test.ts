@@ -19,14 +19,25 @@ await mock.module('../packages/core/src/webhook/ciFailureFollowup.js', { namedEx
     isFailingCheckRunConclusion: (value: string) => ['failure', 'timed_out'].includes(value),
     postCiFailureFollowup: async (request: typeof posted[number]) => { posted.push(request); },
 } });
+let plan: { stage: string; reviewStarted: boolean } | undefined;
+await mock.module('../packages/core/src/daemon/intakePlanning.js', { namedExports: { reviewedPlanForPr: async () => plan } });
 const { recoverCiFailureFollowups } = await import('../packages/core/src/webhook/ciFailureRecovery.js');
 
 function check(name: string, conclusion = 'failure') {
     return { id: 1, name, status: 'completed', conclusion, output: { summary: 'failure details' } };
 }
 beforeEach(() => {
-    enabled = true; head = 'head'; state = 'open'; checks = []; statuses = []; posted.length = 0;
+    plan = undefined; enabled = true; head = 'head'; state = 'open'; checks = []; statuses = []; posted.length = 0;
     paginate.mock.resetCalls();
+});
+test('a failure during startup remains available for recovery on the verified head', async () => {
+    checks = [check('build')];
+    plan = { stage: 'code-review', reviewStarted: false };
+    await recoverCiFailureFollowups('org', 'repo', 1, head);
+    assert.equal(posted.length, 0);
+    plan.reviewStarted = true;
+    await recoverCiFailureFollowups('org', 'repo', 1, head);
+    assert.equal(posted.length, 1);
 });
 test('recovers blocking failures using the same identity as webhook delivery', async () => {
     checks = [check('build'), check('optional suite'), check('passed', 'success')];

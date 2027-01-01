@@ -1,4 +1,4 @@
-import { logger } from '@propr/core';
+import { getCommentRevisionIdentity, logger } from '@propr/core';
 import type { Logger } from 'pino';
 import fs from 'fs-extra';
 import type { Redis } from 'ioredis';
@@ -15,6 +15,8 @@ import { acceptedRequestDigest } from '../shared/workEvidenceMarker.js';
 import { receiptConsumesRequest } from './requestReceipts.js';
 
 interface ValidationComment {
+    created_at?: string;
+    pull_request_review_id?: number;
     id: number;
     body?: string;
     updated_at?: string;
@@ -77,7 +79,9 @@ export async function validateAndFilterComments(
     commentsToProcess: UnprocessedComment[],
     allCommentsForValidation: ValidationComment[],
     pullRequestNumber: number,
-    correlatedLogger: Logger
+    correlatedLogger: Logger,
+    reviewStartedAt?: number,
+    liveHead?: string,
 ): Promise<UnprocessedComment[]> {
     const validatedComments: UnprocessedComment[] = [];
     for (const comment of commentsToProcess) {
@@ -87,11 +91,32 @@ export async function validateAndFilterComments(
             continue;
         }
 
-        const currentComment = allCommentsForValidation.find(c => c.id === comment.id);
+        const currentComment = allCommentsForValidation.find(c => c.id === comment.id
+            && (reviewStartedAt === undefined || (c.pull_request_review_id ? 'review' : 'issue') === comment.type));
 
         if (!currentComment) {
             correlatedLogger.warn({ pullRequestNumber, commentId: comment.id, commentAuthor: comment.author }, 'Comment has been deleted, skipping');
             continue;
+        }
+
+        // An edit after promotion cannot authorize the earlier queued instructions.
+        // A replacement must pass intake itself, even for edits in the same second.
+        if (reviewStartedAt !== undefined) {
+            const updated = currentComment.updated_at ?? currentComment.created_at;
+            // ProPR appends failures to its CI comment without submitting another
+            // job. Keep only the original instructions and their own time gate.
+            if (comment.systemCiFollowup) {
+                if (comment.systemCiFollowup.head
+                    ? comment.systemCiFollowup.head === liveHead
+                    : comment.createdAt && Date.parse(comment.createdAt) > reviewStartedAt) validatedComments.push(comment);
+                continue;
+            }
+            if (!updated || !(Date.parse(updated) > reviewStartedAt)) continue;
+            const event = comment.type === 'review' ? 'pull_request_review_comment' : 'issue_comment';
+            const queued = comment.sourceRevision ?? getCommentRevisionIdentity({
+                body: comment.agentAdmissionParentProof ?? comment.body, updated_at: comment.createdAt,
+            }, event);
+            if (queued !== getCommentRevisionIdentity({ body: currentComment.body ?? '', updated_at: updated }, event)) continue;
         }
 
         const commentWasEditedAfterQueuing = (comment as unknown as { updated_at?: string }).updated_at && currentComment.updated_at !== (comment as unknown as { updated_at?: string }).updated_at;

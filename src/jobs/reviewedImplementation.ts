@@ -1,7 +1,7 @@
 import {
     getAuthenticatedOctokit, issueQueue, isAutoUltrafixOnOpenEnabledForRepository, loadPrReviewModel,
     db, logger, promoteReviewedImplementation, verifyReviewedCoder, reviewedPlanForPr,
-    readTriggerApplicationEvidence, type CommentJobData,
+    readTriggerApplicationEvidence, recoverCiFailureFollowups, type CommentJobData,
 } from '@propr/core';
 import { completeIssueLabels } from './issueJobCompletionLabels.js';
 import { autoUltrafixOnOpen } from './autoUltrafixOnOpen.js';
@@ -31,6 +31,10 @@ export async function finishReviewedImplementation(job: CommentJobData, head: st
         || plan.branch !== job.branchName || plan.occurrence !== occurrence || plan.revision !== revision
         || plan.commit !== commit || plan.blob !== blob) throw new Error('Reviewed implementation receipt changed');
 
+    // Reconcile failures that arrived during promotion, including a restart
+    // immediately after recording review startup. CI shares webhook deduplication.
+    await assertCurrent();
+    await recoverCiFailureFollowups(job.repoOwner, job.repoName, job.pullRequestNumber, head);
     const trigger = issue.renewedTrigger ?? triggers.find(label => issue.labels.includes(label));
     if (!trigger) throw new Error('Missing reviewed issue trigger');
     const done = trigger + '-done';

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -12,6 +13,21 @@ test('reviewed planning charges prior work and hands off the same budget to the 
     process.env.DB_FILENAME = join(dir, 'test.sqlite');
     process.env.DATA_DIR = dir;
     const redis = new Redis();
+    type Receipt = { id: string; name: string; data: CommentJobData; status: string; getState(): Promise<string> };
+    const receipts = new Map<string, Receipt>();
+    let loseAck = false;
+    let refuseAdd = false;
+    const queue = {
+        client: Promise.resolve(redis), getJob: async (id: string) => receipts.get(id),
+        add: async (name: string, data: CommentJobData, { jobId: id }: { jobId: string }) => {
+            if (refuseAdd) { refuseAdd = false; throw new Error('Queue unavailable'); }
+            if (!receipts.has(id)) receipts.set(id, { id, name, data, status: 'delayed', async getState() { return this.status; } });
+            if (loseAck) { loseAck = false; throw new Error('Queue response lost'); }
+            return receipts.get(id);
+        },
+    };
+    const queues = await import('../packages/core/src/queue/taskQueue.js');
+    t.mock.module('../packages/core/src/queue/taskQueue.js', { namedExports: { ...queues, issueQueue: queue } });
     const checkedPrs: number[] = [];
     const github = { request: async (endpoint: string, params: { pull_number: number }) => {
         if (endpoint.endsWith('/timeline')) return { headers: {}, data: [{
@@ -19,7 +35,7 @@ test('reviewed planning charges prior work and hands off the same budget to the 
         }] };
         assert.equal(endpoint, 'GET /repos/{owner}/{repo}/pulls/{pull_number}');
         checkedPrs.push(params.pull_number);
-        return { data: { state: params.pull_number === 46 ? 'open' : 'closed', closed_at: '2026-02-02T10:00:00Z' } };
+        return { data: { state: params.pull_number === 47 ? 'closed' : 'open', closed_at: '2026-02-02T10:00:00Z' } };
     } };
     t.mock.module('../packages/core/src/auth/githubAuth.js', { namedExports: {
         getAuthenticatedOctokit: async () => github, getGitHubInstallationToken: async () => 'token',
@@ -188,6 +204,89 @@ test('reviewed planning charges prior work and hands off the same budget to the 
         assert.deepEqual(latest.costBudgetTaskIds, [ids[1]]);
         assert.equal((await core.readRecordedTaskSpend(latest.costBudgetTaskIds!)).totalUsd, 1);
     });
+
+    for (const [cap, planning, original, replacement] of [[5, 1, 1, 3], [10, 2, 0, 6]]) {
+        await t.test(`reviewed coder replacements keep the $${cap} budget across issue retries`, async () => {
+            const { schedulePRCommentUsageLimitRetry } = await import('../src/jobs/prCommentUsageLimitRecovery.js');
+            const { schedulePRCommentRecovery } = await import('../src/jobs/prCommentCollisionRecovery.js');
+            const { persistToDatabase } = await import('../packages/core/src/utils/llmMetrics.js');
+            const number = 100 + cap;
+            const issue = { id: number, number, title: 'Task', repoOwner: 'org', repoName: 'repo', labels: ['AI', 'base-main'], triggeredById: '99' };
+            const state = { repository: 'org/repo', issue: number, stage: 'coding', occurrence: '1', pr: number, branch: 'work',
+                base: 'main', commit: 'head', blob: 'blob', requirements: issue.title, issueTitle: issue.title, issueBody: '',
+                revision: createHash('sha256').update(JSON.stringify(['main', issue.title, null, []])).digest('hex') };
+            const client = { paginate: async () => [], request: async (route: string) => ({ data: route.includes('/pulls/')
+                ? { state: 'open', draft: true, user: { login: 'app[bot]' }, base: { ref: 'main' },
+                    head: { sha: 'head', ref: 'work', repo: { full_name: 'org/repo' } } }
+                : { ...issue, body: null, state: 'open' } }) };
+            const dispatch = (event: string) => prepareIntakeDispatch({
+                data: { ...issue, durableDispatchId: 'dispatch', durableTriggerEventId: event, durableCostCapOverrideUsd: cap,
+                    durablePlanBudgetUsd: null, intakePlanning: { issue, triggers: ['AI'], strategy: 'reviewed-plan' } },
+                async updateData(next: typeof this.data) { this.data = next; },
+            } as never, async () => true, {
+                queue: queue as never, getAllCustomLabels: async () => [], verifyReviewedCoder: async () => ({} as never),
+                planIssueIntake: async (detected, triggers, _deps, current, context) => {
+                    if (event !== '1') return core.planIssueIntake(detected, triggers, {
+                        getAuthenticatedOctokit: async () => client, detectVerifiedBotUsername: async () => 'app[bot]',
+                    } as never, current, context);
+                    const initial = { ...state, costBudgetTaskIds: context!.costBudgetTaskIds };
+                    await core.db('reviewed_plan_dispatches').insert({ repository: state.repository, issue: number,
+                        branch: state.branch, pr: number, checkpoint: JSON.stringify(initial) });
+                    await log(context!.taskId!, 'draft', 'planner', planning);
+                    await context!.save(initial as never);
+                    return null;
+                },
+            }, async () => ({ request: null }));
+            const charge = (job: Receipt, costUsd: number) => withRunCostCap(pullRequestRunCostCapTarget(job), async guard => {
+                await guard.admit();
+                await core.db('tasks').insert({ task_id: guard.taskId, repository: state.repository, task_type: 'pr-comment' });
+                await persistToDatabase({ success: false } as never, guard.taskId, {
+                    success: false, model: 'coder', executionTimeMs: 500, costUsd, correlationId: job.data.correlationId,
+                } as never);
+            }, deps);
+            assert.equal(await dispatch('1'), 'coder-queued');
+            const coder = [...receipts.values()].at(-1)!;
+            const staleCheckpoint = await core.reviewedPlanForPr('org/repo', number);
+            await charge(coder, original);
+            const replace = () => schedulePRCommentUsageLimitRetry(coder as never, [], 'retry', 1000);
+            if (cap === 10) {
+                const suffix = createHash('sha256').update(JSON.stringify({ correlationId: coder.data.correlationId, sourceJobId: coder.id })).digest('hex').slice(0, 16);
+                await queue.add('other-job', {} as never, { jobId: 'retry-' + suffix });
+            }
+            loseAck = true;
+            const successor = receipts.get(await replace())!;
+            assert.equal(await replace(), successor.id);
+            coder.status = 'completed';
+            await core.planIssueIntake(issue as never, ['AI'], {
+                getAuthenticatedOctokit: async () => client, detectVerifiedBotUsername: async () => 'app[bot]',
+            } as never, async () => true, { occurrence: '1', checkpoint: staleCheckpoint, save: async () => assert.fail('stale parent overwrite') });
+            assert.equal(await dispatch('2'), false);
+            await charge(successor, replacement);
+            successor.status = 'failed';
+            if (cap === 10) {
+                const collision = await schedulePRCommentRecovery({ job: successor, taskId: successor.id, delay: 10,
+                    reason: 'agent_container_already_running', pickedUpComments: [], redisClient: redis, correlatedLogger: core.logger,
+                    stateManager: { createTaskStateIfAbsent: async () => null, getTaskState: async () => null } } as never);
+                const tail = receipts.get(collision!)!;
+                assert.equal((await core.readRecordedTaskSpend(tail.data.costBudgetTaskIds!)).totalUsd, 8);
+                assert.equal(await dispatch('2'), false);
+                tail.status = 'failed';
+                refuseAdd = true;
+                await assert.rejects(schedulePRCommentUsageLimitRetry(tail as never, [], 'retry', 1000), /Queue unavailable/);
+            }
+            assert.equal(await dispatch('2'), 'coder-queued');
+            const resumed = [...receipts.values()].at(-1)!;
+            const target = pullRequestRunCostCapTarget(resumed);
+            assert.equal((await core.readRecordedTaskSpend(target.budgetTaskIds!)).totalUsd, planning + original + replacement);
+            await withRunCostCap(target, async guard => {
+                if (cap === 10) {
+                    await guard.admit();
+                    assert.equal(guard.cap!.capUsd - (await core.readRecordedTaskSpend(target.budgetTaskIds!)).totalUsd, 2);
+                } else await assert.rejects(guard.admit(), /cap/i);
+            }, deps);
+            await assert.rejects(replace(), /dispatch changed/);
+        });
+    }
 
     const stale = { data: { intakePlanning: { strategy: 'skip-plan' } }, updateData: assert.fail };
     assert.equal(await prepareIntakeDispatch(stale as never, async () => false), false);

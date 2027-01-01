@@ -138,6 +138,8 @@ await mock.module('../src/jobs/epicPrFinalization.js', { namedExports: { finaliz
 await mock.module('@propr/core', {
     namedExports: {
         processCommentEvent: async () => ({ status: 'accepted' }),
+        getCommentRevisionIdentity: () => 'revision',
+        loadPrFollowupPlanGate: async () => async () => 'ordinary',
         skipAgentIntake,
         pollPublishedIssueUpdates: async () => undefined,
         checkCommentIgnore,

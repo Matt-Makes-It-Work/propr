@@ -44,7 +44,7 @@ const octokit = {
     },
 };
 
-let reviewedPlan: { stage: string; commit: string } | undefined;
+let reviewedPlan: { stage: string; commit: string; reviewStarted?: boolean } | undefined;
 await mock.module('../packages/core/src/daemon/intakePlanning.js', { namedExports: { reviewedPlanForPr: async () => reviewedPlan } });
 await mock.module('ioredis', { namedExports: { Redis: function Redis() {
     return {
@@ -114,6 +114,9 @@ test('reviewed plan CI cannot start a follow-up or wake UltraFix, even on a late
         assert.deepEqual(comments, []);
         assert.deepEqual(hookCalls, []);
         reviewedPlan.commit = 'older-plan';
+        await runEvent(runs[0]);
+        assert.deepEqual(comments, [], 'leave the implementation failure unclaimed until review startup');
+        reviewedPlan.reviewStarted = true;
         await runEvent(runs[0]);
         await suiteEvent('success');
         assert.equal(comments.length, 1);

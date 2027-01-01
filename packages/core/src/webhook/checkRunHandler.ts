@@ -21,6 +21,7 @@ import {
     postCiFailureFollowups,
     type CiFailureEvidence,
 } from './ciFailureFollowup.js';
+import { canReportCiFailure } from './ciFailureRecovery.js';
 import type { CheckRunEvent, CheckSuiteEvent } from '@octokit/webhooks-types';
 import { isActedCheckRunAction, isActedCheckSuiteAction, isFailingCheckSuiteConclusion, isPassingCheckSuiteConclusion, STATUS_SUCCESS_STATE } from './webhookEventGates.js';
 import { getNonBlockingChecksForRepository } from '../daemon/configLoader.js';
@@ -363,7 +364,7 @@ async function followUpOnFailures(ctx: PRContext, failures: CiFailureEvidence[],
             log.debug({ owner, repoName, prNumber, failedCiSha: sha, currentPrHead }, 'Failed CI SHA does not match current PR head, skipping follow-up');
             return;
         }
-        if (await reviewedPlanStatus(owner + '/' + repoName, prNumber, sha) === 'pending') return;
+        if (!await canReportCiFailure(owner + '/' + repoName, prNumber, sha)) return;
         await postCiFailureFollowups({ owner, repo: repoName, prNumber }, failures, correlationId);
     } catch (error) {
         log.warn({ owner, repoName, prNumber, error: (error as Error).message }, 'Failed to post automatic failed-CI follow-up');

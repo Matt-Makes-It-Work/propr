@@ -325,7 +325,7 @@ after(async () => {
     await rm(root, { recursive: true, force: true });
 });
 
-interface QueuedComment { id: number; body: string; author: string; type: 'issue'; createdAt: string; llmOverride?: string; commandMode?: 'use'; requestedModels?: string[] }
+interface QueuedComment { id: number; body: string; author: string; type: 'issue'; createdAt: string; sourceRevision?: string; systemCiFollowup?: { head?: string }; llmOverride?: string; commandMode?: 'use'; requestedModels?: string[] }
 
 /** A comment on the PR, as the webhook stores it: `/use <model>` adds its model. */
 function postComment(body: string, model?: string): QueuedComment {
@@ -543,6 +543,65 @@ test('a queued /review cannot launch on the live draft while its plan PR number 
     assert.deepEqual(github.writes, []);
 });
 
+test('queued prose cannot modify a promoted PR before initial review startup is confirmed', async t => {
+    const identity = { repository: 'acme/web', issue: 10 };
+    t.after(async () => { await db('reviewed_plan_dispatches').where(identity).delete(); });
+    await db('reviewed_plan_dispatches').insert({ ...identity, pr: 42, branch: 'feature',
+        checkpoint: JSON.stringify({ stage: 'code-review', pr: 42, implementationHead: 'implementation' }) });
+    const comment = postComment('Please change the implementation');
+    assert.deepEqual(await run(jobFor(comment)), { status: 'skipped', reason: 'plan_under_review' });
+    await db('reviewed_plan_dispatches').where(identity).update({ checkpoint: JSON.stringify({
+        stage: 'code-review', pr: 42, implementationHead: 'implementation', reviewStarted: true,
+        reviewStartedAt: Date.parse(comment.createdAt),
+    }) });
+    assert.equal((await run(jobFor(comment))).status, 'skipped');
+    assert.deepEqual(launched(), []);
+    const live = github.comments.find(c => c.id === comment.id)!;
+    live.updated_at = new Date(Date.parse(comment.createdAt) + 1000).toISOString();
+    live.body = 'Withdraw this request';
+    assert.equal((await run(jobFor(comment))).status, 'skipped');
+    const withdrawn = { ...comment, body: live.body, sourceRevision: core.getCommentRevisionIdentity(live, 'issue_comment') };
+    live.body = 'Update only the documentation';
+    assert.equal((await run(jobFor(withdrawn))).status, 'skipped');
+    assert.deepEqual(launched(), []);
+    const replacement = { ...comment, body: live.body, sourceRevision: core.getCommentRevisionIdentity(live, 'issue_comment') };
+    assert.equal((await run(jobFor(replacement))).status, 'complete');
+    assert.equal(launched().length, 1);
+});
+
+test('grouping another failed check before pickup preserves only the admitted CI request after promotion', async t => {
+    const identity = { repository: 'acme/web', issue: 10 };
+    t.after(async () => { await db('reviewed_plan_dispatches').where(identity).delete(); });
+    github.pr.labels = [];
+    await setPersistedConfig(db, 'followup_keywords', ['!propr']);
+    await core.loadSettingsFromConfig();
+    t.after(async () => {
+        await setPersistedConfig(db, 'followup_keywords', ['@propr']);
+        await core.loadSettingsFromConfig();
+    });
+    const first = addComment(github.nextId++, 'propr-dev[bot]', 'CI failed: **Lint**');
+    const queued: QueuedComment = { id: first.id, author: first.user.login, type: 'issue', body: first.body,
+        createdAt: first.created_at, systemCiFollowup: {}, sourceRevision: core.getCommentRevisionIdentity(first, 'issue_comment') };
+    const checkpoint = { stage: 'code-review', pr: 42, implementationHead: 'implementation', reviewStarted: true,
+        reviewStartedAt: Date.parse(first.created_at) };
+    await db('reviewed_plan_dispatches').insert({ ...identity, pr: 42, branch: 'feature', checkpoint: JSON.stringify(checkpoint) });
+    first.updated_at = new Date(checkpoint.reviewStartedAt + 1000).toISOString();
+    first.body = 'CI failed: **Lint**, **GroupedTypecheck**';
+    assert.equal((await run(jobFor(queued))).status, 'skipped');
+    queued.systemCiFollowup = { head: 'stale' };
+    assert.equal((await run(jobFor(queued))).status, 'skipped');
+    queued.systemCiFollowup = { head: '4b79523' };
+    const plain = postComment('UnrelatedPlainRequest');
+    assert.equal((await run(jobFor(plain))).reason, 'missing_required_label');
+    const mixed = jobFor(queued);
+    mixed.data.comments = [queued, plain];
+    assert.equal((await run(mixed)).status, 'complete');
+    assert.deepEqual(startedRequests(), [[queued.id]]);
+    assert.equal(launches.length, 1);
+    assert.match(launches[0].prompt, /Lint/);
+    assert.doesNotMatch(launches[0].prompt, /GroupedTypecheck/);
+});
+
 for (const drift of ['queued resume', 'initial validation', 'before launch']) {
     test('skipping a pinned UltraFix review clears the stale loop on drift at ' + drift, async t => {
         const { startLoop, loadState } = await import('../src/jobs/ultrafixOrchestrationService.js');
@@ -649,7 +708,7 @@ test('a later manual /review on a reviewed-plan PR preserves the minimum score a
     };
     assert.deepEqual(await review(7), [null, true, 'success'], 'ordinary PRs keep the instance goal');
     await db('reviewed_plan_dispatches').insert({ repository, pr, issue: 10, branch: 'feature',
-        checkpoint: JSON.stringify({ stage: 'code-review', implementationHead: 'earlier-head' }) });
+        checkpoint: JSON.stringify({ stage: 'code-review', pr, reviewStarted: true, implementationHead: 'earlier-head' }) });
     score = 8;
     assert.deepEqual(await review(7), [8, true, 'success']);
     score = 7;

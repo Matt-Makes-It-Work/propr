@@ -4,6 +4,14 @@ import { isNonBlockingCheck } from './nonBlockingChecks.js';
 import { isProprReviewCheckRun, isProprReviewStatusContext } from './proprReviewCheck.js';
 import { isFailingCheckRunConclusion, postCiFailureFollowup, type CiFailureEvidence } from './ciFailureFollowup.js';
 
+// Do not consume a failed-check receipt until the worker can act on it.
+// The publisher rechecks the implementation head after recording startup.
+export async function canReportCiFailure(repository: string, pr: number, head: string): Promise<boolean> {
+    const { reviewedPlanForPr } = await import('../daemon/intakePlanning.js');
+    const plan = await reviewedPlanForPr(repository, pr, undefined, head);
+    return !plan || (!plan.hold && plan.stage === 'code-review' && plan.commit !== head && plan.reviewStarted === true);
+}
+
 /** Reconcile failures observed while waiting for CI, including missed webhooks. */
 export async function recoverCiFailureFollowups(
     owner: string, repo: string, prNumber: number, headSha: string,
@@ -38,6 +46,7 @@ export async function recoverCiFailureFollowups(
             fallbackExcerpt: status.description || undefined,
         });
     }
+    if (failures.length && !await canReportCiFailure(owner + '/' + repo, prNumber, headSha)) return;
     for (const evidence of failures) {
         if (isNonBlockingCheck(evidence.name, nonBlocking)) continue;
         const { data: pr } = await octokit.request('GET /repos/{owner}/{repo}/pulls/{pull_number}', {

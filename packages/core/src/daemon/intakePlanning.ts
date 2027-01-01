@@ -535,6 +535,8 @@ async function runReviewedDispatch(issue: DetectedIssue, triggers: string[], con
         const previous = closed ? undefined : prior;
         const resumed = previous && previous.occurrence !== occurrence;
         if (previous?.implementationHead || previous?.stage === 'code-review') return null;
+        // A stale parent payload predates the coder's durable replacement receipts.
+        if (!resumed && previous?.coderTaskIds?.length) return null;
         if (resumed) {
             if (!context.explicitRetry || (context.checkpoint && context.checkpoint.occurrence !== occurrence)) return null;
             if (previous.base !== snapshot.base) throw new Error('Plan base changed');
@@ -572,7 +574,7 @@ async function runReviewedDispatch(issue: DetectedIssue, triggers: string[], con
         const replan = resumed && (!!previous.hold?.startsWith('Scope changed:') || (previous.revision !== snapshot.revision && !clarification));
         const recovered = replan ? await recoverAppend(previous) : undefined;
         let state: ReviewedPlanDispatch = resumed
-            ? { ...previous, ...snapshot, occurrence, hold: undefined, heldAt: undefined,
+            ? { ...previous, ...snapshot, occurrence, hold: undefined, heldAt: undefined, coderTaskIds: undefined,
                 ...(previous.hold ? { dispositions: undefined } : {}),
                 ...(clarification ? { clarification: { original: previous.requirements, question: previous.hold! } } : {}),
                 ...(replan ? { ...recovered, stage: 'draft', planner: undefined, peers: undefined, plan: undefined, clarification: undefined, reviews: undefined, dispositions: undefined, publishParent: recovered?.commit ?? previous.commit } : {}) }

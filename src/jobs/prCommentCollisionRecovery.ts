@@ -166,7 +166,7 @@ export async function schedulePRCommentRecovery(
     const remoteLivenessUnavailableAttempts = params.remoteLivenessUnavailableAttempts ?? job.data.remoteLivenessUnavailableAttempts;
     if (remoteLivenessUnavailableAttempts) recoveryData.remoteLivenessUnavailableAttempts = remoteLivenessUnavailableAttempts;
     else delete recoveryData.remoteLivenessUnavailableAttempts;
-    const recoveryJob = await issueQueue.add(job.name, {
+    const data = {
         ...recoveryData,
         ...(params.containerCollisionTaskId
             ? { containerCollisionTaskId: params.containerCollisionTaskId }
@@ -174,8 +174,10 @@ export async function schedulePRCommentRecovery(
         ...(params.containerCollisionTaskIds
             ? { containerCollisionTaskIds: params.containerCollisionTaskIds }
             : {}),
-    }, { delay });
-    const replacementTaskId = recoveryJob?.id ? String(recoveryJob.id) : undefined;
+    };
+    const replacementTaskId = data.reviewedCoder
+        ? await (await import('./reviewedCoderRecovery.js')).queueReviewedCoderRecovery(job, data, delay)
+        : (await issueQueue.add(job.name, data, { delay }))?.id;
     correlatedLogger.info({ taskId, replacementTaskId, delay, reason, restoredCommentCount: own.restore.length }, 'Scheduled PR comment recovery job');
     if (replacementTaskId) await recordRecoveryLink(params, replacementTaskId);
     return replacementTaskId;

@@ -59,6 +59,10 @@ export async function schedulePRCommentUsageLimitRetry(
     // The retry runs under a new task ID; it continues this attempt's spend cap budget.
     const costBudgetTaskIds = [...new Set([...(job.data.costBudgetTaskIds ?? []), ...(job.id !== undefined ? [String(job.id)] : [])])];
     const retryData: CommentJobData = { ...retryJobData, comments, ...(costBudgetTaskIds.length ? { costBudgetTaskIds } : {}) };
+    if (retryData.reviewedCoder) {
+        const { queueReviewedCoderRecovery } = await import('./reviewedCoderRecovery.js');
+        return queueReviewedCoderRecovery(job, retryData, delay, attemptJobId);
+    }
     const initialRetry = await issueQueue.add(job.name, retryData, {
         jobId: attemptJobId,
         delay,

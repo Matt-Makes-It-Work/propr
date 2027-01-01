@@ -76,7 +76,11 @@ ownership when an instance goes offline.
 
 For a standalone issue, apply `reviewed-plan` before applying the normal authorized trigger. The planning label alone cannot start work. `skip-plan` takes precedence. Existing Studio plans keep their own workflow.
 
+The planner and both reviewers require a runtime that supports read-only bind mounts. Leave `PROPR_WORKSPACE_TRANSPORT` unset or set it to `bind`. Selecting `clone` puts planning on hold because it cannot enforce a read-only workspace.
+
 The worker opens one draft PR with `.issues/plans/<issue>/plan.md`. Two distinct eligible reviewers inspect the same snapshot independently. The planner incorporates their findings once. The coder works on that branch and must preserve the plan and stay within its listed files. Code review starts after verification of the implementation head. This mode does not enable auto-merge.
+
+Manual PR commands sent before the initial review starts are ignored. Send a new command or edit the original after review starts. GitHub records timestamps to the second, so wait until the next second if you send a command immediately after startup.
 
 If the run requests a decision, answer on the source issue as a repository writer and explicitly retry. A comment alone cannot restart the run. For a missing reviewer, restore the model or supply an eligible replacement before retrying. Completed slots are retained. A material scope change requires a newly authorized revision and a fresh panel on the same PR. After closing the PR, use a new trigger application for new work.
 

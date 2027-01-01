@@ -7,6 +7,7 @@ import RedisMock from 'ioredis-mock';
 import { DelayedError } from 'bullmq';
 import type { AgentConfig } from '@propr/core';
 import { up as createIssueDispatchLedger } from '../packages/core/src/db/migrations/20261211000000_create_issue_dispatch_ledger.js';
+import { up as createReviewedPlanDispatches } from '../packages/core/src/db/migrations/20261231000000_reviewed_plan_dispatches.js';
 import { setPersistedConfig } from './fixtures/persistedConfig.js';
 
 process.env.NODE_ENV = 'test';
@@ -70,6 +71,7 @@ after(async () => {
     await rm(testDir, { recursive: true, force: true });
 });
 await createIssueDispatchLedger(db);
+await createReviewedPlanDispatches(db);
 await setPersistedConfig(db, 'repos_to_monitor', [{ name: repository.full_name, enabled: true }]);
 await setPersistedConfig(db, 'primary_processing_labels', [label.name]);
 await setPersistedConfig(db, 'settings', { github_user_whitelist: [issue.user.login] });

@@ -229,10 +229,15 @@ async function validatePRAndComments(octokit: Awaited<ReturnType<typeof getAuthe
     const allCommentsForValidation = await fetchAllComments(octokit, repoOwner, repoName, pullRequestNumber);
     // Separate issue comments for unprocessed detection (issue comments are first in the array from fetchAllComments)
     const prCommentsForValidation = allCommentsForValidation.filter(c => !('diff_hunk' in c));
-    const validatedComments = await validateAndFilterComments(commentsToProcess, allCommentsForValidation, pullRequestNumber, correlatedLogger);
+    let validatedComments = await validateAndFilterComments(commentsToProcess, allCommentsForValidation, pullRequestNumber, correlatedLogger, context.reviewStartedAt, prData.data.head.sha);
     if (validatedComments.length === 0) return { skip: true, reason: 'all_comments_deleted' };
-    // A processing label (e.g. 'AI') opts the PR in; without one only explicit requests run.
-    if (!await pullRequestJobAllowed(prData.data.labels, primaryProcessingLabels, { data: context.jobRequest ?? {}, comments: validatedComments, correlationId: context.correlationId })) return { skip: true, reason: 'missing_required_label' };
+    if (!await pullRequestJobAllowed(prData.data.labels, primaryProcessingLabels, { data: context.jobRequest ?? {}, comments: validatedComments, correlationId: context.correlationId })) {
+        // Reviewed PRs start unlabelled. Limit the CI opt-in to the verified
+        // repair request even when unrelated comments share its batch.
+        validatedComments = validatedComments.filter(comment => context.reviewedImplementation
+            && comment.systemCiFollowup?.head && comment.systemCiFollowup.head === prData.data.head.sha);
+        if (!validatedComments.length) return { skip: true, reason: 'missing_required_label' };
+    }
     const unprocessedComments = filterUnprocessedComments(validatedComments, prCommentsForValidation, botUsername, { pullRequestNumber, correlatedLogger });
     if (unprocessedComments.length === 0) return { skip: true, reason: 'already_processed' };
     const llm = resolveRunModel(context, prData.data.labels, unprocessedComments);
@@ -317,6 +322,8 @@ async function executeProcessing(params: ExecuteProcessingParams): Promise<JobRe
 
     state.octokit = await withRetry(() => getAuthenticatedOctokit(), { ...retryConfigs.githubApi, correlationId }, 'get_authenticated_octokit');
     const reviewed = job.data.reviewedCoder && await verifyReviewedCoder(job.data);
+    if (reviewed?.state.coderTaskIds && reviewed.state.coderTaskIds.at(-1) !== taskId)
+        throw new Error('Reviewed coder was replaced');
     const validation: ValidationResult = reviewed
         ? { skip: false, prData: { data: reviewed.pr }, llm, unprocessedComments: [] }
         : await validatePRAndComments(state.octokit, { ...context, llm });
@@ -593,10 +600,16 @@ async function runReviewCommandMode(
 async function processAdmittedPRCommentJob(job: Job<CommentJobData>): Promise<JobResult> {
     const plan = job.data.reviewedCoder ? undefined : await reviewedPlanForPr(
         job.data.repoOwner + '/' + job.data.repoName, job.data.pullRequestNumber, { getAuthenticatedOctokit });
-    if (plan && (plan.hold || plan.stage !== 'code-review')) return { status: 'skipped', reason: 'plan_under_review' };
+    // The pinned first review can start before its enqueue receipt is saved.
+    // All other follow-ups must wait for confirmed startup, including prose.
+    if (plan && (plan.hold || plan.stage !== 'code-review' || !plan.implementationHead
+        || (!job.data.reviewedImplementationHead && !plan.reviewStarted))) {
+        return { status: 'skipped', reason: 'plan_under_review' };
+    }
     const context = await initializePRJobContext(job);
     // The review goal follows the PR, including manual reviews after a later push.
     context.reviewedImplementation = Boolean(plan);
+    context.reviewStartedAt = plan?.reviewStartedAt;
     return processInitializedPRCommentJob(job, context);
 }
 

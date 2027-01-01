@@ -55,6 +55,9 @@ const loadPlan = async () => {
     const row = await database('reviewed_plan_dispatches').first();
     return row && JSON.parse(row.checkpoint);
 };
+const recoveredCi = mock.fn(async (_owner: string, _repo: string, _pr: number, _head: string) => {
+    assert.equal((await loadPlan()).reviewStarted, true);
+});
 const core = await import('@propr/core');
 await mock.module('@propr/core', {
     namedExports: {
@@ -66,6 +69,7 @@ await mock.module('@propr/core', {
             return { pr: implementationPr, state: await loadPlan() };
         },
         reviewedPlanForPr: loadPlan,
+        recoverCiFailureFollowups: recoveredCi,
         reviewedIssueAwaitingImplementation: async () => false,
         readTriggerApplicationEvidence: async () => ({ activeApplicationId: application, staleSinceApplied: false }),
         isAutoUltrafixOnOpenEnabledForRepository: async () => true,
@@ -525,6 +529,7 @@ async function pushedReviewedImplementation() {
     implementationPr.labels = [{ name: 'No-Auto-Ultrafix' }];
     reviews.clear();
     enqueueReview.mock.resetCalls();
+    recoveredCi.mock.resetCalls();
     labels.clear();
     labels.add('AI');
     writes.length = 0;
@@ -555,6 +560,7 @@ test('a failed post-push promotion resumes with the recorded SHA and starts the 
     assert.equal(summary.published, 1);
     assert.equal(reviews.size, 1);
     assert.equal([...reviews.values()][0].data.reviewedImplementationHead, head);
+    assert.deepEqual(recoveredCi.mock.calls.map(call => call.arguments), [[job.repoOwner, job.repoName, job.pullRequestNumber, head]]);
     assert.equal((await recoverInterruptedFollowupHandoffs(h.deps as never)).inspected, 0);
     assert.deepEqual(writes, ['AI-done', 'remove:AI']);
     assert.deepEqual([...labels], ['AI-done']);
@@ -577,6 +583,10 @@ test('reviewed completion retries failed label writes from the pushed handoff wi
     const { h } = await pushedReviewedImplementation();
     labels.add('AI-processing');
     const beforeStartup = Date.now();
+    recoveredCi.mock.mockImplementationOnce(async () => { throw new Error('CI lookup interrupted'); });
+    assert.equal((await recoverInterruptedFollowupHandoffs(h.deps as never)).errors, 1);
+    assert.equal((await loadPlan()).reviewStarted, true);
+    assert.deepEqual(writes, []);
     let startedAt: number | undefined;
     for (const [failed, successful] of [
         ['AI-done', []],
@@ -601,6 +611,7 @@ test('reviewed completion retries failed label writes from the pushed handoff wi
     failLabel = undefined;
     assert.equal((await recoverInterruptedFollowupHandoffs(h.deps as never)).published, 1);
     assert.equal(enqueueReview.mock.callCount(), 1);
+    assert.ok(recoveredCi.mock.callCount() >= 2);
     assert.deepEqual(writes, ['AI-done', 'remove:AI-processing', 'remove:AI']);
     assert.deepEqual([...labels], ['AI-done']);
     assert.deepEqual(h.stateManager.transitions, ['completed']);

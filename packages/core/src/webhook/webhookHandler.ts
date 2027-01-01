@@ -532,8 +532,8 @@ export async function processWebhookEvent(
         if (state && (state.hold || state.stage !== 'code-review')) {
             if ((eventType === 'issue_comment' && isIssueCommentEvent(payload))
                 || (eventType === 'pull_request_review_comment' && isPullRequestReviewCommentEvent(payload))) {
-                const { rememberPendingPlanCommand } = await import('./commentEventHandler.js');
-                await rememberPendingPlanCommand(webhookRedisClient ?? getUltrafixStateRedis(), payload, eventType);
+                const { rememberPendingPlanComment } = await import('./commentEventHandler.js');
+                await rememberPendingPlanComment(webhookRedisClient ?? getUltrafixStateRedis(), payload, eventType);
             }
             if (eventType === 'pull_request' && isPullRequestEvent(payload) && ['ready_for_review', 'reopened'].includes(payload.action)) {
                 await restoreReviewedPlanDraft(repository, payload.pull_request, state);

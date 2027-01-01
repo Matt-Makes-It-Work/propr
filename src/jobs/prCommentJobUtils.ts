@@ -65,6 +65,7 @@ interface PRComment {
     body_html?: string;  // HTML with signed image URLs
     user: { login: string; type?: string };
     created_at: string;
+    updated_at?: string;
     pull_request_review_id?: number;
 }
 

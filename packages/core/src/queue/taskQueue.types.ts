@@ -183,6 +183,8 @@ export interface ReviewedPlanDispatch {
     blob?: string;
     pr?: number;
     costBudgetTaskIds?: string[];
+    /** Original coder and its reserved successors for this occurrence, in order. */
+    coderTaskIds?: string[];
     startedWork?: string[];
     workResults?: Record<string, string>;
     reviews?: Record<string, string[]>;
@@ -289,6 +291,10 @@ export interface UnprocessedComment {
     id: number;
     /** GitHub creation time used to order issue and review comments together. */
     createdAt?: string;
+    /** GitHub edit time and body digest before parsing commands or removing markers. */
+    sourceRevision?: string;
+    /** Verified bot CI requests may be grouped in place with no new delivery. */
+    systemCiFollowup?: { head?: string };
     body: string;
     body_html?: string;  // HTML with signed image URLs (from accept: application/vnd.github.full+json)
     author: string;

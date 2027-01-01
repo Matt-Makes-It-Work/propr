@@ -11,6 +11,7 @@ import {
     type RunReceiptFence, type TriggerLabelEvent, type IssueCommandSettlement, type RepoValidationResult, type IssueJobData, type JobResult,
 } from '@propr/core';
 import { resolveCurrentRun, receiptFence, recordAcceptedRun } from './issueRetryRunSelection.js';
+import { reviewedCoderKey } from './reviewedCoderRecovery.js';
 import { issueUpdateFields } from './issueJob/updateBoundary.js';
 import { commitMatrix, firstDeliveryMarkers, handleDispatchFailure, isDuplicatePoll, skipClaimedDelivery } from './issueDispatchFailure.js';
 import { isReasoningLevelLabel, parseReasoningLevelFromLabels } from '@propr/shared';
@@ -148,10 +149,6 @@ export async function checkpointLegacyReviewedPlan(redis: Pick<Awaited<typeof is
         throw new Error('Reviewed-plan dispatch lost its queue claim');
 }
 
-function reviewedCoderKey(state: NonNullable<IssueJobData['reviewedPlan']>) {
-    return createHash('sha256').update(JSON.stringify([state.repository, state.issue, state.occurrence, 'coding', state.revision, state.commit])).digest('hex');
-}
-
 export async function prepareIntakeDispatch(job: Job<IssueJobData>, isCurrent?: () => Promise<boolean>,
     reviewed: {
         planIssueIntake: typeof planIssueIntake; verifyReviewedCoder: typeof verifyReviewedCoder; queue: typeof issueQueue;
@@ -226,10 +223,14 @@ export async function prepareIntakeDispatch(job: Job<IssueJobData>, isCurrent?: 
         if (previous && !closed && !previous.implementationHead && previous.stage !== 'code-review'
             && (previous.occurrence === occurrence || explicitRetry) && (!activeCheckpoint?.pr || activeCheckpoint.pr === previous.pr)) {
             for (const id of previous.costBudgetTaskIds ?? []) prior.add(id);
-            if (previous.stage === 'coding' && previous.occurrence !== occurrence) prior.add('reviewed-coder-' + reviewedCoderKey(previous));
+            if (previous.stage === 'coding' && previous.occurrence !== occurrence) {
+                prior.add('reviewed-coder-' + reviewedCoderKey(previous));
+                for (const id of previous.coderTaskIds ?? []) prior.add(id);
+            }
         }
         const budget = await withReviewedPlanBudget({ ...job.data, costBudgetTaskIds: [...prior] }, { taskId, redis: {
             get: key => redis.get(key),
+            // Queue.client is BullMQ's IRedisClient. It translates the options object to positional ioredis arguments.
             set: (key, value, _mode, seconds) => redis.set(key, value, { EX: seconds }),
             del: key => redis.del(key),
         } }, async costBudgetTaskIds => {
@@ -239,8 +240,13 @@ export async function prepareIntakeDispatch(job: Job<IssueJobData>, isCurrent?: 
                 checkpoint: activeCheckpoint,
                 owns: isCurrent ? undefined : owns,
                 canResumeCoder: async previous => {
-                    const receipt = await queue.getJob('reviewed-coder-' + reviewedCoderKey(previous));
-                    if (receipt && !['failed', 'completed'].includes(await receipt.getState())) return false;
+                    // Intake re-reads the checkpoint under lock. A replacement may have
+                    // been reserved since this attempt resolved its budget.
+                    if (previous.coderTaskIds?.some(id => !costBudgetTaskIds.includes(id))) return false;
+                    for (const id of previous.coderTaskIds ?? ['reviewed-coder-' + reviewedCoderKey(previous)]) {
+                        const receipt = await queue.getJob(id);
+                        if (receipt && !['failed', 'completed'].includes(await receipt.getState())) return false;
+                    }
                     // A failed queue receipt can still own a recoverable publication.
                     const { loadFollowupHandoff, HANDOFF_ACTIVE, HANDOFF_RELEASED } = await import('./followupHandoffStore.js');
                     const handoff = await loadFollowupHandoff({}, { repository: previous.repository, pull_request: previous.pr! });

@@ -246,7 +246,7 @@ export function createTaskFollowupRoutes(deps: TaskFollowupDeps) {
       let attemptedJobId: string | undefined;
       try {
         outcome = await dispatchPostedFollowup({
-          owner: repoOwner, repo: repoName, prNumber: issueNumber, userId: String(userId), branchName,
+          owner: repoOwner, repo: repoName, prNumber: issueNumber, userId: String(userId), branchName, postedBody,
           comment: {
             id: commentId, body: body.trim(),
             created_at: commentResponse.data.created_at,
