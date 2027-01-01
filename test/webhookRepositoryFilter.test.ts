@@ -175,6 +175,8 @@ test('a pending reviewed-plan PR returns to draft on head drift without starting
         const ready = async (pull: typeof live, restore: boolean, eventHead = pull.head.sha) => {
             const before = graphql.mock.callCount();
             readPull.mock.mockImplementationOnce(async () => pull);
+            if (pull.head.sha !== checkpoint.commit && !(await db('reviewed_plan_dispatches').where(identity).first()).pr)
+                readPull.mock.mockImplementationOnce(async () => [pull], readPull.mock.callCount() + 1);
             assert.equal((await deliver('ready_for_review', eventHead)).reason, 'plan_under_review');
             assert.equal(graphql.mock.callCount(), before + Number(restore), 'ready at ' + pull.head.sha);
             if (restore) {
@@ -187,8 +189,9 @@ test('a pending reviewed-plan PR returns to draft on head drift without starting
         await save({ ...checkpoint, stage: 'draft', pr: undefined }, null);
         assert.equal((await deliver('opened')).reason, 'plan_under_review');
         await ready(live, true);
-        await ready(drifted, false);
-        await ready(live, false, 'foreign');
+        await ready(drifted, true);
+        await ready(drifted, true, checkpoint.commit);
+        await ready(live, true, 'foreign');
 
         await save(checkpoint);
         await ready(live, true);
@@ -255,7 +258,7 @@ test('an authorized /review cannot reach command handling before the new draft n
     t.after(async () => { await db('reviewed_plan_dispatches').where(identity).delete(); });
     await db('reviewed_plan_dispatches').insert({ ...identity, branch, pr: null,
         checkpoint: JSON.stringify({ ...identity, stage: 'draft', branch, commit: 'plan' }) });
-    for (const head of [live.head, { ...live.head, sha: 'later' }, { ...live.head, ref: 'renamed' }]) {
+    for (const head of [live.head, { ...live.head, sha: 'later' }]) {
         readPull.mock.mockImplementationOnce(async () => ({ ...live, head }));
         assert.deepEqual(await deliver(), { status: 'ignored', reason: 'plan_under_review' });
     }
@@ -271,4 +274,13 @@ test('an authorized /review cannot reach command handling before the new draft n
     readPull.mock.mockImplementationOnce(async () => ({ ...live, head: { ...live.head, sha: '' } }));
     await assert.rejects(deliver, /Cannot verify the PR head/);
     assert.equal(options.commentProcessor.mock.callCount(), 3);
+    const shared = { ...live, head: { ...live.head, ref: 'another-branch' } };
+    readPull.mock.mockImplementationOnce(async () => shared);
+    await deliver();
+    assert.equal(options.commentProcessor.mock.callCount(), 4, 'another branch can share the exact commit');
+    const { canReportCiFailure } = await import('../packages/core/src/webhook/ciFailureRecovery.js');
+    readPull.mock.mockImplementationOnce(async () => shared);
+    assert.equal(await canReportCiFailure(identity.repository, 14, 'plan'), true);
+    readPull.mock.mockImplementationOnce(async () => ({ ...live, number: 15 }));
+    assert.equal(await canReportCiFailure(identity.repository, 15, 'plan'), false);
 });

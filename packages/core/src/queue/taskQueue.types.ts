@@ -167,7 +167,9 @@ export interface ReviewedPlanDispatch {
     stage: 'draft' | 'peer-review' | 'synthesis' | 'coding' | 'code-review';
     revision: string;
     requirements: string;
+    /** Keep the panel's acceptance criteria when a later answer replaces the issue body. */
     issueBody?: string;
+    latestIssueBody?: string;
     issueTitle?: string;
     discussionIds?: number[];
     clarification?: { original: string; question: string };

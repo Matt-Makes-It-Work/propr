@@ -106,7 +106,7 @@ interface PRMergeContext extends PRContext {
 /** Determines if a PR should be auto-merged based on labels, the Ultrafix result and the review of its head. */
 export async function shouldAutoMergePR(ctx: PRMergeContext): Promise<boolean> {
     const prInfo = withEvaluatedHead(ctx.prInfo, ctx.headSha);
-    const status = await reviewedPlanStatus(ctx.owner + '/' + ctx.repoName, ctx.prNumber, ctx.headSha, prInfo.headBranch);
+    const status = await reviewedPlanStatus(ctx.owner + '/' + ctx.repoName, ctx.prNumber, ctx.headSha);
     if (status === 'pending' || (status && prInfo.headSha !== ctx.headSha)) return false;
     return await evaluateAutoMergeEligibility({ ...ctx, prInfo, reviewedPlan: status }) === 'eligible';
 }
@@ -248,7 +248,7 @@ async function unmergeablePROutcome(ctx: PRContext, prInfo: PRAutoMergeInfo & { 
 async function processPRAutoMerge(ctx: PRContext, headSha: string, options: { ignoreWorkIds?: readonly string[] } = {}): Promise<AutoMergeEvaluationOutcome> {
     const { owner, repoName, prNumber, log } = ctx;
     const prInfo = withEvaluatedHead(await getPRAutoMergeInfo(owner, repoName, prNumber), headSha);
-    const status = await reviewedPlanStatus(owner + '/' + repoName, prNumber, headSha, prInfo.headBranch);
+    const status = await reviewedPlanStatus(owner + '/' + repoName, prNumber, headSha);
     if (status === 'pending' || (status && prInfo.headSha !== headSha)) return 'inconclusive';
     const unmergeable = await unmergeablePROutcome(ctx, prInfo);
     if (unmergeable) return unmergeable;

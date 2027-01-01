@@ -16,7 +16,8 @@ export async function autoUltrafixOnOpen(params: StartParams, createdByPropr = f
     await withUltrafixLabelTransition(redisClient, { owner, repo, pr }, async () => {
         const octokit = await getAuthenticatedOctokit();
         const { data } = await octokit.request('GET /repos/{owner}/{repo}/pulls/{pull_number}', { owner, repo, pull_number: pr });
-        const reviewed = await reviewedPlanForPr(owner + '/' + repo, pr, data.head.ref);
+        const reviewed = await reviewedPlanForPr(owner + '/' + repo, pr,
+            data.head.repo?.full_name.toLowerCase() === (owner + '/' + repo).toLowerCase() ? data.head.ref : undefined);
         if (params.reviewedImplementationHead && (!reviewed || params.reviewedImplementationHead !== data.head.sha)) return;
         if (reviewed && (reviewed.stage !== 'code-review' || reviewed.implementationHead !== data.head.sha)) return;
         const marker = autoOpenMarker(owner, repo, pr);

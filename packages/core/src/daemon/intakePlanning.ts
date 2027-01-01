@@ -356,16 +356,15 @@ async function unboundPlanHead(repository: string, pr: number, getClient: typeof
 export async function reviewedPlanForPr(
     repository: string, pr: number, branch?: string | { getAuthenticatedOctokit: typeof getAuthenticatedOctokit }, head?: string,
 ): Promise<ReviewedPlanDispatch | undefined> {
-    if (typeof branch === 'object') {
-        const live = await unboundPlanHead(repository, pr, branch.getAuthenticatedOctokit);
-        branch = live?.ref;
-        head = live?.sha;
+    // Multiple PRs can share a commit. A SHA alone never establishes branch ownership.
+    if (typeof branch === 'object' || (!branch && head)) {
+        const client = typeof branch === 'object' ? branch.getAuthenticatedOctokit : getAuthenticatedOctokit;
+        branch = (await unboundPlanHead(repository, pr, client))?.ref;
     }
     const row = await db('reviewed_plan_dispatches').where({ repository: repository.toLowerCase() })
         .andWhere(builder => {
             builder.where({ pr });
             if (branch) builder.orWhere({ branch, pr: null });
-            if (head) builder.orWhere(q => q.whereNull('pr').whereRaw("json_extract(checkpoint, '$.commit') = ?", [head]));
         }).first('checkpoint');
     if (row) return JSON.parse(row.checkpoint);
     const path = '$.superseded."' + pr + '"';
@@ -462,7 +461,7 @@ class InterruptedAnalysis extends Error {}
 
 // A successful draft creation can outlive its response. Look up closed drafts too,
 // before choosing a budget or recreating a branch that the maintainer deleted.
-export async function findUnrecordedPlanPr(issue: DetectedIssue, state?: ReviewedPlanDispatch,
+export async function findUnrecordedPlanPr(issue: Pick<DetectedIssue, 'repoOwner' | 'repoName'>, state?: ReviewedPlanDispatch,
     github?: Awaited<ReturnType<typeof getAuthenticatedOctokit>>, bot?: string) {
     if (!state?.commit || state.pr) return;
     const owner = issue.repoOwner;
@@ -474,7 +473,8 @@ export async function findUnrecordedPlanPr(issue: DetectedIssue, state?: Reviewe
     const [pr] = data;
     if (data.length !== 1 || !pr.number || pr.user?.login.toLowerCase() !== (bot ?? await detectVerifiedBotUsername()).toLowerCase()
         || pr.head.repo?.full_name.toLowerCase() !== (owner + '/' + repo).toLowerCase() || pr.head.ref !== state.branch
-        || pr.base.ref !== state.base || pr.head.sha !== state.commit || (pr.state !== 'closed' && !(pr.state === 'open' && pr.draft)))
+        || pr.base.ref !== state.base || pr.base.repo.full_name.toLowerCase() !== (owner + '/' + repo).toLowerCase()
+        || !pr.head.sha || (pr.state === 'closed' ? pr.head.sha !== state.commit : pr.state !== 'open'))
         throw new Error('Plan PR changed');
     return pr;
 }
@@ -539,7 +539,7 @@ async function runReviewedDispatch(issue: DetectedIssue, triggers: string[], con
             // Polling may have captured the edited title/body after the label was
             // applied. Issue updated_at also moves on label changes and bot replies.
             const renamed = prior.issueTitle !== snapshot.issueTitle;
-            const edited = prior.issueBody !== snapshot.issueBody;
+            const edited = (prior.latestIssueBody ?? prior.issueBody) !== snapshot.issueBody;
             if (renamed || edited) {
                 const { repository: { issue: edits } } = await github.graphql<{
                     repository: { issue: { lastEditedAt: string | null; timelineItems: { nodes: { createdAt: string }[] } } };
@@ -601,7 +601,14 @@ async function runReviewedDispatch(issue: DetectedIssue, triggers: string[], con
                 ...(previous.hold ? { dispositions: undefined } : {}),
                 // Only a new occurrence may reroute an unwritten draft. Replay can reuse a cached planner response.
                 ...(previous.stage === 'draft' && !previous.plan ? { planner: undefined, peers: undefined } : {}),
-                ...(clarification ? { clarification: { original: previous.requirements, question: previous.hold! } } : {}),
+                // A body replacement can erase earlier answers. Keep the original checklist and
+                // authorized clarification history through synthesis, replay and coder verification.
+                ...(replan ? { latestIssueBody: undefined } : {
+                    issueBody: previous.issueBody, latestIssueBody: snapshot.issueBody,
+                    requirements: !clarification ? previous.requirements : snapshot.requirements.startsWith(previous.requirements)
+                        ? snapshot.requirements : previous.requirements + '\n\nClarification update\n' + snapshot.requirements,
+                }),
+                ...(clarification ? { clarification: { original: previous.clarification?.original ?? previous.requirements, question: previous.hold! } } : {}),
                 ...(replan ? { ...recovered, stage: 'draft', planner: undefined, peers: undefined, plan: undefined, clarification: undefined, reviews: undefined, dispositions: undefined, publishParent: recovered?.commit ?? previous.commit } : {}) }
             : (unrecorded && previous ? previous : context.checkpoint ?? previous) ?? { ...snapshot, ...identity, occurrence, stage: 'draft',
                 baseHead: await ref(snapshot.base), branch: issueWorkBranch(issue.number, issue.title, 'reviewed-plan').branchName };
@@ -657,7 +664,17 @@ async function runReviewedDispatch(issue: DetectedIssue, triggers: string[], con
             }
         }
         const replacePeer = resumed && state.stage === 'peer-review' && (!state.reviews?.['0'] || !state.reviews?.['1']);
-        if (removedRequirement) await save({ hold: 'Scope changed: a requirement was removed. Retry explicitly to approve the revised scope.' });
+        // A lost create response can outlive both a ready event and a push.
+        // Recover the PR identity without accepting the new head as the reviewed plan.
+        if (unrecorded?.state === 'open' && !unrecorded.draft) {
+            await guard();
+            await github.graphql('mutation($id:ID!){convertPullRequestToDraft(input:{pullRequestId:$id}){pullRequest{id}}}', { id: unrecorded.node_id });
+        }
+        const driftHold = 'Plan branch has drifted. Restore the recorded plan commit before retrying.';
+        if ((unrecorded?.state === 'open' && unrecorded.head.sha !== state.commit)
+            || (resumed && previous.hold === driftHold && await ref(state.branch) !== state.commit))
+            await save({ hold: driftHold });
+        else if (removedRequirement) await save({ hold: 'Scope changed: a requirement was removed. Retry explicitly to approve the revised scope.' });
         else if (!replacePeer && (!context.checkpoint || resumed || row?.checkpoint !== JSON.stringify(state))) await save({});
         const hold = async (reason: string) => {
             if (state.hold && !await current()) return null;
@@ -759,6 +776,7 @@ async function runReviewedDispatch(issue: DetectedIssue, triggers: string[], con
         const code = (brief: string) => reviewedContext(tree.tree, tree.truncated, state.requirements + ' ' + brief, read);
         try {
             if (!state.plan) {
+                if (state.pr) await verifyPr();
                 const plan = await analyze(state.planner!, 'planner', 'Write the implementation plan. ' + planFormat,
                     { requirements: state.requirements, base: state.baseHead, code: await code(state.requirements) });
                 if (!validPlan(plan)) return await hold('Incomplete implementation plan. Retry explicitly.');

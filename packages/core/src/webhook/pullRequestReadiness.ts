@@ -270,7 +270,7 @@ export async function evaluatePullRequestReadiness(
         settle(() => (deps.loadActiveWork ?? readActiveTasksForPR)(repository, prNumber)),
         settle(() => (deps.loadRatingGoal ?? loadUltrafixRatingGoal)()),
         hasLabel ? Promise.resolve(true) : readLinkedIssueLabel(),
-        settle(() => (deps.loadReviewedPlan ?? reviewedPlanStatus)(repository, prNumber, pr.head, pr.headRef)),
+        settle(() => (deps.loadReviewedPlan ?? reviewedPlanStatus)(repository, prNumber, pr.head)),
     ]);
 
     const reviewedImplementation = reviewedPlan !== undefined;

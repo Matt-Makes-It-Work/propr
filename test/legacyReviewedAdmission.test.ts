@@ -264,7 +264,7 @@ for (const durable of [false, true]) {
         const unbound = { ...closed, stage: 'draft', pr: undefined, commit: 'published' };
         const loseResponse = () => core.db('reviewed_plan_dispatches').where({ issue: number })
             .update({ branch: unbound.branch, pr: null, checkpoint: JSON.stringify(unbound) });
-        const draft = { ...closedPr, number: 11, draft: true, base: { ref: held.base },
+        const draft = { ...closedPr, number: 11, draft: true, base: { ref: held.base, repo: { full_name: 'org/repo' } },
             head: { ...closedPr.head, sha: unbound.commit } };
         await loseResponse();
         labels = ['AI', 'reviewed-plan', 'base-main'];

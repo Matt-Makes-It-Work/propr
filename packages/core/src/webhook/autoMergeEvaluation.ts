@@ -38,9 +38,9 @@ export type AutoMergeEligibility = 'eligible' | 'ineligible' | 'transient';
 type ReviewedPlan = { issue: number; blob?: string };
 
 /** CI can arrive independently of the PR webhook, even after someone marks a plan ready. */
-export async function reviewedPlanStatus(repository: string, number: number, sha: string, branch?: string): Promise<ReviewedPlan | 'pending' | undefined> {
+export async function reviewedPlanStatus(repository: string, number: number, sha: string): Promise<ReviewedPlan | 'pending' | undefined> {
     const { reviewedPlanForPr } = await import('../daemon/intakePlanning.js');
-    const plan = await reviewedPlanForPr(repository, number, branch, sha);
+    const plan = await reviewedPlanForPr(repository, number, undefined, sha);
     if (!plan) return undefined;
     if (plan.hold || plan.stage !== 'code-review' || plan.commit === sha) return 'pending';
     return { issue: plan.issue, blob: plan.blob };
