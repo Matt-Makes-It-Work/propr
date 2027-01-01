@@ -21,6 +21,10 @@ export interface AgentCliVersionState {
     configuredVersion: string | null;
     /** The CLI version runs use right now, or null when no image is in use yet. */
     effectiveVersion: string | null;
+    /** Version label inspected on this agent’s active local Docker image; absent for unverified/remote runners. */
+    localCatalogVersion?: string;
+    /** Version proof usable for Claude review sizing, absent for operator-mutable image tags. */
+    reviewCliVersion?: string;
     status: AgentCliVersionStatus;
     /** Why preparation failed, when it did. */
     error?: string;
@@ -68,12 +72,12 @@ function nextAutomaticRetryAt(status: UnifiedImageStatus, now = Date.now()): str
 }
 
 /**
- * Compares each enabled agent's configured CLI version with the version of the
- * agent the live registry runs. Disabled agents have no image to prepare.
+ * Compares enabled, locally image-backed agents' configured CLI versions with the
+ * versions the live registry runs. External Dot workers have no local CLI image.
  */
 export function describeAgentCliVersionStates(configs: AgentConfig[], registry: RegistryView): AgentCliVersionState[] {
     const image = registry.getOperationalStatus().unifiedAgentImage;
-    return configs.filter(config => config.enabled).map(config => {
+    return configs.filter(config => config.enabled && config.type !== 'dot').map(config => {
         const live = registry.getAgentByAlias(config.alias);
         const effective = live && live.config.type === config.type ? configuredCliVersion(live.config) : null;
         const configuredVersion = configuredCliVersion(config);

@@ -1,3 +1,4 @@
+import { DASHBOARD_AI_ACTIVITY_AVAILABLE } from '@propr/shared';
 import { UsageTipsSettingsSection } from './UsageTipsSettingsSection';
 import React from 'react';
 import { PageHeading } from '../../components/ui/PageHeading';
@@ -22,7 +23,7 @@ import { useDesktop } from '../../desktop/DesktopContext';
 import SettingsNavigation, { type SettingsNavigationSection } from './SettingsNavigation';
 import McpServerSection from './McpServerSection';
 import { useSettingsCategoryRoute } from './useSettingsCategoryRoute';
-import { aboutSections, agentExtensionSections, agentRuntimeSections, idleShutdownSections, maintenanceSections, settingsDataSections } from './settingsDataSections';
+import { aboutSections, agentExtensionSections, agentRuntimeSections, idleShutdownSections, maintenanceSections, runnersSections, settingsDataSections } from './settingsDataSections';
 import SettingsSaveStatusBar from './SettingsSaveStatusBar';
 
 const AdminSettingsPage: React.FC = () => {
@@ -44,7 +45,7 @@ const AdminSettingsPage: React.FC = () => {
     isReindexing,
     agentTankSettings,
     agentTankAvailable, agentTankUnavailableReason, agentTankCheckingStatus,
-    setSettings,
+    setSettings, setSettingDraft,
     setPrLabel,
     setNewWhitelistItem,
     setNewPrimaryLabel,
@@ -89,7 +90,7 @@ const AdminSettingsPage: React.FC = () => {
     } else {
       value = event.target.value;
     }
-    setSettings(previous => ({ ...previous, [settingName]: value }));
+    setSettingDraft(settingName, value);
   };
 
   if (loading) {
@@ -104,7 +105,7 @@ const AdminSettingsPage: React.FC = () => {
     {
       id: 'model-selection',
       category: 'models',
-      searchText: 'model selection AI implementation agent reasoning level effort GitHub level label planning context analysis plan generation summarization fallback pull request PR review prompt guidance review context budget percentage token limit safe input allowance partial reviews scout repository access read-only checkout worktree',
+      searchText: 'model selection AI implementation agent reasoning level effort planning context analysis plan generation summarization fallback pull request PR review prompt guidance review context budget percentage token limit safe input allowance partial reviews scout repository access read-only checkout worktree',
       content: (
         <AIModelSelectionSection
           settings={{
@@ -132,10 +133,10 @@ const AdminSettingsPage: React.FC = () => {
           agents={agents}
           catalogAgents={catalogAgents}
           onSettingChange={handleModelSelectionChange}
-          onReviewPromptChange={(event) => setSettings(previous => ({ ...previous, pr_review_prompt: event.target.value }))}
+          onReviewPromptChange={(event) => setSettingDraft('pr_review_prompt', event.target.value)}
           onReviewPromptBlur={triggerSettingsSave}
           onReviewContextEnabledChange={handleReviewContextEnabledChange}
-          onReviewContextBudgetPercentChange={(percent) => setSettings(previous => ({ ...previous, pr_review_context_budget_percent: percent }))}
+          onReviewContextBudgetPercentChange={(percent) => setSettingDraft('pr_review_context_budget_percent', percent)}
           onReviewContextBudgetPercentCommit={handleReviewContextBudgetPercentCommit}
           onRemoveLegacyReviewCap={handleRemoveLegacyReviewCap}
           onSummarizationModelChange={handleSummarizationModelChange}
@@ -160,7 +161,7 @@ const AdminSettingsPage: React.FC = () => {
     {
       id: 'workflow-processing',
       category: 'workflow',
-      searchText: 'workflow processing worker concurrency provider failure replacements retry retries transient 5xx overloaded usage limits 429 spend cap cost budget max cost usd max_cost_usd workflow.yml unattended plan issue limit epic auto-merge preflight plan_unattended_max_issues plan_dependency_links_readback epic_tracking_issue_enabled tracking issue sub-issues parent issue blocked by dependency links read back graph epic external blocker plan spend ceiling plan budget default_max_plan_cost_usd repository defaults update cleanly behind branches failing active open pull requests resolve merge conflicts follow-up followup comments assignment assignee assigned users propr review status check run commit status required check branch protection',
+      searchText: 'workflow processing worker concurrency provider failure replacements retry retries transient 5xx overloaded usage limits 429 spend cap cost budget max cost usd max_cost_usd workflow.yml unattended plan issue limit epic auto-merge preflight plan_unattended_max_issues plan_dependency_links_readback epic_tracking_issue_enabled tracking issue sub-issues parent issue blocked by dependency links read back graph epic external blocker plan spend ceiling plan budget default_max_plan_cost_usd repository defaults update cleanly behind branches update_before_ci require_up_to_date failing active open pull requests resolve merge conflicts follow-up followup comments assignment assignee assigned users propr review status check run commit status required check branch protection',
       content: (
         <WorkflowSettingsSection
           settings={{
@@ -304,6 +305,7 @@ const AdminSettingsPage: React.FC = () => {
         />
       )
     },
+    ...runnersSections(user),
     ...agentExtensionSections(),
     {
       id: 'agent-tank',
@@ -313,12 +315,11 @@ const AdminSettingsPage: React.FC = () => {
         <AgentTankSection
           settings={agentTankSettings}
           onChange={handleAgentTankChange}
-          onBlur={triggerSettingsSave}
           isAvailable={agentTankAvailable} unavailableReason={agentTankUnavailableReason} isCheckingStatus={agentTankCheckingStatus}
         />
       )
     },
-    ...settingsDataSections(),
+    ...settingsDataSections({ saved: settings, onSaved: (key, value) => setSettings(previous => ({ ...previous, [key]: value })) }),
     {
       id: 'mcp-server',
       category: 'integrations',
@@ -349,7 +350,8 @@ const AdminSettingsPage: React.FC = () => {
     {
       id: 'experimental',
       category: 'experimental',
-      searchText: 'experimental features opt-in voice briefings microphone speech spoken listen briefing catch me up device account dashboard AI summary summaries activity overview summarization LLM cost enable disable desktop browser',
+      searchText: 'experimental features opt-in voice briefings microphone speech spoken listen briefing catch me up device account enable disable desktop browser' +
+        (DASHBOARD_AI_ACTIVITY_AVAILABLE ? ' dashboard AI summary summaries activity overview summarization LLM cost' : ''),
       content: <ExperimentalSettingsSection dashboardSummaryEnabled={settings.dashboard_summary_enabled === true} onDashboardSummaryChange={handleDashboardSummaryChange} />
     },
     ...aboutSections(user),

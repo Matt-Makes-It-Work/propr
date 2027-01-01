@@ -1,8 +1,10 @@
+import type { DotMergeCarrier } from './dot/dotMergeSnapshot.js';
 import { IssueRef, IssueDetails } from '../claude/prompts/promptGenerator.js';
 import type { CliVersionType } from '../config/configManager.js';
 import type { UsageTrackingMetrics } from './impl/utils/usageTrackingWrapper.js';
 import type { AgentRunComputeUsage } from './runtime/computeUsage.js';
-import type { AgentType as SharedAgentType, ReasoningLevel } from '@propr/shared';
+import type { AgentType as SharedAgentType, DotPlanOutputPayload, DotReviewExecution, DotSubagentDefaults, ReasoningLevel } from '@propr/shared';
+import type { DotPlanInput } from '../services/taskPlanning/dotPlanWorkspace.js';
 import type { RepositoryValidationResult } from '../workflow/repositoryValidationResult.js';
 
 export { AGENT_TYPES } from '@propr/shared';
@@ -20,12 +22,18 @@ export interface AgentConfig {
     // Docker configuration
     dockerImage: string;    // e.g., 'propr/agent:latest'
     configPath: string;     // Host path or '~' path resolved before Docker bind use
-    /** Agent runtime the runs use (`docker` by default, or PROPR_AGENT_RUNTIME). */
-    runtime?: string;
+    /**
+     * Runner(s) the runs use: one runner id, or runner ids in order of
+     * preference (see `planAgentRunPlacement`). Unset follows PROPR_AGENT_RUNTIME,
+     * else `docker`.
+     */
+    runtime?: string | string[];
 
     // Model configuration
     supportedModels: string[]; // List of models this agent supports
     defaultModel?: string;     // Default model if none specified
+    /** Optional advisory child-model defaults for a Dot agent, not its root model. */
+    dotSubagentDefaults?: DotSubagentDefaults;
 
     // Environment variables to inject into container
     envVars?: Record<string, string>;
@@ -99,12 +107,24 @@ export interface AgentExtensionRequest {
 }
 
 export interface AgentTaskOptions {
+    /** Internal merge job context; only Dot consumes it and publishes no Git changes. */
+    dotMergeCarrier?: DotMergeCarrier;
+    /** Worker-generated plan scratch inputs. Only the Dot adapter consumes this; not a tool/issue argument. */
+    dotPlanInput?: DotPlanInput;
+    /** Server-authorized by effective image preview settings for issue and follow-up implementation only. */
+    dotPreviewImageAllowed?: boolean;
     /**
      * Resolve instance extension library items for this run at launch: items
      * that apply automatically (when `autoApply`) plus the explicitly added
      * ones. Worker-built only; never read from issue text or customer input.
      */
     extensions?: AgentExtensionRequest | null;
+    /**
+     * Set by the extension launch when it filtered the run's library items for
+     * a runner and none remained: the launch is still the run's agent launch,
+     * so placement keeps the run on runners that filter its items the same way.
+     */
+    extensionRuntimeFiltered?: boolean;
     worktreePath: string;
     issueRef: IssueRef;
     issueDetails?: IssueDetails;
@@ -326,6 +346,8 @@ export interface AnalysisResult {
     sessionId?: string;
     /** Effective reasoning level passed to the agent runtime, when configured. */
     reasoningLevel?: ReasoningLevel;
+    /** Present on a successful Dot PR review, empty if the worker reported no actual settings. */
+    dotReviewExecution?: DotReviewExecution;
     /** Optional error message if failed */
     error?: string;
 }
@@ -338,12 +360,16 @@ export interface AnalyzeOptions {
     taskNumber?: number;
     /** The GitHub PR number when this call is part of a PR follow-up. */
     prNumber?: number;
+    /** Internal owner fence for a Dot review; never serialized to the worker. */
+    dotReviewOwner?: { key: string; isCurrent(): Promise<boolean> };
     /** Type of execution for container naming (e.g., 'plan-generation', 'context-analysis') */
     executionType?: string;
     /** Correlation ID for log tracking */
     correlationId?: string;
     /** Repository in owner/repo format */
     repository?: string;
+    /** Immutable repository revision the supplied analysis context represents. */
+    repositoryRevision?: string;
     /** Additional metadata to include in logs */
     metadata?: Record<string, unknown>;
     /** Optional timeout for lightweight analysis execution. */
@@ -377,6 +403,8 @@ export interface AnalyzeOptions {
 }
 
 export interface AgentExecutionResult {
+    /** Untrusted Dot plan files; only the internal planner may validate and accept them. */
+    dotPlanResult?: DotPlanOutputPayload;
     /** Container-observed workflow validation report, independent of agent prose. */
     repositoryValidation?: string;
     /** Structured per-command outcome the `repositoryValidation` report is rendered from. */
@@ -425,6 +453,11 @@ export interface AgentExecutionResult {
     rawOutput?: string;
     exitCode?: number | null;
     error?: string;
+    /**
+     * The failure's error code where it has one, e.g. `AGENT_RUNTIME_CAPABILITY_UNSUPPORTED` for a run
+     * refused before launch (no listed runner can run it), whose message is meant for the operator.
+     */
+    errorCode?: string;
     /** Why an otherwise publishable implementation run stopped before completion. */
     terminationReason?: AgentTerminationReason;
     /**
@@ -472,6 +505,8 @@ export interface AgentExecutionResult {
 export type AgentTerminationReason = 'timeout' | 'max_turns' | 'cost_cap' | 'stalled' | 'degenerate_output' | 'runtime_crash';
 
 export interface Agent {
+    /** Check known model/CLI incompatibilities; returns an inspected execution-image version if available. */
+    verifiedCliVersionForModel?(model: string | undefined): Promise<string | undefined>;
     readonly config: AgentConfig;
 
     /** Whether this provider implements a proven durable goal/session path. */
@@ -560,6 +595,7 @@ export const CONTAINER_CONFIG_PATHS: Record<AgentType, string> = {
     opencode: '/home/node/.config/opencode',
     vibe: '/home/node/.vibe',
     grok: '/home/node/.grok',
+    dot: '',
     pi: '/home/node/.pi/agent'
 };
 

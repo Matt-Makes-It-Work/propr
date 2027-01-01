@@ -2,8 +2,9 @@
 // This file provides a single source of truth for model information
 // Both backend (packages/core) and frontend (propr-ui) import from this package
 
-export type AgentType = 'claude' | 'codex' | 'antigravity' | 'opencode' | 'vibe' | 'pi' | 'grok';
-export const AGENT_TYPES: AgentType[] = ['claude', 'codex', 'antigravity', 'opencode', 'vibe', 'pi', 'grok'];
+export type AgentType = 'claude' | 'codex' | 'antigravity' | 'opencode' | 'vibe' | 'pi' | 'grok' | 'dot';
+export const AGENT_TYPES: AgentType[] = ['claude', 'codex', 'antigravity', 'opencode', 'vibe', 'pi', 'grok', 'dot'];
+export const LOCAL_AGENT_TYPES = AGENT_TYPES.filter(type => type !== 'dot');
 
 export interface ModelInfo {
   id: string;
@@ -17,8 +18,8 @@ export interface ModelInfo {
   minAgentVersion?: string; // Minimum agent CLI version that supports this model (e.g., "2.1.45")
   /**
    * Antigravity only: the pinned `agy` accepts `--effort` for this model. Set it
-   * only after a signed-in `agy` run confirms it; without it the launch passes
-   * `--model <base>` alone and agy picks the model's default level.
+   * only when supported by provider documentation or signed-in `agy` evidence.
+   * Without it, `agy --model <base>` uses the model's default level.
    */
   cliEffort?: boolean;
 }
@@ -32,14 +33,18 @@ export interface AgentDisplayInfo {
 // then by capability: Fable > Opus > Sonnet > Haiku)
 // Claude 5 and 4.8/4.7/4.6 models require newer Claude Code versions; 4.5 models work with older versions
 export const CLAUDE_MODELS: ModelInfo[] = [
-  // Claude Opus 5.5 - the default Claude model and the canonical "opus" alias target
-  { id: 'claude-opus-5-5', name: 'Claude Opus 5.5', shortName: 'Claude Opus 5.5', shortAlias: 'opus55', githubLabel: 'llm-claude-opus55', contextWindow: '1M', maxTokens: 1000000, openRouterId: 'anthropic/claude-opus-5.5', minAgentVersion: '2.1.280' },
+  // Claude Opus 5.6 - the default Claude model and the canonical "opus" alias target.
+  // Claude Code first bundled the 5.6 models in 2.1.354.
+  { id: 'claude-opus-5-6', name: 'Claude Opus 5.6', shortName: 'Claude Opus 5.6', shortAlias: 'opus56', githubLabel: 'llm-claude-opus56', contextWindow: '1M', maxTokens: 1000000, openRouterId: 'anthropic/claude-opus-5.6', minAgentVersion: '2.1.354' },
   // Claude Fable 5.2 - the canonical "fable" alias target (top tier, above Opus)
   { id: 'claude-fable-5-2', name: 'Claude Fable 5.2', shortName: 'Claude Fable 5.2', shortAlias: 'fable52', githubLabel: 'llm-claude-fable52', contextWindow: '1M', maxTokens: 1000000, openRouterId: 'anthropic/claude-fable-5.2', minAgentVersion: '2.1.321' },
-  // Claude Sonnet 5.5 - the canonical "sonnet" alias target
-  { id: 'claude-sonnet-5-5', name: 'Claude Sonnet 5.5', shortName: 'Claude Sonnet 5.5', shortAlias: 'sonnet55', githubLabel: 'llm-claude-sonnet55', contextWindow: '1M', maxTokens: 1000000, openRouterId: 'anthropic/claude-sonnet-5.5', minAgentVersion: '2.1.284' },
+  // Claude Sonnet 5.6 - the canonical "sonnet" alias target
+  { id: 'claude-sonnet-5-6', name: 'Claude Sonnet 5.6', shortName: 'Claude Sonnet 5.6', shortAlias: 'sonnet56', githubLabel: 'llm-claude-sonnet56', contextWindow: '1M', maxTokens: 1000000, openRouterId: 'anthropic/claude-sonnet-5.6', minAgentVersion: '2.1.354' },
   // Claude Haiku 5.5 - the canonical "haiku" alias target
   { id: 'claude-haiku-5-5', name: 'Claude Haiku 5.5', shortName: 'Claude Haiku 5.5', shortAlias: 'haiku55', githubLabel: 'llm-claude-haiku55', contextWindow: '1M', maxTokens: 1000000, openRouterId: 'anthropic/claude-haiku-5.5', minAgentVersion: '2.1.293' },
+  // Legacy Opus/Sonnet 5.5 releases (still served; superseded by the 5.6 models)
+  { id: 'claude-opus-5-5', name: 'Claude Opus 5.5', shortName: 'Claude Opus 5.5', shortAlias: 'opus55', githubLabel: 'llm-claude-opus55', contextWindow: '1M', maxTokens: 1000000, openRouterId: 'anthropic/claude-opus-5.5', minAgentVersion: '2.1.280' },
+  { id: 'claude-sonnet-5-5', name: 'Claude Sonnet 5.5', shortName: 'Claude Sonnet 5.5', shortAlias: 'sonnet55', githubLabel: 'llm-claude-sonnet55', contextWindow: '1M', maxTokens: 1000000, openRouterId: 'anthropic/claude-sonnet-5.5', minAgentVersion: '2.1.284' },
   // Legacy Fable releases (still served; superseded by Fable 5.2)
   { id: 'claude-fable-5-1', name: 'Claude Fable 5.1', shortName: 'Claude Fable 5.1', shortAlias: 'fable51', githubLabel: 'llm-claude-fable51', contextWindow: '1M', maxTokens: 1000000, openRouterId: 'anthropic/claude-fable-5.1', minAgentVersion: '2.1.257' },
   { id: 'claude-fable-5', name: 'Claude Fable 5', shortName: 'Claude Fable 5', shortAlias: 'fable5', githubLabel: 'llm-claude-fable5', contextWindow: '1M', maxTokens: 1000000, openRouterId: 'anthropic/claude-fable-5', minAgentVersion: '2.1.170' },
@@ -102,12 +107,13 @@ export const CODEX_MODELS: ModelInfo[] = [
 // Antigravity models. Antigravity can route to multiple model families, so
 // these IDs are intentionally namespaced instead of treating every model as a
 // Google/Gemini model.
-// None declares `cliEffort`: agy 1.5.32 decides per model from the signed-in
+// agy decides per model from the signed-in
 // account's model list whether `--effort` is accepted, so it cannot be checked
 // offline. It rejects `--model gemini-3.8-flash --effort medium` with
 // "--effort is not supported for model", and accepts every base model without
-// `--effort`. Without `--effort`, agy 1.5.32 runs a non-default model family at
+// `--effort`. Without `--effort`, agy runs a non-default model family at
 // that family's server-configured default effort (before 1.5.31: `medium`).
+// Last checked signed in on agy 1.5.32; the 1.6.7 pin was checked offline only.
 export const ANTIGRAVITY_MODELS: ModelInfo[] = [
   // Gemini 4 Hydrogen ships in Antigravity CLI 1.5.8 as gemini-4-hydrogen-{low,medium,high,xhigh}.
   { id: 'antigravity-gemini-4-hydrogen', name: 'Antigravity Gemini 4 Hydrogen', shortName: 'Gemini 4 Hydrogen', shortAlias: 'hydrogen', githubLabel: 'llm-antigravity-hydrogen', contextWindow: '1M', maxTokens: 1000000, openRouterId: 'google/gemini-4-hydrogen', minAgentVersion: '1.5.8' },
@@ -117,6 +123,9 @@ export const ANTIGRAVITY_MODELS: ModelInfo[] = [
   // Gemini 4 Carbon ships in Antigravity CLI 1.5.8 as gemini-4-carbon-{low,medium,high};
   // `agy login` lists it for Google AI Ultra subscribers only.
   { id: 'antigravity-gemini-4-carbon', name: 'Antigravity Gemini 4 Carbon', shortName: 'Gemini 4 Carbon', shortAlias: 'carbon', githubLabel: 'llm-antigravity-carbon', contextWindow: '1M', maxTokens: 1000000, openRouterId: 'google/gemini-4-carbon', minAgentVersion: '1.5.8' },
+  // Antigravity's documented CLI contract (not the Gemini API's 1M ceiling):
+  // https://antigravity.google/docs/models/#gemini-helium
+  { id: 'antigravity-gemini-helium', name: 'Antigravity Gemini Helium', shortName: 'Gemini Helium', shortAlias: 'helium', githubLabel: 'llm-antigravity-helium', contextWindow: '512K', maxTokens: 512000, openRouterId: 'google/gemini-helium', minAgentVersion: '1.6.1', cliEffort: true },
   { id: 'antigravity-claude-sonnet-5.5', name: 'Antigravity Claude Sonnet 5.5', shortName: 'Claude Sonnet 5.5', shortAlias: 'sonnet55', githubLabel: 'llm-antigravity-sonnet55', contextWindow: '1M', maxTokens: 1000000, openRouterId: 'anthropic/claude-sonnet-5.5' },
   { id: 'antigravity-claude-opus-5.5', name: 'Antigravity Claude Opus 5.5', shortName: 'Claude Opus 5.5', shortAlias: 'opus55', githubLabel: 'llm-antigravity-opus55', contextWindow: '1M', maxTokens: 1000000, openRouterId: 'anthropic/claude-opus-5.5' },
   { id: 'antigravity-gpt-oss-120b', name: 'Antigravity GPT-OSS 120B', shortName: 'GPT-OSS 120B', shortAlias: 'gpt-oss-120b', githubLabel: 'llm-antigravity-gpt-oss-120b', contextWindow: '1M', maxTokens: 1000000, openRouterId: 'openai/gpt-oss-120b' },
@@ -125,7 +134,7 @@ export const ANTIGRAVITY_MODELS: ModelInfo[] = [
 // Retired models the pinned Antigravity CLI no longer serves. Saved references
 // resolve through compatibility routes; metadata identifies historical runs.
 export const ANTIGRAVITY_RETAINED_MODELS: ModelInfo[] = [
-  // Discontinued; agy 1.5.32 rejects gemini-3.8-flash-* selections.
+  // Discontinued; signed-in agy 1.5.32 rejects gemini-3.8-flash-* selections.
   { id: 'antigravity-gemini-3.8-flash', name: 'Antigravity Gemini 3.8 Flash', shortName: 'Gemini 3.8 Flash', shortAlias: 'flash38', githubLabel: 'llm-antigravity-flash38', contextWindow: '1M', maxTokens: 1000000, openRouterId: 'google/gemini-3.8-flash', minAgentVersion: '1.1.25' },
   { id: 'antigravity-gemini-4-argon', name: 'Antigravity Gemini 4 Argon', shortName: 'Gemini 4 Argon', shortAlias: 'argon', githubLabel: 'llm-antigravity-argon', contextWindow: '1M', maxTokens: 1000000, openRouterId: 'google/gemini-4-argon', minAgentVersion: '1.4.0' },
   { id: 'antigravity-gemini-3.7-flash', name: 'Antigravity Gemini 3.7 Flash', shortName: 'Gemini 3.7 Flash', shortAlias: 'flash37', githubLabel: 'llm-antigravity-flash37', contextWindow: '1M', maxTokens: 1000000, openRouterId: 'google/gemini-3.7-flash', minAgentVersion: '1.1.12' },
@@ -136,8 +145,9 @@ export const ANTIGRAVITY_RETAINED_MODELS: ModelInfo[] = [
 // OpenCode built-in free models. IDs are namespaced for ProPR and converted
 // back to OpenCode's provider/model syntax at CLI execution time.
 // These are available from `opencode models` without provider login.
-// Verified against `opencode models` and live runs with OpenCode CLI 1.19.6
-// (2026-11-17), and against the OpenCode Zen `/models` list on 2026-11-18
+// The default CLI pin is 2.7.0; the live check is historical.
+// `opencode models` and live runs used OpenCode CLI 1.19.6 (2026-11-17).
+// Also checked against the OpenCode Zen `/models` list on 2026-11-18
 // (11 free models; Inkling 2 Small Free is geo-blocked here and left out, and
 // GLM 5.3 Flash Free is no longer served). OpenCode rotates these server-side; retired IDs route to a
 // current model through openCodeCompatibility.ts.
@@ -170,16 +180,20 @@ export const VIBE_MODELS: ModelInfo[] = [
 // Pi coding agent models. ProPR IDs are `pi-<provider>/<model>` and run as
 // `pi --model <provider>/<model>`; any provider/model Pi knows can be added to
 // an agent's supportedModels the same way. Defaults use providers on Pi's
-// egress allowlist, checked against the Pi 1.10.0 bundled catalog (2026-12-12).
+// egress allowlist, checked against the Pi 1.12.0 bundled catalog (2026-12-26).
 export const PI_MODELS: ModelInfo[] = [
-  { id: 'pi-anthropic/claude-opus-5-5', name: 'Pi Claude Opus 5.5', shortName: 'Claude Opus 5.5', shortAlias: 'opus55', githubLabel: 'llm-pi-opus55', contextWindow: '1M', maxTokens: 1000000, openRouterId: 'anthropic/claude-opus-5.5' },
-  { id: 'pi-anthropic/claude-sonnet-5-5', name: 'Pi Claude Sonnet 5.5', shortName: 'Claude Sonnet 5.5', shortAlias: 'sonnet55', githubLabel: 'llm-pi-sonnet55', contextWindow: '1M', maxTokens: 1000000, openRouterId: 'anthropic/claude-sonnet-5.5' },
+  // Claude Opus/Sonnet 5.6 first appear in the Pi 1.11.0 (pi-ai 1.11.0) `anthropic` catalog.
+  { id: 'pi-anthropic/claude-opus-5-6', name: 'Pi Claude Opus 5.6', shortName: 'Claude Opus 5.6', shortAlias: 'opus56', githubLabel: 'llm-pi-opus56', contextWindow: '1M', maxTokens: 1000000, openRouterId: 'anthropic/claude-opus-5.6', minAgentVersion: '1.11.0' },
+  { id: 'pi-anthropic/claude-sonnet-5-6', name: 'Pi Claude Sonnet 5.6', shortName: 'Claude Sonnet 5.6', shortAlias: 'sonnet56', githubLabel: 'llm-pi-sonnet56', contextWindow: '1M', maxTokens: 1000000, openRouterId: 'anthropic/claude-sonnet-5.6', minAgentVersion: '1.11.0' },
   // GPT-6.3 Astra rejects the `off` and `minimal` thinking levels; Pi runs send `low` instead (piModelIds.ts).
   { id: 'pi-openai-codex/gpt-6.3-astra', name: 'Pi GPT-6.3 Astra', shortName: 'GPT-6.3 Astra', shortAlias: 'astra', githubLabel: 'llm-pi-astra', contextWindow: '1.05M', maxTokens: 1050000, openRouterId: 'openai/gpt-6.3-astra' },
   { id: 'pi-google/gemini-4-argon', name: 'Pi Gemini 4 Argon', shortName: 'Gemini 4 Argon', shortAlias: 'argon', githubLabel: 'llm-pi-argon', contextWindow: '1M', maxTokens: 1000000, openRouterId: 'google/gemini-4-argon' },
   // Replaces Devstral 2, which Mistral retired; saved Devstral 2 IDs and the
   // `llm-pi-devstral2` label run on it (piCompatibility.ts).
   { id: 'pi-openrouter/mistralai/mistral-medium-3-5', name: 'Pi Mistral Medium 3.5 (OpenRouter)', shortName: 'Mistral Medium 3.5', shortAlias: 'mistral-medium35', githubLabel: 'llm-pi-mistral-medium35', contextWindow: '262K', maxTokens: 262144, openRouterId: 'mistralai/mistral-medium-3-5' },
+  // Legacy Opus/Sonnet 5.5 (still served; superseded by the 5.6 models) stay selectable
+  { id: 'pi-anthropic/claude-opus-5-5', name: 'Pi Claude Opus 5.5', shortName: 'Claude Opus 5.5', shortAlias: 'opus55', githubLabel: 'llm-pi-opus55', contextWindow: '1M', maxTokens: 1000000, openRouterId: 'anthropic/claude-opus-5.5' },
+  { id: 'pi-anthropic/claude-sonnet-5-5', name: 'Pi Claude Sonnet 5.5', shortName: 'Claude Sonnet 5.5', shortAlias: 'sonnet55', githubLabel: 'llm-pi-sonnet55', contextWindow: '1M', maxTokens: 1000000, openRouterId: 'anthropic/claude-sonnet-5.5' },
   // Superseded by GPT-6.3 Astra; a legacy entry that stays selectable
   { id: 'pi-openai-codex/gpt-6.2-astra', name: 'Pi GPT-6.2 Astra', shortName: 'GPT-6.2 Astra', shortAlias: 'gpt62-astra', githubLabel: 'llm-pi-gpt62-astra', contextWindow: '1.05M', maxTokens: 1050000, openRouterId: 'openai/gpt-6.2-astra' },
 ];
@@ -192,8 +206,15 @@ export const GROK_MODELS: ModelInfo[] = ['4.7', '4.7-high', '4.6', '4.5'].map(ve
     contextWindow: '500K', maxTokens: 500000, openRouterId: `x-ai/${id}` };
 });
 
+// Dot's model id is distinct from the Codex CLI route. A worker selects the
+// actual OpenAI model; no provider pricing or CLI version is implied here.
+export const DOT_MODEL_ID = 'dot-gpt-6.3-astra';
+export const DOT_MODELS: ModelInfo[] = [
+  { id: DOT_MODEL_ID, name: 'GPT-6.3 Astra (Dot)', shortName: 'Astra (Dot)', shortAlias: 'astra', githubLabel: 'llm-dot-astra', contextWindow: '', maxTokens: 0, openRouterId: '' },
+];
+
 // All models combined
-export const ALL_MODELS: ModelInfo[] = [...CLAUDE_MODELS, ...CODEX_MODELS, ...ANTIGRAVITY_MODELS, ...OPENCODE_MODELS, ...VIBE_MODELS, ...PI_MODELS, ...GROK_MODELS];
+export const ALL_MODELS: ModelInfo[] = [...CLAUDE_MODELS, ...CODEX_MODELS, ...ANTIGRAVITY_MODELS, ...OPENCODE_MODELS, ...VIBE_MODELS, ...PI_MODELS, ...GROK_MODELS, ...DOT_MODELS];
 
 // Map of agent types to their models
 export const AGENT_MODELS: Record<AgentType, ModelInfo[]> = {
@@ -204,6 +225,7 @@ export const AGENT_MODELS: Record<AgentType, ModelInfo[]> = {
   vibe: VIBE_MODELS,
   grok: GROK_MODELS,
   pi: PI_MODELS,
+  dot: DOT_MODELS,
 };
 
 export const AGENT_DISPLAY: Record<AgentType, AgentDisplayInfo> = {
@@ -214,6 +236,7 @@ export const AGENT_DISPLAY: Record<AgentType, AgentDisplayInfo> = {
   vibe: { label: 'Vibe', order: 50 },
   grok: { label: 'Grok', order: 70 },
   pi: { label: 'Pi', order: 60 },
+  dot: { label: 'Dot', order: 80 },
 };
 
 export const AGENT_DISPLAY_ORDER: AgentType[] = (Object.keys(AGENT_DISPLAY) as AgentType[])
@@ -246,7 +269,7 @@ export const AGENT_DEFAULTS: Record<AgentType, {
     defaultModels: CLAUDE_MODELS.map(m => m.id),
     defaultAlias: 'claude',
     npmPackage: '@anthropic-ai/claude-code',
-    defaultCliVersion: '2.1.345'
+    defaultCliVersion: '2.1.357'
   },
   codex: {
     dockerImage: 'propr/agent:latest',
@@ -254,7 +277,7 @@ export const AGENT_DEFAULTS: Record<AgentType, {
     defaultModels: CODEX_MODELS.map(m => m.id),
     defaultAlias: 'codex',
     npmPackage: '@openai/codex',
-    defaultCliVersion: '0.178.0'
+    defaultCliVersion: '0.180.0'
   },
   antigravity: {
     dockerImage: 'propr/agent:latest',
@@ -262,7 +285,7 @@ export const AGENT_DEFAULTS: Record<AgentType, {
     defaultModels: ANTIGRAVITY_MODELS.map(m => m.id),
     defaultAlias: 'antigravity',
     npmPackage: 'https://antigravity.google/cli/install.sh',
-    defaultCliVersion: '1.5.32'
+    defaultCliVersion: '1.6.7'
   },
   opencode: {
     dockerImage: 'propr/agent:latest',
@@ -270,7 +293,7 @@ export const AGENT_DEFAULTS: Record<AgentType, {
     defaultModels: OPENCODE_MODELS.map(m => m.id),
     defaultAlias: 'opencode',
     npmPackage: '@opencode/cli',
-    defaultCliVersion: '2.5.1'
+    defaultCliVersion: '2.7.0'
   },
   vibe: {
     dockerImage: 'propr/agent:latest',
@@ -278,12 +301,13 @@ export const AGENT_DEFAULTS: Record<AgentType, {
     defaultModels: VIBE_MODELS.map(m => m.id),
     defaultAlias: 'vibe',
     npmPackage: 'mistral-vibe',
-    defaultCliVersion: '3.2.4'
+    defaultCliVersion: '3.2.10'
   },
+  dot: { dockerImage: '', configPath: '', defaultModels: [DOT_MODEL_ID], defaultAlias: 'dot', npmPackage: '', defaultCliVersion: '' },
   grok: {
     dockerImage: 'propr/agent:latest', configPath: '~/.grok',
     defaultModels: GROK_MODELS.map(m => m.id), defaultAlias: 'grok',
-    npmPackage: 'https://x.ai/cli/unified/install.sh', defaultCliVersion: '2.0.21'
+    npmPackage: 'https://x.ai/cli/unified/install.sh', defaultCliVersion: '2.0.31'
   },
   pi: {
     dockerImage: 'propr/agent:latest',
@@ -291,7 +315,7 @@ export const AGENT_DEFAULTS: Record<AgentType, {
     defaultModels: PI_MODELS.map(m => m.id),
     defaultAlias: 'pi',
     npmPackage: '@earendil-works/pi-coding-agent',
-    defaultCliVersion: '1.10.0'
+    defaultCliVersion: '1.12.0'
   }
 };
 
@@ -303,5 +327,6 @@ export const typeBadgeColors: Record<AgentType, string> = {
   opencode: 'bg-cyan-100 text-cyan-800 border-cyan-300',
   vibe: 'bg-red-100 text-red-700 border-red-400',  // Mistral Vibe brand orange-red (#FA500F)
   grok: 'bg-neutral-100 text-neutral-800 border-neutral-300',
+  dot: 'bg-blue-100 text-blue-800 border-blue-300',
   pi: 'bg-slate-100 text-slate-800 border-slate-300'
 };

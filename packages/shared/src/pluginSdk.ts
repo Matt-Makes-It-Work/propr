@@ -1,4 +1,4 @@
-import type { PluginPermission } from './plugins.js';
+import type { PluginPermission, PluginRunnerProviderMode } from './plugins.js';
 import type { PluginSettingValues } from './pluginInstallations.js';
 import type { RepositoryEvent, RepositoryEventDomain } from './repositoryEvents.js';
 
@@ -82,6 +82,8 @@ export const PLUGIN_PROPR_OPERATIONS = {
   getPullRequest: 'pull_requests.read',
   getIssue: 'issues.read',
   getTask: 'tasks.read',
+  getLinkedWork: 'tasks.read',
+  followUpLinkedWork: 'tasks.followup',
   listEvents: 'events.read',
   createIssue: 'issues.create',
   createTask: 'tasks.create',
@@ -103,6 +105,10 @@ export interface PluginTaskSummary {
   taskId: string; repository: string; kind: string; issueNumber: number | null; prNumber: number | null;
   state: string | null; model: string | null; createdAt: string;
 }
+export type PluginLinkedWorkKind = 'issue' | 'pull_request';
+/** No raw task data, logs, branch names or provider credentials leave the status boundary. */
+export interface PluginLinkedWorkStatus { state: 'open' | 'closed' | 'queued' | 'active' | 'completed' | 'failed' | 'cancelled' | 'none' | 'ambiguous' }
+export interface PluginLinkedFollowupResult { state: 'queued' | 'recorded' | 'duplicate' | 'unavailable' | 'ambiguous' | 'unknown' }
 export interface PluginCreatedIssue { repository: string; number: number; url: string }
 export interface PluginCreatedTask { repository: string; issueNumber: number; jobId: string }
 export interface PluginCreatedComment { repository: string; number: number; id: number; url: string }
@@ -118,6 +124,10 @@ export interface PluginProprClient {
   getPullRequest(repository: string, number: number): Promise<PluginPullRequestSummary>;
   getIssue(repository: string, number: number): Promise<PluginIssueSummary>;
   getTask(taskId: string): Promise<PluginTaskSummary>;
+  /** Safe status for an exact, previously linked issue or pull request. */
+  getLinkedWork(repository: string, kind: PluginLinkedWorkKind, number: number): Promise<PluginLinkedWorkStatus>;
+  /** Ordinary prose only. A source comment creates at most one follow-up per installation. */
+  followUpLinkedWork(repository: string, kind: PluginLinkedWorkKind, number: number, body: string, sourceId: string): Promise<PluginLinkedFollowupResult>;
   listEvents(input: PluginListEventsInput): Promise<RepositoryEvent[]>;
   createIssue(repository: string, issue: { title: string; body?: string; labels?: string[] }): Promise<PluginCreatedIssue>;
   /** Start an ordinary one-shot task for an issue. Handlers never interact with a running task. */
@@ -160,6 +170,25 @@ export interface PluginHttpResponse {
 /** `fetch`-like outbound HTTPS, limited to the manifest's `outboundHosts` and the hosts of its `outboundHostsFromSettings` URLs. */
 export type PluginHttpFetch = (url: string, init?: PluginHttpRequestInit) => Promise<PluginHttpResponse>;
 
+/** A bounded atomic pair update changes two distinct keys. Undefined keeps a key unchanged. */
+export type PluginStateChange = { kind: 'set'; value: PluginJsonValue } | { kind: 'delete' } | undefined;
+export type PluginStatePair = readonly [PluginJsonValue | undefined, PluginJsonValue | undefined];
+export type PluginStatePairChanges = readonly [PluginStateChange, PluginStateChange];
+
+/** Runtime check for handlers written in JavaScript as well as TypeScript. */
+export function checkedPluginStatePairChanges(value: unknown): PluginStatePairChanges | undefined {
+  if (value === undefined) return undefined;
+  // Refuse asynchronous callbacks without leaking a rejected promise into the process.
+  if (value instanceof Promise) void value.catch(() => undefined);
+  if (!Array.isArray(value) || value.length !== 2 || !value.every(change => change === undefined ||
+    (change && typeof change === 'object' && Object.getPrototypeOf(change) === Object.prototype &&
+      ((change.kind === 'delete' && Object.keys(change).length === 1) ||
+       (change.kind === 'set' && Object.hasOwn(change, 'value') && Object.keys(change).length === 2))))) {
+    throw new PluginSdkError('invalid_input', 'A pair update returns two explicit set/delete changes or undefined; it must not await anything');
+  }
+  return value as unknown as PluginStatePairChanges;
+}
+
 /** A small key-value store scoped to the installation; deleted on uninstall. */
 export interface PluginStateStore {
   get<T extends PluginJsonValue = PluginJsonValue>(key: string): Promise<T | undefined>;
@@ -174,6 +203,9 @@ export interface PluginStateStore {
    * the value stored afterwards.
    */
   update(key: string, change: (current: PluginJsonValue | undefined) => PluginJsonValue | undefined): Promise<PluginJsonValue | undefined>;
+  /** Read two distinct keys and apply at most two explicit changes in one installation-scoped transaction.
+   * The callback is synchronous. Deletes and writes all commit or roll back together under the same state limits. */
+  updatePair(keys: readonly [string,string], change: (current: PluginStatePair) => PluginStatePairChanges | undefined): Promise<void>;
   /** Keys in order, optionally only those starting with `prefix`. */
   keys(prefix?: string): Promise<string[]>;
 }
@@ -245,7 +277,124 @@ export interface PluginInvokeInput { kind: 'invoke'; payload: PluginJsonValue }
  * do. Only an administrator can ask.
  */
 export interface PluginSettingOptionsInput { kind: 'setting_options'; setting: string }
-export type PluginHandlerInput = PluginEventInput | PluginWebhookInput | PluginCommandInput | PluginInvokeInput | PluginSettingOptionsInput;
+/** One runner of the plugin's runner providers, as an administrator configured it: what a connection check may need (the Fly app a deploy token belongs to). */
+export interface PluginConnectionCheckRunner { runner: string; provider: string; settings: PluginRunnerSettings }
+/**
+ * An administrator is saving a new value of the `token` connection
+ * `connection`, whose manifest entry names this handler in `check`. The new
+ * value is not stored yet: `ctx.http(connection)` sends it, and only for the
+ * length of this run. Make one cheap, read-only request that proves the
+ * service accepts it, and return `PluginConnectionCheckResult`.
+ *
+ * It runs whether or not the plugin is enabled, with `ctx.http` and
+ * `ctx.state` but no `ctx.propr` permission, within
+ * `PLUGIN_CONNECTION_CHECK_TIMEOUT_MS`. `runners` lists the plugin's
+ * configured runners (runner providers only; empty otherwise), for a
+ * credential scoped to something a runner setting names.
+ */
+export interface PluginConnectionCheckInput { kind: 'connection_check'; connection: string; runners: PluginConnectionCheckRunner[] }
+/** A runner provider's settings as the administrator chose them for one runner: flat scalars. */
+export type PluginRunnerSettings = Record<string, string | number | boolean>;
+/**
+ * Start one machine, container or sandbox that runs the ProPR runner and joins
+ * this instance. Core calls it when runs wait for the runner and it is under
+ * its maximum.
+ *
+ * `provisioningId` is generated by core and is the same on every attempt
+ * (and after a worker restart): use it as the service's idempotency key or
+ * machine name, so a retried call never creates a second machine. Tag the
+ * machine with `tags` so `list` can tell which machines this instance owns.
+ *
+ * `enrolmentToken` and `instanceUrl` are secret inputs: pass them (or
+ * `environment`, which carries them as `PROPR_RUNNER_URL` and
+ * `PROPR_RUNNER_TOKEN`) to the machine's boot script or the container's
+ * environment and nowhere else. They are redacted from the handler's logs,
+ * errors and result, and `ctx.state` refuses any value containing them.
+ *
+ * Return the provider's machine id at once; the machine may still be
+ * starting. It is ready when its runner joins, not when the handler returns.
+ */
+export interface PluginRunnerProvisionInput {
+  kind: 'runner_provision'; provider: string; mode: PluginRunnerProviderMode;
+  provisioningId: string; runner: string; settings: PluginRunnerSettings;
+  enrolmentToken: string; instanceUrl: string;
+  /** The runner's environment: `PROPR_RUNNER_URL`, `PROPR_RUNNER_TOKEN` and, for `ephemeral`, `PROPR_RUNNER_EPHEMERAL=1`. */
+  environment: Record<string, string>;
+  /** Tags (labels, metadata) to put on the machine: `list` reports them back. */
+  tags: PluginRunnerTags;
+  attempt: number;
+  /**
+   * A one-time bootstrap handoff of the enrolment token, for a service that
+   * can pass a machine only a boot script the guest keeps (cloud-init user
+   * data): put `url` and `code` in the boot script instead of the token, and
+   * have it `POST {"code": "<code>"}` to `url` for `{"token": "<token>"}`,
+   * keeping the token in memory. The code works once and expires with the
+   * token. `code` is a secret input like the token. Absent when the instance
+   * offers no handoff.
+   */
+  bootstrap?: PluginRunnerBootstrap;
+}
+/** Where and with what a machine redeems its enrolment token once (`POST /api/runners/bootstrap`). */
+export interface PluginRunnerBootstrap { url: string; code: string }
+/** What identifies a machine as provisioned by this instance: the service's labels or metadata on it. */
+export interface PluginRunnerTags { [key: string]: string; 'propr-instance': string; 'propr-provisioning-id': string; 'propr-runner': string }
+/** `starting`: provisioned, the runner has not joined yet; `running`; `failed`: will not come up; `gone`: no longer exists. */
+export const PLUGIN_RUNNER_MACHINE_STATES = ['starting', 'running', 'failed', 'gone'] as const;
+export type PluginRunnerMachineState = typeof PLUGIN_RUNNER_MACHINE_STATES[number];
+export type PluginRunnerProvisionResult = { machineId: string; state?: 'starting' | 'running' }
+/** The state of one machine on the service. */
+export interface PluginRunnerStatusInput { kind: 'runner_status'; provider: string; provisioningId: string; machineId: string; settings: PluginRunnerSettings }
+export type PluginRunnerStatusResult = { state: PluginRunnerMachineState; detail?: string }
+/**
+ * Stop and delete one machine. Called when a host machine has been idle past
+ * the runner's idle time, an ephemeral run ended, the runner did not join in
+ * time, the runner was revoked, or `list` found a machine this instance no
+ * longer tracks. Must succeed for a machine that is already gone. A failure
+ * is retried and shown to the operator: a machine not destroyed keeps costing.
+ * `machineId` is null when `provision` never returned one: find the machine
+ * by `provisioningId`.
+ */
+export interface PluginRunnerDestroyInput { kind: 'runner_destroy'; provider: string; provisioningId: string; machineId: string | null; settings: PluginRunnerSettings; attempt: number }
+/** Optional positive evidence from the provider, never merely an accepted delete request. */
+export type PluginRunnerDestroyReceipt = { removedMachineId: string; provisioningId: string };
+/**
+ * Everything the provider has provisioned for this instance (`instance` is the
+ * `propr-instance` tag): the machines whose tags carry it, with their
+ * provisioning ids. Core destroys those it no longer tracks, and never one
+ * whose tags do not name this instance.
+ */
+export interface PluginRunnerListInput { kind: 'runner_list'; provider: string; instance: string; settings: PluginRunnerSettings }
+export type PluginRunnerListedMachine = { machineId: string; tags: Record<string, string>; state?: PluginRunnerMachineState }
+export type PluginRunnerListResult = { machines: PluginRunnerListedMachine[] }
+/** The rate of a machine `size` in `region`, from the service's price API. Return null when it has none. */
+export interface PluginRunnerPriceInput { kind: 'runner_price'; provider: string; size: string; region?: string }
+export type PluginRunnerPriceResult = { perHourUsd?: number; perCpuSecondUsd?: number; perGiBHourUsd?: number }
+export type PluginRunnerProviderInput = PluginRunnerProvisionInput | PluginRunnerStatusInput | PluginRunnerDestroyInput | PluginRunnerListInput | PluginRunnerPriceInput;
+
+export type PluginHandlerInput = PluginEventInput | PluginWebhookInput | PluginCommandInput | PluginInvokeInput | PluginSettingOptionsInput | PluginRunnerProviderInput | PluginConnectionCheckInput;
+
+/** A connection check runs at most this long: the administrator's save waits for it. Past it, the value is saved unverified. */
+export const PLUGIN_CONNECTION_CHECK_TIMEOUT_MS = 10_000;
+/** Characters of a connection check's reason kept. */
+export const PLUGIN_CONNECTION_CHECK_REASON_CHARS = 300;
+/**
+ * What a connection check returns.
+ *
+ * - `verified`: the service accepted the credential.
+ * - `refused`: the service clearly rejected it (HTTP 401 or 403, a revoked or
+ *   under-privileged token). ProPR refuses the save with `reason`, which
+ *   should say what to do ("set a token with read and write access").
+ * - `unverified`: the check could not tell (the service is unreachable, or
+ *   there is nothing to check the credential against yet). ProPR saves the
+ *   value and shows `reason` as a warning.
+ *
+ * A check that throws or runs out of time counts as `unverified`: a network
+ * blip never blocks saving a credential.
+ */
+export type PluginConnectionCheckResult =
+  | { status: 'verified'; reason?: string }
+  | { status: 'refused'; reason: string }
+  | { status: 'unverified'; reason: string };
 
 const SETTING_OPTIONS = { options: 250, valueChars: 500, labelChars: 200 } as const;
 /**
@@ -331,4 +480,56 @@ export function parsePluginSettingOptions(value: unknown): PluginSettingOption[]
     if (parsed.length === PLUGIN_SETTING_OPTIONS_LIMITS.options) break;
   }
   return parsed;
+}
+
+
+/**
+ * A connection check's result, checked: a known status and, for `refused` and
+ * `unverified`, a non-empty reason (one line, cut to
+ * `PLUGIN_CONNECTION_CHECK_REASON_CHARS`). Null when it is neither.
+ */
+export function parsePluginConnectionCheckResult(value: unknown): PluginConnectionCheckResult | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const { status, reason } = value as { status?: unknown; reason?: unknown };
+  const text = typeof reason === 'string' ? reason.replace(/\s+/g, ' ').trim().slice(0, PLUGIN_CONNECTION_CHECK_REASON_CHARS) : '';
+  if (status === 'verified') return text ? { status, reason: text } : { status };
+  if ((status === 'refused' || status === 'unverified') && text) return { status, reason: text };
+  return null;
+}
+
+const isRecord = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value);
+const MACHINE_ID = /^[\x21-\x7e]{1,200}$/;
+/** A `provision` result: a provider machine id (printable, at most 200 characters). Null when the result has none. */
+export function parsePluginRunnerProvisionResult(value: unknown): { machineId: string; state: 'starting' | 'running' } | null {
+  if (!isRecord(value) || typeof value.machineId !== 'string' || !MACHINE_ID.test(value.machineId)) return null;
+  return { machineId: value.machineId, state: value.state === 'running' ? 'running' : 'starting' };
+}
+/** A `status` result's state, or null. */
+export function parsePluginRunnerStatusResult(value: unknown): { state: PluginRunnerMachineState; detail?: string } | null {
+  if (!isRecord(value) || !(PLUGIN_RUNNER_MACHINE_STATES as readonly unknown[]).includes(value.state)) return null;
+  return { state: value.state as PluginRunnerMachineState, ...(typeof value.detail === 'string' && value.detail ? { detail: value.detail.slice(0, 500) } : {}) };
+}
+/** A `list` result's machines (each with a machine id and string tags), or null. */
+export function parsePluginRunnerListResult(value: unknown): PluginRunnerListedMachine[] | null {
+  if (!isRecord(value) || !Array.isArray(value.machines)) return null;
+  const machines: PluginRunnerListedMachine[] = [];
+  for (const entry of value.machines) {
+    if (!isRecord(entry) || typeof entry.machineId !== 'string' || !MACHINE_ID.test(entry.machineId) || !isRecord(entry.tags)) return null;
+    const tags = Object.fromEntries(Object.entries(entry.tags).filter((pair): pair is [string, string] => typeof pair[1] === 'string'));
+    const state = (PLUGIN_RUNNER_MACHINE_STATES as readonly unknown[]).includes(entry.state) ? entry.state as PluginRunnerMachineState : undefined;
+    machines.push({ machineId: entry.machineId, tags, ...(state ? { state } : {}) });
+  }
+  return machines;
+}
+/** A `price` result: non-negative finite rates, at least one; null when the provider has none. */
+export function parsePluginRunnerPriceResult(value: unknown): { perHourUsd?: number; perCpuSecondUsd?: number; perGiBHourUsd?: number } | null {
+  if (!isRecord(value)) return null;
+  const rate: { perHourUsd?: number; perCpuSecondUsd?: number; perGiBHourUsd?: number } = {};
+  for (const key of ['perHourUsd', 'perCpuSecondUsd', 'perGiBHourUsd'] as const) {
+    const amount = value[key];
+    if (amount === undefined || amount === null) continue;
+    if (typeof amount !== 'number' || !Number.isFinite(amount) || amount < 0) return null;
+    rate[key] = amount;
+  }
+  return Object.keys(rate).length ? rate : null;
 }

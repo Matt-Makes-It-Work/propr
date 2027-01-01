@@ -156,6 +156,18 @@ jobs:
         continue-on-error: true
         run: npx tsx --test packages/cli/src/commands/initCommands.test.ts
 
+      # The `propr runner` unit suite (Docker lifecycle simulator, no Docker
+      # needed). It also runs on macOS below: the runner must not depend on
+      # Linux-only host facilities.
+      - name: Run the runner unit suite
+        id: runner_suite
+        continue-on-error: true
+        run: >-
+          npx tsx --test
+          packages/cli/src/runner/*.test.ts
+          packages/cli/src/commands/runnerCommands.test.ts
+          packages/cli/src/commands/runnerDialOutCommands.test.ts
+
       - name: Build the CLI and verify packaged skill and native assets
         id: cli_build
         continue-on-error: true
@@ -178,6 +190,7 @@ jobs:
           WORKSPACE_BUILD_RESULT: ${{ steps.workspace_build.outcome }}
           AGENT_SKILL_RESULT: ${{ steps.agent_skill.outcome }}
           INIT_JSON_RESULT: ${{ steps.init_json.outcome }}
+          RUNNER_SUITE_RESULT: ${{ steps.runner_suite.outcome }}
           CLI_BUILD_RESULT: ${{ steps.cli_build.outcome }}
         run: |
           status=0
@@ -191,6 +204,7 @@ jobs:
           require "Workspace dependency build" "$WORKSPACE_BUILD_RESULT"
           require "CLI Agent Skill typecheck and tests" "$AGENT_SKILL_RESULT"
           require "CLI init JSON output" "$INIT_JSON_RESULT"
+          require "Runner unit suite" "$RUNNER_SUITE_RESULT"
           require "CLI build and packaged asset assertions" "$CLI_BUILD_RESULT"
           exit "$status"
 
@@ -279,6 +293,10 @@ jobs:
             packages/cli/src/agentSkill.test.ts \
             packages/cli/src/agentSkill.forceRace.test.ts \
             packages/cli/src/commands/setupCommand.test.ts
+          npx tsx --test \
+            packages/cli/src/runner/*.test.ts \
+            packages/cli/src/commands/runnerCommands.test.ts \
+            packages/cli/src/commands/runnerDialOutCommands.test.ts
           npm run build -w @propr/cli
           test -f packages/cli/dist/native/prebuilds/darwin-arm64/directory-operations.node
           skill_fixture="$RUNNER_TEMP/propr-skill-built-cli"
@@ -324,7 +342,10 @@ jobs:
           cache: npm
 
       - name: Install dependencies
-        run: npm ci
+        # Serialize install scripts: concurrent node-gyp builds (better-sqlite3,
+        # ssh2, cpu-features) race on the shared Windows header cache and can
+        # fail with "common.gypi not found".
+        run: npm ci --foreground-scripts
 
       - name: Build discovery workspaces
         shell: bash
@@ -512,19 +533,32 @@ jobs:
             # actionlint's embedded shellcheck keeps this focused on workflows.
             # Tool containers have their own limits and no network; the rootless
             # pilot also caps each worker user and all sibling containers together.
-            if ! docker image inspect "$ACTIONLINT_IMAGE" >/dev/null 2>&1; then
-              for attempt in 1 2 3; do
-                if docker pull "$ACTIONLINT_IMAGE"; then
-                  break
-                fi
-                if [ "$attempt" -eq 3 ]; then
-                  echo "Failed to pull actionlint image after $attempt attempts." >&2
-                  exit 1
-                fi
-                delay=$((attempt * 5))
-                echo "Pull attempt $attempt failed; retrying in $delay seconds..." >&2
-                sleep "$delay"
-              done
+            if ! docker image inspect "$ACTIONLINT_IMAGE" >/dev/null 2>&1 &&
+               ! docker pull "$ACTIONLINT_IMAGE"; then
+              # Docker Hub can rate-limit shared runners. Both runner pools are
+              # Linux x64, so the static releases can run in an empty image.
+              # This fallback has no optional Pyflakes integration.
+              echo "Using pinned GitHub releases for actionlint and ShellCheck (without optional Pyflakes)."
+              tools="$(mktemp -d "$RUNNER_TEMP/lint.XXXXXX")"
+              ACTIONLINT_IMAGE="$(
+                set -e
+                cd "$tools"
+                curl -fsSL --retry 3 -o actionlint.tar.gz \
+                  https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
+                curl -fsSL --retry 3 -o shellcheck.tar.xz \
+                  https://github.com/koalaman/shellcheck/releases/download/v0.11.0/shellcheck-v0.11.0.linux.x86_64.tar.xz
+                echo '8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  actionlint.tar.gz' | sha256sum -c - >&2
+                echo '8c3be12b05d5c177a04c29e3c78ce89ac86f1595681cab149b65b97c4e227198  shellcheck.tar.xz' | sha256sum -c - >&2
+                mkdir -m 0755 bin
+                tar -xzf actionlint.tar.gz -C bin actionlint
+                tar -xJf shellcheck.tar.xz -C bin --strip-components=1 shellcheck-v0.11.0/shellcheck
+                chmod 0755 bin/actionlint bin/shellcheck
+                # The upstream image runs as guest. A scratch image needs a
+                # numeric non-root identity; it has no passwd database.
+                tar -cf - bin | docker import --change 'USER 65534:65534' \
+                  --change 'ENV PATH=/bin' --change 'ENTRYPOINT ["/bin/actionlint"]' -
+              )"
+              echo "ACTIONLINT_IMAGE=$ACTIONLINT_IMAGE" >> "$GITHUB_ENV"
             fi
             docker run --rm --pull=never \
               --network none --memory 1g --memory-swap 1g --cpus 1 --pids-limit 256 \
@@ -542,7 +576,10 @@ jobs:
           {
             echo
             echo "--- Release shell script lint ---"
-            docker run --rm \
+            if [[ "$ACTIONLINT_IMAGE" == sha256:* ]]; then
+              trap 'docker image rm "$ACTIONLINT_IMAGE" >/dev/null || true' EXIT
+            fi
+            docker run --rm --pull=never \
               --network none --memory 1g --memory-swap 1g --cpus 1 --pids-limit 256 \
               --mount "type=bind,source=$GITHUB_WORKSPACE,target=/work,readonly" \
               --workdir /work \
@@ -607,6 +644,10 @@ jobs:
           {
             echo
             echo "--- Dependency installation ---"
+            # Use setup-node's bundled headers so parallel native builds don't
+            # race to populate the same node-gyp cache during npm ci.
+            node_root=$(node -p "require('node:path').resolve(process.execPath, '../..')")
+            export npm_package_config_node_gyp_nodedir="$node_root"
             # Retry interrupted registry downloads (ECONNRESET, timeouts, 5xx);
             # lockfile and other permanent install errors still fail at once.
             node apps/desktop/scripts/retry-transient-download.mjs -- npm ci

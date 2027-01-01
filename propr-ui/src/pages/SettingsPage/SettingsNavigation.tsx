@@ -8,7 +8,7 @@ import {
   Plug,
   Puzzle,
   RefreshCcw,
-  Search,
+  Server,
   ShieldCheck,
   FlaskConical,
   Info,
@@ -18,6 +18,9 @@ import { SETTINGS_BLOCK, SETTINGS_CONTAINER } from './settingsStyles';
 import SettingsInspector from './SettingsInspector';
 import { MobileCategoryHeader, SettingsSearchField } from './SettingsNavigationParts';
 import { useDesktopLayout } from '../../hooks/useDesktopLayout';
+import SettingsSearchResults from './SettingsSearchResults';
+import { focusSettingsMatch, type SettingsMatch } from './settingsSearch';
+import { findSettingsField, SettingsFieldJumpContext } from './settingsFieldJump';
 import { SettingsSectionVisibleContext } from './settingsSectionVisibility';
 
 export type SettingsCategoryId =
@@ -25,6 +28,7 @@ export type SettingsCategoryId =
   | 'workflow'
   | 'ultrafix'
   | 'sandbox'
+  | 'runners'
   | 'agent-extensions'
   | 'integrations'
   | 'notifications'
@@ -69,6 +73,13 @@ export const SETTINGS_CATEGORIES: SettingsCategory[] = [
     label: 'Sandbox & network',
     description: 'Network access and run watchdogs for agent containers.',
     icon: ShieldCheck
+  },
+  {
+    id: 'runners',
+    label: 'Runners',
+    description: 'Machines agent runs execute on: built-in, remote and provider-backed runners, their limits and rates.',
+    icon: Server,
+    hideWhenEmpty: true
   },
   {
     id: 'agent-extensions',
@@ -123,7 +134,7 @@ interface SettingsNavigationProps {
   sections: SettingsNavigationSection[];
   isReadOnly?: boolean;
   activeCategory?: SettingsCategoryId;
-  onActiveCategoryChange?(category: SettingsCategoryId): void;
+  onActiveCategoryChange?(category: SettingsCategoryId, anchor?: string): void;
   /** Page title block, aligned to the settings container. Phones hide it inside a category. */
   header?: React.ReactNode;
   /**
@@ -131,16 +142,10 @@ interface SettingsNavigationProps {
    * one) rather than on the category list.
    */
   openCategoryOnMobile?: boolean;
+  settingAnchor?: string;
 }
 
-// eslint-disable-next-line react-refresh/only-export-components
-export function matchesSettingsSearch(section: SettingsNavigationSection, query: string): boolean {
-  const terms = query.trim().toLocaleLowerCase().split(/\s+/).filter(Boolean);
-  if (terms.length === 0) return true;
-
-  const searchableText = `${section.id} ${section.searchText}`.toLocaleLowerCase();
-  return terms.every(term => searchableText.includes(term));
-}
+const CATEGORY_NAMES = new Map(SETTINGS_CATEGORIES.map(category => [category.id, category.label]));
 
 const NEXT_TAB_KEYS: Record<string, number> = { ArrowDown: 1, ArrowRight: 1, ArrowUp: -1, ArrowLeft: -1 };
 
@@ -186,53 +191,39 @@ interface SettingsCategoryPanelProps {
   category: SettingsCategory;
   sections: SettingsNavigationSection[];
   activeCategory: SettingsCategoryId;
-  normalizedQuery: string;
-  matchedSectionIds: Set<string>;
+  searching: boolean;
   isReadOnly: boolean;
 }
 
-/** One category's blocks: its tab panel, or its group of search results. */
+/** Keep controls mounted, including local drafts, while their category is hidden. */
 const SettingsCategoryPanel: React.FC<SettingsCategoryPanelProps> = ({
   category,
   sections,
   activeCategory,
-  normalizedQuery,
-  matchedSectionIds,
+  searching,
   isReadOnly,
 }) => {
-  const visibleSections = normalizedQuery
-    ? sections.filter(section => matchedSectionIds.has(section.id))
-    : sections;
-  const categoryIsVisible = normalizedQuery
-    ? visibleSections.length > 0
-    : activeCategory === category.id;
-  const lastVisibleSection = visibleSections[visibleSections.length - 1];
+  const categoryIsVisible = !searching && activeCategory === category.id;
+  const lastVisibleSection = sections[sections.length - 1];
 
   return (
     <section
       id={`settings-panel-${category.id}`}
-      role={normalizedQuery ? 'region' : 'tabpanel'}
+      role="tabpanel"
       aria-labelledby={`settings-tab-${category.id}`}
       hidden={!categoryIsVisible}
-      className={normalizedQuery ? 'mb-12' : undefined}
     >
-      {/* Search results mix categories, so only they name the category a match came from. */}
-      {normalizedQuery && (
-        <h3 className="mb-6 text-sm font-semibold text-slate-900">{category.label}</h3>
-      )}
-
       {/* Each block is closed by its own rule, so trailing helper text never drifts under the next block's header. */}
       <div>
         {sections.map(section => (
           <div
             key={section.id}
-            hidden={!visibleSections.includes(section)}
             className={section === lastVisibleSection ? undefined : SETTINGS_BLOCK}
             data-settings-section={section.id}
           >
             {/* Override the fieldset default so tables cannot widen the reading pane. */}
             <fieldset disabled={isReadOnly} className={`min-w-0 ${isReadOnly ? 'opacity-70' : ''}`}>
-              <SettingsSectionVisibleContext.Provider value={categoryIsVisible && visibleSections.includes(section)}>
+              <SettingsSectionVisibleContext.Provider value={categoryIsVisible}>
                 {section.content}
               </SettingsSectionVisibleContext.Provider>
             </fieldset>
@@ -274,6 +265,7 @@ const SettingsNavigation: React.FC<SettingsNavigationProps> = ({
   onActiveCategoryChange,
   header,
   openCategoryOnMobile = false,
+  settingAnchor,
 }) => {
   const [localActiveCategory, setLocalActiveCategory] = useState<SettingsCategoryId>(DEFAULT_SETTINGS_CATEGORY);
   const [query, setQuery] = useState('');
@@ -283,6 +275,10 @@ const SettingsNavigation: React.FC<SettingsNavigationProps> = ({
   const isDesktop = useDesktopLayout();
   const tabRefs = useRef<Partial<Record<SettingsCategoryId, HTMLButtonElement | null>>>({});
   const scrollRef = useRef<HTMLDivElement>(null);
+  const panelsRef = useRef<HTMLDivElement>(null);
+  const sectionsRef = useRef(sections);
+  sectionsRef.current = sections;
+  const pendingFocus = useRef<SettingsMatch | null>(null);
   const searchRef = useRef<HTMLInputElement>(null);
   const visibleCategories = useMemo(() => visibleSettingsCategories(sections), [sections]);
   const activeCategoryDetails = openableCategory(visibleCategories, controlledActiveCategory ?? localActiveCategory);
@@ -300,6 +296,20 @@ const SettingsNavigation: React.FC<SettingsNavigationProps> = ({
     if (scrollRef.current) scrollRef.current.scrollTop = 0;
   }, [activeCategory, mobileCategoryOpen]);
 
+  useEffect(() => {
+    if (normalizedQuery || pendingFocus.current?.section.category !== activeCategory) return;
+    const match = pendingFocus.current;
+    pendingFocus.current = null;
+    if (panelsRef.current?.contains(match.target)) focusSettingsMatch(match);
+  }, [normalizedQuery, activeCategory]);
+
+  useEffect(() => {
+    if (!settingAnchor || normalizedQuery || (!isDesktop && !mobileCategoryOpen)) return;
+    const match = findSettingsField(panelsRef.current, sectionsRef.current, settingAnchor);
+    if (match?.section.category === activeCategory) focusSettingsMatch(match);
+    // Focus a routed anchor once; editing a setting may recreate sections.
+  }, [settingAnchor, activeCategory, normalizedQuery, mobileCategoryOpen, isDesktop]);
+
   // Phones search from the category list, so clearing a search returns there
   // rather than to a category opened before the search began.
   const handleQueryChange = (nextQuery: string): void => {
@@ -309,11 +319,28 @@ const SettingsNavigation: React.FC<SettingsNavigationProps> = ({
     if (!nextQuery) searchRef.current?.focus();
   };
 
-  const selectCategory = (category: SettingsCategoryId): void => {
+  const selectCategory = (category: SettingsCategoryId, anchor?: string): void => {
     setLocalActiveCategory(category);
     setFocusedCategory(null);
-    onActiveCategoryChange?.(category);
+    if (anchor) onActiveCategoryChange?.(category, anchor);
+    else onActiveCategoryChange?.(category);
     setQuery('');
+  };
+
+  const selectMatch = (match: SettingsMatch, anchor?: string): void => {
+    pendingFocus.current = match;
+    selectCategory(match.section.category, anchor);
+    setMobileCategoryOpen(true);
+  };
+  const jumpToField = (fieldId: string): boolean => {
+    const match = findSettingsField(panelsRef.current, sections, fieldId);
+    if (!match) return false;
+    const anchor = match.target.id || undefined;
+    if (match.section.category === activeCategory && !normalizedQuery) {
+      selectCategory(match.section.category, anchor);
+      focusSettingsMatch(match);
+    } else selectMatch(match, anchor);
+    return true;
   };
 
   const handleTabKeyDown = (event: React.KeyboardEvent<HTMLButtonElement>, index: number): void => {
@@ -337,12 +364,6 @@ const SettingsNavigation: React.FC<SettingsNavigationProps> = ({
     tabRefs.current[next]?.focus();
   };
 
-  const matchedSectionIds = useMemo(
-    () => new Set(sections.filter(section => matchesSettingsSearch(section, normalizedQuery)).map(section => section.id)),
-    [normalizedQuery, sections]
-  );
-
-  const searchResultCount = normalizedQuery ? matchedSectionIds.size : 0;
   // Phones show either the category list (with search) or one category, never both.
   const phoneShowsCategory = mobileCategoryOpen && !normalizedQuery;
 
@@ -362,9 +383,7 @@ const SettingsNavigation: React.FC<SettingsNavigationProps> = ({
 
       {/* Outside the rail, which phones hide inside a category, so announcements reach both phone screens. */}
       <p className="sr-only" aria-live="polite" data-settings-announcement>
-        {normalizedQuery
-          ? `${searchResultCount} settings ${searchResultCount === 1 ? 'section' : 'sections'} found.`
-          : `${activeCategoryDetails.label} settings selected.`}
+        {!normalizedQuery && `${activeCategoryDetails.label} settings selected.`}
       </p>
 
       <div ref={scrollRef} className="min-h-0 flex-1 overflow-y-auto bg-white" data-settings-scroll>
@@ -386,7 +405,7 @@ const SettingsNavigation: React.FC<SettingsNavigationProps> = ({
                 <SettingsRailTab
                   key={category.id}
                   category={category}
-                  selected={activeCategory === category.id}
+                  selected={!normalizedQuery && activeCategory === category.id}
                   focusable={(focusedCategory ?? activeCategory) === category.id}
                   tabRef={element => { tabRefs.current[category.id] = element; }}
                   onSelect={() => {
@@ -405,40 +424,25 @@ const SettingsNavigation: React.FC<SettingsNavigationProps> = ({
             data-settings-pane
           >
             {normalizedQuery && (
-              <div className="mb-4 [overflow-wrap:anywhere]">
-                <h3 className="text-sm font-semibold text-ink">Search results</h3>
-                <p className="mt-0.5 text-[13px] text-muted">
-                  {searchResultCount} {searchResultCount === 1 ? 'section' : 'sections'} matching “{normalizedQuery}”
-                </p>
-              </div>
+              <SettingsSearchResults panels={panelsRef} sections={sections} query={normalizedQuery}
+                categoryNames={CATEGORY_NAMES} onClear={() => handleQueryChange('')}
+                onSelect={selectMatch} />
             )}
 
-            {visibleCategories.map(category => (
-              <SettingsCategoryPanel
-                key={category.id}
-                category={category}
-                sections={sections.filter(section => section.category === category.id)}
-                activeCategory={activeCategory}
-                normalizedQuery={normalizedQuery}
-                matchedSectionIds={matchedSectionIds}
-                isReadOnly={isReadOnly}
-              />
-            ))}
-
-            {normalizedQuery && searchResultCount === 0 && (
-              <div className="border-t border-slate-200 px-6 py-12 text-center">
-                <Search aria-hidden="true" className="mx-auto h-6 w-6 text-slate-300" />
-                <h3 className="mt-3 text-sm font-medium text-slate-900">No settings found</h3>
-                <p className="mt-1 text-[12px] text-slate-500">Try a different keyword or clear the search.</p>
-                <button
-                  type="button"
-                  onClick={() => handleQueryChange('')}
-                  className="ledger-control mt-4 px-3 py-1.5 text-sm font-medium hover:bg-slate-50 touch:min-h-11"
-                >
-                  Clear search
-                </button>
-              </div>
-            )}
+            <div ref={panelsRef}>
+              <SettingsFieldJumpContext.Provider value={jumpToField}>
+              {visibleCategories.map(category => (
+                <SettingsCategoryPanel
+                  key={category.id}
+                  category={category}
+                  sections={sections.filter(section => section.category === category.id)}
+                  activeCategory={activeCategory}
+                  searching={Boolean(normalizedQuery)}
+                  isReadOnly={isReadOnly}
+                />
+              ))}
+              </SettingsFieldJumpContext.Provider>
+            </div>
           </div>
 
           {!normalizedQuery && <SettingsInspector categoryId={activeCategoryDetails.id} label={activeCategoryDetails.label} />}

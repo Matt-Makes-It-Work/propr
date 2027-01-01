@@ -775,7 +775,9 @@ in the shared clone; it only clones a repository that has no clone yet.
 { "repository": "acme/web", "mode": "literal", "query": "validateToken(", "ref": "main", "commit": "4f1c…", "pathPrefix": "src/",
   "matches": [{ "path": "src/auth/login.ts", "matchCount": 2,
                 "lineMatches": [{ "lineNumber": 4, "text": "  if (!validateToken(token)) throw new Error('denied');" }] }],
-  "pagination": { "offset": 0, "limit": 20, "totalMatches": 1, "nextOffset": null } }
+  "pagination": { "offset": 0, "limit": 20, "totalMatches": 1, "nextOffset": null },
+  "scanTruncated": false,
+  "literalSearchCaveat": "Files Git classifies as binary (including text files marked -diff) are skipped and not counted. An empty result does not rule out matches in skipped files. Case-insensitive Unicode matching requests a UTF-8 locale and depends on installed Git and locale support." }
 ```
 
 Semantic mode ranks files with the planner's relevance engine: indexed file
@@ -798,8 +800,12 @@ not rerun the ranking.
 Literal mode is an exact, fixed-string (non-regex) `git grep` of the resolved
 commit. It needs no index and so carries no `freshness`. Each file reports its
 total `matchCount` and up to five `lineMatches` (text capped at 500
-characters). Binary files are skipped. No match is an ordinary result with an
-empty `matches` array and `totalMatches: 0`, not an error. Follow
+characters). The `literalSearchCaveat` identifies the deliberate search scope:
+files Git classifies as binary are skipped and not counted, including text
+files marked `-diff` in Git attributes. Case-insensitive search requests a
+UTF-8 locale; Unicode case matching depends on the installed Git and locale.
+No match is an ordinary result with an empty `matches` array and
+`totalMatches: 0`, not an error or proof that skipped files contain no match. Follow
 `pagination.nextOffset` until it is `null` to see every file. A page whose
 previews would not fit in the 256 KiB response ends early, with `nextOffset`
 pointing at the first file left out. The grep output is streamed with a
@@ -1023,8 +1029,12 @@ protocol envelopes, tool inputs, and tool results are excluded.
 `admission.enabled`, the global limit and its source, and globally and per
 direct agent the ceiling, the executions holding a slot by state, nested
 executions apart from those holders, launches waiting split by reason
-(`globalLimit`, `agentCeiling`, a recovering holder, or a first reply still
-pending) and queue jobs deferred until their agent has capacity. It also
+(`globalLimit`, `agentCeiling`, `runnerLimit`, a recovering holder, or a first
+reply still pending) and queue jobs deferred until their agent has capacity.
+`runners` gives the same holder and waiter counts per runner (Docker, Sprites,
+Fly Machines, operator runners), with each runner's own limit, its connection,
+its effective limit, `waitReasons` (one sentence per reason with its count) and
+the tasks on it. It also
 lists queue worker concurrency and repository workflow slots, each labelled.
 With admission off it says so and still returns those limits. `global.configuration`
 compares the stored limit and generation with the configured ones; when
@@ -1034,6 +1044,16 @@ only within the grant; tokens, container IDs and environment values never do.
 It is not subscription usage: provider quota comes from `get_provider_usage`
 and `get_provider_status`. See the operations guide "Agent-run capacity" for
 the fields and for changing ceilings safely.
+
+`list_runners` lists every runner agents can run on with its kind, operating
+system and architecture, emulation, connection, last seen, capabilities,
+inferred, operator-set and effective limit, running and waiting counts, rate and
+its source, package status, load and health; provider-backed runners also list
+their machines with state, age and cost so far. It needs the instance-settings
+permission. `set_runner_limit` sets a runner's operator limit, or clears it with
+`null`, under the member-administration permission every runner change uses;
+built-in runners are configured from the environment and refuse. See the
+operations guide "Runners".
 ## Idempotency and retries
 
 Three idempotency key contracts exist. They differ in format and in whether a

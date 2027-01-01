@@ -1,3 +1,5 @@
+import type { ComponentProps } from 'react';
+import { PluginDestinationLimitsSection } from './PluginDestinationLimitsSection';
 import AgentExtensionsSection from './AgentExtensionsSection';
 import AgentRuntimePackagesSection from './AgentRuntimePackagesSection';
 import InstanceStorageSection from './InstanceStorageSection';
@@ -8,7 +10,8 @@ import InstanceSpritesSection from './InstanceSpritesSection';
 import AboutUpdatesSection from './AboutUpdatesSection';
 import type { SettingsNavigationSection } from './SettingsNavigation';
 import type { CurrentUser } from '../../api/proprTypes';
-import { canManageAgentRuntime, canManageHeldFollowups, canManageInstanceStorage } from './settingsPermissions';
+import { canManageAgentRuntime, canManageHeldFollowups, canManageInstanceStorage, canManageRunners } from './settingsPermissions';
+import RunnersSection from './runners/RunnersSection';
 
 /** MCP tools, skills and system packages that agents can use inside their containers. */
 export function agentExtensionSections(): SettingsNavigationSection[] {
@@ -23,8 +26,13 @@ export function agentExtensionSections(): SettingsNavigationSection[] {
   ];
 }
 
-export function settingsDataSections(): SettingsNavigationSection[] {
+export function settingsDataSections(policy?: ComponentProps<typeof PluginDestinationLimitsSection>): SettingsNavigationSection[] {
   return [
+    ...(policy ? [{
+      id: 'plugin-destination-limits', category: 'integrations' as const,
+      searchText: 'Plugin destination limits outbound webhook endpoints Slack Discord Microsoft Teams named channels',
+      content: <PluginDestinationLimitsSection {...policy} />,
+    }] : []),
     {
       id: 'visual-preview-uploads',
       category: 'integrations',
@@ -78,7 +86,7 @@ export function agentRuntimeSections(user: CurrentUser | null): SettingsNavigati
   return [{
     id: 'agent-runtime',
     category: 'maintenance',
-    searchText: 'agent runtime sprites task pool size worker concurrency parallel remove delete cleanup uninstall remove propr delete fly app free plan sprite slots limit leftover orphan',
+    searchText: 'agent runtime sprites version sprites 1 sprites 2 task pool size worker concurrency parallel remove delete cleanup uninstall remove propr delete fly app free plan sprite slots limit leftover orphan',
     content: <InstanceSpritesSection />
   }];
 }
@@ -89,7 +97,18 @@ export function aboutSections(user: CurrentUser | null): SettingsNavigationSecti
   return [{
     id: 'about-updates',
     category: 'about',
-    searchText: 'about version update upgrade release latest release notes fly machine image rollback deploy token PROPR_UPDATE_CHECK air gapped',
+    searchText: 'about version update upgrade release latest release notes PROPR_UPDATE_CHECK air gapped',
     content: <AboutUpdatesSection canUpdate={canManageAgentRuntime(user)} />
+  }];
+}
+
+/** Settings > Runners: every runner with its state, limits, rate and actions; administrators who manage settings. */
+export function runnersSections(user: CurrentUser | null): SettingsNavigationSection[] {
+  if (!canManageRunners(user)) return [];
+  return [{
+    id: 'runners',
+    category: 'runners',
+    searchText: 'runners runner remote propr runner join enrol enrolment token provider plugin machines limit rate cost connection docker sprites fly machines emulated capacity waiting load revoke test connection',
+    content: <RunnersSection />
   }];
 }

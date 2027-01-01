@@ -8,6 +8,8 @@ const InstanceSprite = z.object({
   createdAt: z.string().meta({ format: 'date-time' }).nullable(),
 });
 
+const version = z.union([z.literal(1), z.literal(2)]);
+const SpriteVersion = component('SpriteVersion', z.object({ version }).strict(), 'Protocol for new Sprite tasks and logins. Defaults to Sprites 1.');
 const poolSize = z.number().int().positive();
 const SpriteCapacityRequest = component('SpriteCapacityRequest', z.object({ poolSize }).strict(), 'New maximum number of task Sprites.');
 const SpriteCapacity = component('SpriteCapacity', z.object({
@@ -17,10 +19,14 @@ const SpriteCapacity = component('SpriteCapacity', z.object({
 }), 'Sprites available for tasks and the job concurrency per worker. One additional Sprite is reserved for interactive login.');
 
 export const InstanceSprites = component('InstanceSprites', z.object({
-  configured: z.boolean().describe('A Sprites token (`SPRITES_TOKEN` or `PROPR_SPRITES_TOKEN`) is set on this instance.'),
+  configured: z.boolean().describe('A Sprites token is configured in Settings or in the environment.'),
+  tokenSource: z.enum(['settings', 'environment', 'none']).optional(),
+  fallbackChanged: z.enum(['changed', 'removed']).optional().describe('A previously verified fallback changed or was removed. A new credential needs verification before use.'),
   prefix: z.string().nullable().describe('Name prefix of this instance\'s Sprites; null until the agent pool has a marker.'),
   count: z.number().int(),
   busy: z.number().int().describe('Pool Sprites running an agent or being provisioned; these block removal.'),
+  version: version.optional(),
+  versionUnavailable: z.literal(true).optional().describe('The version could not be read. `version` is omitted; do not assume Sprites 1.'),
   capacity: SpriteCapacity.optional(),
   sprites: z.array(InstanceSprite),
 }), 'The Sprites this instance created, from the Sprites organization of its token.');
@@ -44,7 +50,31 @@ export const INSTANCE_SPRITES_ROUTE_DOCS: Record<string, RouteDoc> = {
     responses: {
       200: { description: 'The instance\'s Sprites; `configured: false` without a Sprites token.', schema: InstanceSprites },
       502: { description: 'The Sprites API refused or could not be reached; code `SPRITES_UNAVAILABLE`.' },
-      503: { description: 'The agent pool activity could not be read, so `busy` is unknown; code `SPRITES_ACTIVITY_UNAVAILABLE`.' },
+      503: { description: 'The agent pool activity or Sprite capacity could not be read.' },
+    },
+  },
+  'PUT /api/admin/sprites/token': {
+    operationId: 'updateSpriteCredential',
+    summary: 'Set, replace or clear the private credential of the built-in Sprites runner',
+    tags: ['Administration'],
+    requestBody: { schema: component('SpriteTokenRequest', z.object({ token: z.string().min(1).max(16384).nullable().describe('A Sprites token, or null to clear the saved token or verify a changed environment fallback.') }).strict()) },
+    responses: {
+      200: { description: 'Credential source; the token is never returned.', schema: component('SpriteTokenStatus', z.object({ source: z.enum(['settings', 'environment', 'none']), organization: z.string().optional(), free: z.number().optional() })) },
+      400: { description: 'Invalid input or credential refused by Sprites.' }, 403: { description: 'Instance administrator required.' },
+      409: { description: 'The credential changed concurrently or its organization could not be matched.' }, 503: { description: 'Credential storage or provider unavailable; the active token was not changed.' },
+    },
+  },
+  'PUT /api/admin/sprites/version': {
+    operationId: 'updateSpriteVersion',
+    summary: 'Set the Sprites protocol for new runs and logins',
+    description: 'Does not change the Fly organization default or migrate existing Sprites.',
+    tags: ['Administration'],
+    requestBody: { schema: SpriteVersion },
+    responses: {
+      200: { description: 'The saved protocol version.', schema: SpriteVersion },
+      400: { description: 'Expected version 1 or 2.' },
+      409: { description: 'No Sprites token is configured.' },
+      503: { description: 'The version could not be saved.' },
     },
   },
   'PUT /api/admin/sprites/capacity': {

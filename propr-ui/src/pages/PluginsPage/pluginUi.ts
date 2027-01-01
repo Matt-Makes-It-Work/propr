@@ -1,4 +1,4 @@
-import { neededPluginOAuthConnections, pluginConnectionNeeded, type PublicPluginMcpServer } from '@propr/shared';
+import { neededPluginOAuthConnections, pluginConnectionNeeded, SLACK_CONFIGURE_HINTS, SLACK_CONNECT_HINTS, type PublicPluginMcpServer } from '@propr/shared';
 import type { PluginManifestView, PluginView } from '../../api/pluginsApi';
 import { formatDateTime } from '../../utils/dateFormat';
 
@@ -8,6 +8,10 @@ export { canManagePlugins } from '../SettingsPage/settingsPermissions';
 
 /** Where an enabled plugin's managed items are listed and edited. */
 export const EXTENSION_LIBRARY_PATH = '/settings?tab=agent-extensions';
+/** Settings → Runners, where a runner of a plugin's runner type is created. */
+export const RUNNERS_SETTINGS_PATH = '/settings?tab=runners';
+/** Settings → AI models & reasoning, where each agent's runner list is edited. */
+export const AGENTS_SETTINGS_PATH = '/settings?tab=models';
 export const PLUGINS_PATH = '/plugins';
 export const pluginPath = (id: string) => `${PLUGINS_PATH}/${encodeURIComponent(id)}`;
 
@@ -36,7 +40,14 @@ export function neededConnections(view: PluginView): PluginView['connections'] {
   const oauth = view.manifest ? neededPluginOAuthConnections(view.manifest.connections, mcpServersOf(view.manifest)) : [];
   return view.connections.filter(c => pluginConnectionNeeded(c, oauth));
 }
-const disconnected = (view: PluginView) => neededConnections(view).some(c => c.state !== 'connected');
+export const slackSetupWarnings = (view: PluginView) => view.id === 'slack'
+  ? view.enableBlockers.filter(reason => SLACK_CONNECT_HINTS.includes(reason) || SLACK_CONFIGURE_HINTS.includes(reason)) : [];
+export const slackMentionsOnly = (view: PluginView) => view.id === 'slack' &&
+  Array.isArray(view.installation?.settings.events) && view.installation.settings.events.length === 0;
+
+const disconnected = (view: PluginView) => view.outboundWebhookEndpoints
+  ? !view.outboundWebhookEndpoints.endpoints.some(endpoint => endpoint.url && endpoint.hasSigningSecret)
+  : neededConnections(view).some(c => c.state !== 'connected');
 
 /**
  * The one state badge of a plugin. An upgrade awaiting approval wins; an
@@ -47,7 +58,8 @@ export function pluginBadge(view: PluginView): PluginBadge {
   if (!view.installation) return 'not_installed';
   if (view.needsApproval) return 'needs_approval';
   if (!view.available) return 'degraded';
-  if (view.installation.enabled) return disconnected(view) ? 'degraded' : 'enabled';
+  if (view.installation.enabled) return disconnected(view) || slackSetupWarnings(view).length ? 'degraded' : 'enabled';
+  if (view.id === 'slack' && view.enableBlockers.some(reason => SLACK_CONNECT_HINTS.includes(reason))) return 'needs_connection';
   return disconnected(view) ? 'needs_connection' : 'off';
 }
 
@@ -76,6 +88,15 @@ function commandLine(command: PluginCommandView): string {
     : line;
 }
 
+/** A specific command is already named in the shared command's line. Keep it separate whenever its visible behavior differs. */
+function commandsToDescribe(commands: PluginCommandView[]): PluginCommandView[] {
+  const sameSet = (a: string[], b: string[]) => a.length === b.length && a.every(item => b.includes(item));
+  return commands.filter(command => command.shared || !commands.some(shared => shared.shared
+    && shared.specific.includes(command.name)
+    && shared.description === command.description && shared.kind === command.kind && shared.needsWrite === command.needsWrite
+    && sameSet(shared.where, command.where) && sameSet(shared.skills, command.skills) && sameSet(shared.servers, command.servers)));
+}
+
 /** A setting's label as the manifest names it, or its key. */
 function settingLabel(manifest: PluginManifestView, key: string): string {
   const setting = (manifest.settings.properties as Record<string, { label?: unknown } | undefined>)[key];
@@ -90,21 +111,43 @@ export function describePluginContributions(manifest: PluginManifestView): strin
   const write = remote.length - read;
   const local = servers.filter(s => s.kind === 'package').length;
   const { skills, automationTemplates, commands, subscriptions, webhooks } = manifest.contributes;
+  const runnerProviders = manifest.contributes.runnerProviders ?? [];
   const lines: string[] = [];
   if (read) lines.push(`Adds ${count(read, 'MCP server', 'MCP servers')} the agent can read from`);
   if (write) lines.push(`Adds ${count(write, 'MCP server', 'MCP servers')} the agent can read from and write to`);
   if (local) lines.push(`Runs ${count(local, 'local server', 'local servers')} inside the task container`);
   if (skills.length) lines.push(`Adds ${count(skills.length, 'skill', 'skills')} the agent reads when relevant: ${skills.join(', ')}`);
   if (automationTemplates.length) lines.push(`Adds ${count(automationTemplates.length, 'automation template', 'automation templates')}: ${automationTemplates.join(', ')}`);
-  for (const command of commands) lines.push(commandLine(command));
+  for (const command of commandsToDescribe(commands)) lines.push(commandLine(command));
   if (subscriptions.length) lines.push(`Receives ProPR events: ${subscriptions.join(', ')}`);
   if (webhooks.length) lines.push(`Receives ${count(webhooks.length, 'webhook', 'webhooks')} from a service`);
+  for (const provider of runnerProviders) {
+    const what = provider.mode === 'ephemeral' ? 'containers or sandboxes that each run one task' : 'machines that each run several tasks';
+    lines.push(`Adds the runner type ${provider.name}: starts billable ${what} on its service, which receive repository and agent credentials`);
+  }
   if (manifest.outboundHosts.length) lines.push(`Sends requests to ${manifest.outboundHosts.join(', ')}`);
   const urlSettings = (manifest.outboundHostsFromSettings ?? []).map(key => settingLabel(manifest, key));
   if (urlSettings.length) lines.push(`Sends requests to the hosts of the URLs you enter in ${urlSettings.join(', ')}, and nowhere else`);
   const webhookHosts = [...new Set(manifest.connections.flatMap(c => c.secretUrl?.hosts ?? []))];
   if (webhookHosts.length) lines.push(`Posts to the webhook URLs you enter under Connections, which must be on ${webhookHosts.join(', ')}`);
   return lines.length ? lines : ['Adds nothing the agent uses yet'];
+}
+
+/**
+ * Whether the installation's repository limit changes anything the plugin does. It narrows the managed MCP servers
+ * and skills, where its commands answer, and which repositories' events, webhook handlers and `ctx.propr` calls
+ * reach. Runner providers place runs by runner and automation templates by automation, so neither reads it.
+ */
+export function usesRepositoryLimit(manifest: PluginManifestView): boolean {
+  const { mcpServers, skills, commands, subscriptions, webhooks } = manifest.contributes;
+  return [mcpServers, skills, commands, subscriptions, webhooks].some(items => items.length > 0);
+}
+
+type PluginCommandWhere = PluginCommandView['where'];
+/** Where a command is typed, in plain words. */
+export function commandTargets(where: PluginCommandWhere): string {
+  const onPulls = where.includes('pull_request'); const onIssues = where.includes('issue');
+  return onPulls && onIssues ? 'in pull request and issue comments' : onIssues ? 'in issue comments' : 'in pull request comments';
 }
 
 /** The acknowledgement text of one package server: its package, exact version and variable names. */

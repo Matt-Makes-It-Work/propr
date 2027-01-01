@@ -7,6 +7,7 @@ import {
     rewriteWorkspaceLinks,
     describeReviewFeedbackSelection,
     formatGitHubActor,
+    withGithubTaskBadge,
     isEmptyReviewFeedbackSelection,
 } from '@propr/shared';
 import { buildMetricsSection } from './prCommentJobUtils.js';
@@ -293,7 +294,7 @@ export async function buildCompletionComment(
     const cleanBody = (text: string) => rewriteWorkspaceLinks(cleanCompletionReport(instructions ? stripInstructionReports(text) : text), commentContext.workspaceLinks);
 
     if (commitResult) {
-        let prCommentBody = buildCommittedHeadline(commitResult.commitHash.substring(0, 7), { terminationReason, partial, unfinishedWarning });
+        let prCommentBody = withGithubTaskBadge(buildCommittedHeadline(commitResult.commitHash.substring(0, 7), { terminationReason, partial, unfinishedWarning }), taskUrl);
 
         if (unprocessedComments.length > 1) {
             prCommentBody += `Processed ${unprocessedComments.length} comments:\n`;
@@ -329,11 +330,6 @@ export async function buildCompletionComment(
         if (undoContext) {
             const undoLink = buildUndoLink(undoContext, commitResult.commitHash);
             prCommentBody += `\n\n[Undo Changes](${undoLink})`;
-            if (taskUrl) {
-                prCommentBody += ` • [View Task Execution](${taskUrl})`;
-            }
-        } else if (taskUrl) {
-            prCommentBody += `\n\n[View Task Execution](${taskUrl})`;
         }
 
         prCommentBody += `\n\n---\n`;
@@ -343,7 +339,7 @@ export async function buildCompletionComment(
 
         return prCommentBody;
     } else {
-        let noChangesBody = `ℹ️ **Analyzed the follow-up request** by ${authorsText}\n\n`;
+        let noChangesBody = withGithubTaskBadge(`ℹ️ **Analyzed the follow-up request** by ${authorsText}\n\n`, taskUrl);
 
         noChangesBody += noChangeWarning;
         noChangesBody += addressedLine;
@@ -356,10 +352,6 @@ export async function buildCompletionComment(
         noChangesBody += buildNoChangeStatement(unfinished, visualPreviewSection);
         noChangesBody += buildRepositoryValidationSection(claudeResult.repositoryValidation, claudeResult.extensionNotice);
         noChangesBody += await buildMetricsSection(claudeResult, llm, authorsText, true);
-
-        if (taskUrl) {
-            noChangesBody += `\n\n[View Task Execution](${taskUrl})`;
-        }
 
         noChangesBody += `\n\n---\n`;
         noChangesBody += buildSlashCommandsBlock(commentContext.pluginCommands);
@@ -386,7 +378,7 @@ export async function buildBlockedCompletionComment(
     const requested = addressedFeedback && !isEmptyReviewFeedbackSelection(addressedFeedback)
         ? `> Requested ${describeReviewFeedbackSelection(addressedFeedback)}\n\n` : '';
     const uncommitted = describeUncommittedFiles(blocked.uncommittedFiles);
-    let body = `🛑 **Stopped on a blocker** while handling the follow-up request by ${authorsText}\n\n`;
+    let body = withGithubTaskBadge(`🛑 **Stopped on a blocker** while handling the follow-up request by ${authorsText}\n\n`, taskUrl);
     body += requested;
     body += instructionCoverage(commentContext.instructions, claudeResult, blocked.explanation, true);
     body += 'The agent could not complete this request as specified and reported a blocker instead of delivering a reduced version. Nothing was committed or pushed.\n\n';
@@ -394,7 +386,6 @@ export async function buildBlockedCompletionComment(
     if (uncommitted) body += `${uncommitted}\n\n`;
     body += 'Resolve the blocker, then reply with updated instructions to try again.\n\n';
     body += await buildMetricsSection(claudeResult, llm, authorsText, true);
-    if (taskUrl) body += `\n\n[View Task Execution](${taskUrl})`;
     body += `\n\n---\n`;
     body += buildSlashCommandsBlock(commentContext.pluginCommands);
     body += `${buildAttributionLine()}\n`;

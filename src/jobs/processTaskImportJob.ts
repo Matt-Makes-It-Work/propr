@@ -1,3 +1,4 @@
+import { usageLimitRetry } from '@propr/core/usage-limits';
 import { Job } from 'bullmq';
 import type { Logger } from 'pino';
 import { logger } from '@propr/core';
@@ -12,7 +13,7 @@ import {
 } from '@propr/core';
 import type { WorktreeInfo } from '@propr/core';
 import { ensureGitRepository } from '@propr/core';
-import { AgentRegistry, UsageLimitError } from '@propr/core';
+import { AgentRegistry } from '@propr/core';
 import { generateTaskImportPrompt } from '@propr/core';
 import { handleError } from '@propr/core';
 import { handleSimpleUsageLimitError } from './issueJobHelpers.js';
@@ -124,7 +125,7 @@ async function processAdmittedTaskImportJob(job: Job<TaskImportJobData>): Promis
         await registry.ensureInitialized();
         const { resolvedAlias, resolvedModel } = await resolveDefaultAgentAndModel(registry, correlatedLogger);
         // Before cloning: a saturated default agent defers the job.
-        const agentCapacity = await checkJobAgentCapacity(job, [{ agentAlias: resolvedAlias, model: resolvedModel }], { raceWaitMs: JOB_AGENT_CAPACITY_RACE_WAIT_MS });
+        const agentCapacity = await checkJobAgentCapacity(job, [{ agentAlias: resolvedAlias, model: resolvedModel }], { raceWaitMs: JOB_AGENT_CAPACITY_RACE_WAIT_MS, taskId });
         admittedWait = await admitAgentCapacity(job);
 
         octokit = await withRetry(
@@ -230,8 +231,9 @@ async function processAdmittedTaskImportJob(job: Job<TaskImportJobData>): Promis
             await persistAgentCapacityDeferral({ job, error, stateManager, taskId, correlatedLogger, resumed: admittedWait });
             throw error;
         }
-        if (error instanceof UsageLimitError) {
-            return handleSimpleUsageLimitError(error, job as unknown as Job<{ repoOwner: string; repoName: string; number: number; modelName?: string; correlationId?: string }>, correlatedLogger, repository);
+        const retry = usageLimitRetry(error);
+        if (retry) {
+            return handleSimpleUsageLimitError(retry, job as unknown as Job<{ repoOwner: string; repoName: string; number: number; modelName?: string; correlationId?: string }>, correlatedLogger, repository);
         }
         correlatedLogger.error({ error: (error as Error).message, stack: (error as Error).stack }, 'Task import job failed');
         await stateManager.markTaskFailed(taskId, error as Error);

@@ -1,8 +1,18 @@
+export { escapeLikePattern } from './sqlLikePattern.js';
+
+/** Temporary release gate for the experimental dashboard AI activity strip; saved opt-ins remain intact. */
+export const DASHBOARD_AI_ACTIVITY_AVAILABLE: boolean = false;
+
+export { bundledModelCatalog, serializeModelCatalog, type CatalogModel, type ModelCatalog, type ModelCatalogManifest } from './modelCatalogFeed.js';
+export * from './modelCatalogValidation.js';
+export { isLegacyCatalogModel } from './modelCatalogLifecycle.js';
+
 // Export all model definitions
 export {
   type AgentType,
   type AgentDisplayInfo,
   AGENT_TYPES,
+  LOCAL_AGENT_TYPES,
   type ModelInfo,
   CLAUDE_MODELS,
   CODEX_MODELS,
@@ -14,6 +24,8 @@ export {
   currentVibeModel,
   GROK_MODELS,
   PI_MODELS,
+  DOT_MODELS,
+  DOT_MODEL_ID,
   ALL_MODELS,
   AGENT_MODELS,
   AGENT_DISPLAY,
@@ -349,6 +361,7 @@ export {
   formatTaskTerminalReason,
   type TaskLifecycleState,
 } from './taskLifecycle.js';
+export { isReviewProcessorReceipt, reviewProcessorReceipt } from './reviewProcessorReceipt.js';
 export {
   RUN_COST_CAP_SOURCE_LABELS,
   MAX_RUN_COST_CAP_USD,
@@ -400,6 +413,7 @@ export {
   AGENT_LOGIN_DESCRIPTORS,
   LOGINABLE_AGENT_TYPES,
   MANAGED_AGENT_CREDENTIALS_PREFIX,
+  OPENCODE_LOGIN_COMPACT_ENV,
   buildAgentLoginCommand,
   getAgentLoginDescriptor,
   getPiLoginProviders,
@@ -414,6 +428,7 @@ export {
   type AgentLoginOptions,
   type LoginableAgentType,
 } from './agentLogin.js';
+export { claudeCodeConnectorEnvironment, CLAUDE_CODE_CONNECTOR_SETTINGS_ARGS } from './claudeCodeConnectors.js';
 
 export {
   PASTED_AGENT_CREDENTIALS,
@@ -606,13 +621,17 @@ export * from './publishedVisualPreviews.js';
 export {
   AGENT_TANK_LEGACY_BACKEND_MESSAGE,
   AGENT_TANK_MODES,
+  AGENT_TANK_ORIGIN_ERROR,
+  AGENT_TANK_ORIGIN_MAX_LENGTH,
   DEFAULT_AGENT_TANK_MODE,
   agentTankModeFromLegacyEnabled,
   agentTankWindowKey,
+  parseAgentTankResetCountdown,
   type AgentTankAccountState,
   type AgentTankUsageWindow,
   buildAgentTankSettingsRequest,
   isAgentTankMode,
+  isAgentTankOrigin,
   normalizeAgentTankMode,
   supportsAgentTankModes,
   type AgentTankMode,
@@ -635,7 +654,7 @@ export { ANTIGRAVITY_COMPATIBILITY_ROUTES, ANTIGRAVITY_COMPATIBILITY_ALIASES, ge
 export { ANTIGRAVITY_FILE_TOKEN_ENV, ANTIGRAVITY_FILE_TOKEN_SIGN_IN_COMMAND, ANTIGRAVITY_TOKEN_FILE, ANTIGRAVITY_KEYRING_MARKER_FILE, ANTIGRAVITY_KEYRING_LOGIN_GUIDANCE, ANTIGRAVITY_EXISTING_LOGIN_HINT, ANTIGRAVITY_MANAGED_LOGIN_HINT, antigravityMissingLoginReason, isAntigravityMissingLoginOutput, antigravityLoginFailureReason, type AntigravityMissingLoginOptions } from './antigravityKeyringLogin.js';
 export { OPENCODE_RETIRED_MODEL_ROUTES, OPENCODE_RETIRED_MODEL_ALIASES, currentOpenCodeModel, retiredOpenCodeModelLabel } from './openCodeCompatibility.js';
 export { PI_RETIRED_MODEL_ROUTES, PI_RETIRED_MODEL_ALIASES, currentPiModel } from './piCompatibility.js';
-export { claudeModelRetirement, claudeRetainedModelForLabel, currentClaudeModel, isClaudeModelRetired } from './claudeCompatibility.js';
+export { claude56MinimumVersion, configuredClaudeCliVersion, meetsClaudeCliMinimum, claudeModelRetirement, claudeRetainedModelForLabel, currentClaudeModel, isClaudeModelRetired } from './claudeCompatibility.js';
 export * from './goalBlockers.js';
 export * from './goalWait.js';
 
@@ -652,6 +671,8 @@ export * from './proprRuntimePaths.js';
 // Agents: definition/run contract and the UTC cron evaluator shared by the
 // API, MCP, CLI, UI, worker and scheduler.
 export * from './agentRuntimeCapabilities.js';
+export * from './agentRunners.js';
+export * from './remoteRunners.js';
 export * from './agentExecutionCapabilities.js';
 export * from './automationDefinitions.js';
 export * from './automationTemplates.js';
@@ -676,6 +697,9 @@ export * from './commands.js';
 export * from './plugins.js';
 export * from './pluginInstallations.js';
 export * from './pluginSdk.js';
+export * from './discordPluginCommands.js';
+export * from './pluginRunnerProviders.js';
+export * from './runnerStatus.js';
 export * from './pluginDeliveries.js';
 export * from './pluginContract.js';
 
@@ -726,10 +750,46 @@ export {
   parseAutoResolveMergeConflictsMaxAttempts,
   isAutoResolveMergeConflictsMaxAttempts,
 } from './mergeConflictSettings.js';
+
+// The agent run Docker renderer and the `propr runner` protocol, shared by core and the CLI.
+export * from './agentRunDocker.js';
+export * from './tarArchive.js';
+export * from './computeUsageParsers.js';
+export * from './runnerProtocol.js';
+export * from './runnerTransport.js';
 export * from './proprChannel.js';
 
 export type { GitHubTokenScope, RecordedGitHubTokenScope } from './gitHubTokenScope.js';
 export { normalizeEpicSubPrCoverage } from './epicReviewCoverage.js';
 export * from './ultrafixRoles.js';
 
-export { DEFAULT_BRANCH_SELECTOR, matchesMonitoredBranch, selectMonitoredBranch } from './monitoredBranch.js';
+export { DEFAULT_BRANCH_SELECTOR, matchesMonitoredBranch, selectMonitoredBranch, trimGitBranchInput } from './monitoredBranch.js';
+
+export {
+    DOT_AGENT_PROMPT_MAX_BYTES, DOT_AGENT_PLAN_MAX_BYTES, DOT_AGENT_PLAN_MAX_FILES, DOT_AGENT_PLAN_REFINEMENT_MAX_BYTES,
+    type DotPlanFile, type DotPlanOutputPayload,
+    DOT_PREVIEW_PNG_MAX_BYTES, DOT_PREVIEW_PNG_MAX_BASE64_LENGTH, type DotPreviewImage,
+    DOT_AGENT_MERGE_MAX_BYTES, DOT_AGENT_MERGE_MAX_FILES, DOT_AGENT_MERGE_MAX_FILE_BYTES,
+    type DotMergeFile, type DotMergeOutputPayload,
+    DOT_REVIEW_EFFORTS, DOT_REVIEW_MODEL_ID_MAX_LENGTH, DOT_REVIEW_MODEL_ID_PATTERN, readDotReviewExecution,
+    type DotReviewExecution, type DotReviewEffort,
+    DOT_OAUTH_REGISTRATION_KIND, MAX_DOT_OAUTH_REGISTRATIONS, DOT_REVIEW_CLAIM_WINDOW_MS, DOT_REVIEW_UNCLAIMED_MESSAGE,
+} from './dotAgentProtocol.js';
+export { DOT_AUTOMATION_REFUSAL, DOT_PLAYGROUND_REFUSAL, syntheticModelMayRouteToDot } from './dotInvocationCapabilities.js';
+
+export {
+    DOT_SUBAGENT_MODELS, DOT_SUBAGENT_REASONING_EFFORTS, getDotSubagentReasoningEfforts,
+    isDotSubagentModelId, normalizeDotSubagentDefaults,
+    type DotSubagentDefaults, type DotSubagentModel, type DotSubagentReasoningEffort,
+} from './dotSubagentDefaults.js';
+
+export * from './pluginDestinationLimits.js';
+export * from './pluginWebhookDestinations.js';
+export * from './pluginChatWebhookDestinations.js';
+export * from './slackPluginSetup.js';
+
+export * from './providerAccountGroups.js';
+
+export { githubTaskNavigation, githubTaskNavigationBlock, withGithubTaskBadge } from './githubCommentBadges.js';
+
+export type { HostedLiteBalanceView, HostedLiteCreditView } from './hostedLiteBalance.js';

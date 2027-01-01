@@ -4,18 +4,39 @@ import {
   findAgentCliVersionConflicts,
   generateAgentBundleImageTag,
   getAgentCliVersionMatrix,
+  readAgentRunnerDefinitions,
+  registeredAgentRuntimes,
   resolveVersion,
 } from '@propr/core';
+import { BUILT_IN_AGENT_RUNNER_IDS } from '@propr/shared';
 import type { AgentConfig, AgentType, CliVersionType } from '@propr/core';
+import { normalizeDotSubagentDefaults } from '@propr/shared';
 import { normalizeAgentsConfig, validateAgentsConfig } from './configHelpers.js';
 import type { AgentPreparationDeps } from './configRoutesAgentsTypes.js';
 
 export const AGENT_VERSION_LOOKUP_UNAVAILABLE_CODE = 'AGENT_VERSION_LOOKUP_UNAVAILABLE';
+export const AGENT_RUNNER_LOOKUP_UNAVAILABLE = 'Could not verify runner IDs. Please try again.';
+
+/**
+ * Runner ids an agent may name: the built-in runners, kinds registered in this
+ * process, and the operator-defined runners stored with the settings. Undefined
+ * (no check) when the stored runners cannot be read; the launch still refuses
+ * an unknown runner.
+ */
+async function knownAgentRunnerIds(): Promise<readonly string[] | undefined> {
+  try {
+    const stored = await readAgentRunnerDefinitions();
+    return [...BUILT_IN_AGENT_RUNNER_IDS, ...registeredAgentRuntimes(), ...stored.map(runner => runner.id)];
+  } catch {
+    return undefined;
+  }
+}
 
 export const DEFAULT_PREPARATION_DEPS: AgentPreparationDeps = {
   resolveVersion,
   computeContentHash,
   generateAgentBundleImageTag,
+  knownAgentRunnerIds,
 };
 
 export function resolveDefaultAgentAlias(
@@ -27,7 +48,7 @@ export function resolveDefaultAgentAlias(
   const enabledAliases = new Set(enabledAgents.map(agent => agent.alias));
   for (const alias of additionalEnabledAliases) enabledAliases.add(alias);
   if (currentDefault && enabledAliases.has(currentDefault)) return currentDefault;
-  return enabledAgents[0]?.alias;
+  return enabledAgents.find(agent => agent.type !== 'dot')?.alias;
 }
 
 function requiresExplicitVersionSpec(versionType: CliVersionType): boolean {
@@ -80,23 +101,39 @@ function classifyVersionResolutionError(error: unknown): { code?: string; public
   return { publicMessage: 'Agent version resolution failed', status: 500 };
 }
 
+async function validatePreparedAgentConfigurations(
+  agents: AgentConfig[], deps: AgentPreparationDeps, requireKnownRunners: boolean,
+): Promise<{ error: string; status: number } | undefined> {
+  const needsRunnerInventory = agents.some(agent => agent?.runtime !== undefined);
+  const knownRunnerIds = needsRunnerInventory ? await deps.knownAgentRunnerIds?.() : undefined;
+  if (requireKnownRunners && needsRunnerInventory && !knownRunnerIds) return { status: 503, error: AGENT_RUNNER_LOOKUP_UNAVAILABLE };
+  const validationError = validateAgentsConfig(agents, knownRunnerIds);
+  return validationError ? { status: 400, error: validationError } : undefined;
+}
+
 export async function prepareAgentsUpdate(
   agents: unknown,
   preparationDeps: AgentPreparationDeps = DEFAULT_PREPARATION_DEPS,
+  requireKnownRunners = false,
 ): Promise<{ code?: string; error?: string; processedAgents?: AgentConfig[]; status?: number }> {
   if (!Array.isArray(agents)) {
     return { error: 'agents must be an array', status: 400 };
   }
   const normalizedAgents = normalizeAgentsConfig(agents);
-  const validationError = validateAgentsConfig(normalizedAgents);
-  if (validationError) {
-    return { error: validationError, status: 400 };
-  }
+  const invalid = await validatePreparedAgentConfigurations(normalizedAgents, preparationDeps, requireKnownRunners);
+  if (invalid) return invalid;
 
   const processedAgents: AgentConfig[] = [];
   for (const agent of normalizedAgents) {
     const processedAgent = { ...agent };
     const agentType = agent.type as AgentType;
+    if (agent.type === 'dot') {
+      const defaults = normalizeDotSubagentDefaults(agent.dotSubagentDefaults);
+      if (defaults) processedAgent.dotSubagentDefaults = defaults;
+      else delete processedAgent.dotSubagentDefaults;
+      processedAgents.push(processedAgent);
+      continue;
+    }
     if (!agent.enabled) {
       // Disabled agents do not affect the unified bundle. Preserve a previously
       // resolved version when available and avoid making unrelated settings
@@ -135,7 +172,8 @@ export async function prepareAgentsUpdate(
     processedAgents.push(processedAgent);
   }
 
-  const versionConflicts = findAgentCliVersionConflicts(processedAgents);
+  const localAgents = processedAgents.filter(agent => agent.type !== 'dot');
+  const versionConflicts = findAgentCliVersionConflicts(localAgents);
   if (versionConflicts.length > 0) {
     const details = versionConflicts
       .map(conflict => `${conflict.agentType} (${conflict.aliases.join(', ')}: ${conflict.versions.join(' vs ')})`)
@@ -146,12 +184,13 @@ export async function prepareAgentsUpdate(
     };
   }
 
+  if (localAgents.length === 0) return { processedAgents };
   try {
     const bundleImage = preparationDeps.generateAgentBundleImageTag(
-      getAgentCliVersionMatrix(processedAgents),
+      getAgentCliVersionMatrix(localAgents),
       preparationDeps.computeContentHash(),
     );
-    for (const agent of processedAgents) agent.dockerImage = bundleImage;
+    for (const agent of localAgents) agent.dockerImage = bundleImage;
   } catch (error) {
     console.error('Failed to derive managed agent image:', error);
     return {

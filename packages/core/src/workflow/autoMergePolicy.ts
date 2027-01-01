@@ -22,6 +22,8 @@ export interface AutoMergeConfig {
     protected_paths?: string[];
     /** Update a behind branch from its base and wait for CI on the new head before merging. */
     require_up_to_date?: boolean;
+    /** With require_up_to_date, update the next ordinary PR before waiting for its old-head CI. */
+    update_before_ci?: boolean;
     /** Most branch updates ProPR requests for one PR in any hour (with `require_up_to_date`). */
     max_branch_updates_per_hour?: number;
 }
@@ -72,7 +74,7 @@ export interface AutoMergeDecision {
     /** Human-readable detail for invalid policy decisions. */
     detail?: string;
     /** Set only when armed with `require_up_to_date`: the per-PR hourly update allowance. */
-    upToDate?: { maxBranchUpdatesPerHour: number };
+    upToDate?: { maxBranchUpdatesPerHour: number; updateBeforeCi?: true };
 }
 
 /** Validate a parsed `auto_merge` block; returns an error message or null. */
@@ -80,10 +82,11 @@ export function validateAutoMergeConfig(value: unknown): string | null {
     if (!value || typeof value !== 'object' || Array.isArray(value)) return 'auto_merge must be a mapping';
     const record = value as Record<string, unknown>;
     for (const key of Object.keys(record)) {
-        if (!['enabled', 'method', 'protected_paths', 'require_up_to_date', 'max_branch_updates_per_hour'].includes(key)) return `unknown field auto_merge.${key}`;
+        if (!['enabled', 'method', 'protected_paths', 'require_up_to_date', 'update_before_ci', 'max_branch_updates_per_hour'].includes(key)) return `unknown field auto_merge.${key}`;
     }
     if (record.enabled !== undefined && typeof record.enabled !== 'boolean') return 'auto_merge.enabled must be a boolean';
     if (record.require_up_to_date !== undefined && typeof record.require_up_to_date !== 'boolean') return 'auto_merge.require_up_to_date must be a boolean';
+    if (record.update_before_ci !== undefined && typeof record.update_before_ci !== 'boolean') return 'auto_merge.update_before_ci must be a boolean';
     const updates = record.max_branch_updates_per_hour;
     if (updates !== undefined && (!Number.isSafeInteger(updates) || (updates as number) < 1 || (updates as number) > AUTO_MERGE_MAX_BRANCH_UPDATES_PER_HOUR)) {
         return `auto_merge.max_branch_updates_per_hour must be an integer from 1 to ${AUTO_MERGE_MAX_BRANCH_UPDATES_PER_HOUR}`;
@@ -105,11 +108,39 @@ export function validatePathGlobList(paths: unknown, field: string, maxItems: nu
         if (typeof pattern !== 'string' || !pattern.trim() || pattern.includes('\0')) {
             return `${field}[${index}] must be a nonempty string without NUL bytes`;
         }
-        if (normalizePath(pattern).split('/').some(part => part === '..')) return `${field}[${index}] must not contain '..' segments`;
+        const glob = trimTrailingSlashes(normalizePath(pattern));
+        if (glob.split('/').some(part => part === '..')) return `${field}[${index}] must not contain '..' segments`;
+        const unsupported = unsupportedPathGlob(glob);
+        if (unsupported) return `${field}[${index}] ${unsupported}`;
         try {
             compileProtectedPathGlob(pattern);
         } catch {
             return `${field}[${index}] is not a valid glob`;
+        }
+    }
+    return null;
+}
+
+/** Check only the supported configuration grammar, leaving the matcher unchanged. */
+function unsupportedPathGlob(glob: string): string | null {
+    if (!glob || glob.split('/').every(part => part === '.')) {
+        return `must name a nonempty repository-relative path or glob (use '**' to select all paths)`;
+    }
+    if (glob.replace(/^(?:\.\/)+/, '').startsWith('!')) {
+        return `does not support leading '!' negation; list positive globs only`;
+    }
+    // Recognize character classes exactly as the matcher does, including a literal
+    // first ']' and unmatched '['. Braces inside a class remain literal characters.
+    let noMoreClasses = false;
+    for (let index = 0; index < glob.length; index++) {
+        const char = glob[index];
+        if (char === '[' && !noMoreClasses) {
+            const close = glob.indexOf(']', index + 2);
+            if (close !== -1) { index = close; continue; }
+            noMoreClasses = true;
+        }
+        if (char === '{' || char === '}') {
+            return `does not support braces outside a character class; list alternatives separately or use '[{]' and '[}]' for literal braces`;
         }
     }
     return null;
@@ -295,7 +326,8 @@ export function decideAutoMerge(
         arm: true, reason: 'armed', opportunity,
         ...(config.method ? { method: config.method } : {}),
         ...(config.require_up_to_date === true
-            ? { upToDate: { maxBranchUpdatesPerHour: config.max_branch_updates_per_hour ?? AUTO_MERGE_DEFAULT_BRANCH_UPDATES_PER_HOUR } }
+            ? { upToDate: { maxBranchUpdatesPerHour: config.max_branch_updates_per_hour ?? AUTO_MERGE_DEFAULT_BRANCH_UPDATES_PER_HOUR,
+                ...(config.update_before_ci === true ? { updateBeforeCi: true as const } : {}) } }
             : {}),
     };
 }

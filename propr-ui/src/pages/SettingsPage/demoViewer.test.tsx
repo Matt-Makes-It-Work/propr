@@ -45,7 +45,7 @@ vi.mock('./DesktopNotificationSettingsSection', () => stub('DesktopNotificationS
 vi.mock('./VoiceSettingsSection', () => stub('VoiceSettingsSection'));
 vi.mock('./ExperimentalSettingsSection', () => stub('ExperimentalSettingsSection'));
 vi.mock('./McpServerSection', () => stub('McpServerSection'));
-vi.mock('./settingsDataSections', () => ({ agentExtensionSections: () => [], maintenanceSections: () => [], idleShutdownSections: () => [], settingsDataSections: () => [], agentRuntimeSections: () => [], aboutSections: () => [] }));
+vi.mock('./settingsDataSections', () => ({ agentExtensionSections: () => [], maintenanceSections: () => [], idleShutdownSections: () => [], settingsDataSections: () => [], agentRuntimeSections: () => [], aboutSections: () => [], runnersSections: () => [] }));
 
 vi.mock('../../api/instanceMembersApi', () => ({
   getInstanceMembers: async () => ({ bootstrapAdmins: [], members: [{
@@ -99,7 +99,7 @@ describe('demo viewer navigation', () => {
     render(<MemoryRouter><Layout><div>Page</div></Layout></MemoryRouter>);
 
     expect(screen.getByRole('link', { name: /Access/ })).toHaveAttribute('href', '/admin/members');
-    expect(screen.getByRole('link', { name: /Inbox/ })).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: /Feed/ })).toBeInTheDocument();
     expect(screen.getByRole('link', { name: /Goals/ })).toBeInTheDocument();
   });
 

@@ -34,6 +34,7 @@ auto_merge:
     - "packages/core/src/db/migrations/**"
     - "package.json"
   require_up_to_date: true
+  update_before_ci: false
   max_branch_updates_per_hour: 3
 network:
   mode: restricted
@@ -71,6 +72,8 @@ Each invocation (including provider retries with a new container) has its own li
 `hooks.timeout_ms` applies separately to each hook and validation command. It defaults to 600,000 ms and cannot exceed that ceiling. Timeout sends TERM to the command process group, followed by KILL after a five-second grace period. The instance's overall agent execution timeout still applies to the entire container, including hooks.
 
 When `after_create` is omitted, `.propr/setup.sh` remains implicit if present and keeps its existing nonfatal failure behavior (`PROPR_REPO_SETUP_STRICT=1` makes failures fatal). A multi-line hook is one `bash -c` script whose exit status is that of its last command, so start it with `set -euo pipefail` to make every step count. An explicit `after_create` replaces it. Repositories **without a workflow file keep the existing setup execution unchanged**, including its timeout behavior.
+
+**External Dot workers** skip the implicit `.propr/setup.sh` bootstrap. The file’s presence alone does not block a task. If required dependencies are unavailable, Dot reports the limitation or fails the task if it cannot complete it. Explicit hooks and validation still require a compatible local agent.
 
 ### Fresh worktrees
 
@@ -207,11 +210,14 @@ With `continue` or without the key, prompts and outcomes are unchanged.
 | `method` | repository default | `merge`, `squash` or `rebase`. Without it ProPR uses squash, as before, unless the repository disallows squash merges. |
 | `protected_paths` | none | Globs. If any changed file matches one, auto-merge is not armed. |
 | `require_up_to_date` | `false` | ProPR's own merge waits until the PR head contains the latest base commit. A behind PR is updated from its base and merged only after CI passes on the updated head. See [Up-to-date branches](#up-to-date-branches). |
+| `update_before_ci` | `false` | With `require_up_to_date`, bring the next eligible ordinary auto-merge PR up to date before waiting for CI on the old head. All final merge gates still apply to the updated head. |
 | `max_branch_updates_per_hour` | `3` | With `require_up_to_date`, the most branch updates ProPR requests for one PR in any hour (1 to 30). |
 
 `.propr` and everything below it (`.propr/**`) are always protected, whatever the configuration says, including a `.propr` file or symlink added by the PR, so an agent cannot change repository policy and merge it unattended.
 
 Globs are anchored at the repository root. `*` and `?` match within one path segment (including dotfiles), `**` matches any number of directories, and `[...]` is a character class. A pattern that matches a directory protects everything below it, so `infra`, `infra/` and `infra/**` are equivalent. `package.json` matches only the root file; use `**/package.json` to match it at any depth. Matching is case-insensitive. For renames, both the old and the new path are checked.
+
+Use positive globs only; brace expansion (`{...}`) and leading `!` pattern negation are not supported. List alternatives as separate entries, or use `[{]` and `[}]` for literal braces in a filename. Within a character class, `[!a]` and `[^a]` exclude a character; this is not pattern negation. Backslashes in patterns are treated as path separators, not escapes. Empty, root-only and dot-only patterns are invalid; use `"**"` to select every path. Invalid globs make the workflow invalid rather than silently relaxing protection.
 
 ProPR reads the policy from the PR's **base branch** through the GitHub API, never from the PR's head branch, and lists the changed files from a fresh GitHub API fetch of the PR diff, not from the worktree the agent wrote to. A head branch that edits `.propr/workflow.yml` therefore cannot loosen its own policy.
 
@@ -243,6 +249,8 @@ GitHub only reports a PR as cleanly mergeable for its current head, and a PR tha
 1. When a labelled PR passes every other gate (labels, Ultrafix state, CI, mergeability, active work, policy) ProPR compares its head with the latest commit of the base branch. A head that contains it merges as before.
 2. A behind head is not merged. ProPR updates the branch through GitHub's update-branch API, passing the head SHA it evaluated so a concurrent push is never overwritten.
 3. The updated head runs CI. The check-run webhooks and the auto-merge sweep evaluate it again, and it merges only once its own CI has passed (and the base has not moved again).
+
+**Optional earlier updates:** set `update_before_ci: true` together with `require_up_to_date: true` in the base branch policy. When ordinary labelled auto-merge PRs are polled or evaluated by a check event, the next eligible behind PR can take the same update turn while its old-head checks are pending (or have not registered yet). The update-only path still requires a positively mergeable branch, an explicit `auto-merge` label, no native auto-merge request or active review/work, and a passing repository policy. Epic branches and active Ultrafix loops are excluded. Failed or unreadable CI is not a reason to update early. It waits for the updated head's own CI, rather than repeatedly updating it while checks run, and the final merge rechecks every gate. The repository-wide clean branch update setting is independent and can update multiple other PRs; this option does not change it.
 
 ProPR's comparison and the merge that follows run one at a time per repository, so two PRs that are each current against the same base cannot both merge: the second one is compared again against the base the first merge produced, and is updated instead of merged. ProPR renews that ownership while the merge is in progress and checks it again just before merging. If it was lost (for example, the process stalled past its five-minute expiry), the PR is not merged and is compared again later.
 
@@ -286,7 +294,7 @@ review:
 | --- | --- | --- |
 | `risk_paths` | none | At most 200 globs. A changed file that matches one is high risk, even when it is a doc or a test. |
 
-Globs work exactly like `auto_merge.protected_paths`: they are anchored at the repository root, matched case-insensitively, and a pattern that matches a directory covers everything below it. `risk_paths` only changes how the digest ranks files; it does not affect auto-merge, which keeps using `protected_paths`. Like the rest of the policy, it is read from the base branch.
+Globs use the same supported syntax and validation as `auto_merge.protected_paths` (see [Auto-merge policy](#auto-merge-policy)): they are anchored at the repository root, matched case-insensitively, and a pattern that matches a directory covers everything below it. `risk_paths` only changes how the digest ranks files; it does not affect auto-merge, which keeps using `protected_paths`. Like the rest of the policy, it is read from the base branch.
 
 ## Network
 

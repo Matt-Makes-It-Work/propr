@@ -1,10 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import type { JobsOptions } from 'bullmq';
 import type { Knex } from 'knex';
-import { agentRuntimeSupportsExtensions, agentSupportsSavedModel, agentTypeSupportsProprMcp, extensionRuntimesLabel, hasAutomationExtensions, parseAutomationExtensions, type AutomationRunTrigger, type AutomationTriggerEvent, type SyntheticAgentConfig } from '@propr/shared';
+import { DOT_AUTOMATION_REFUSAL, syntheticModelMayRouteToDot, agentRuntimeSupportsExtensions, agentSupportsSavedModel, agentTypeSupportsProprMcp, extensionRuntimesLabel, hasAutomationExtensions, parseAutomationExtensions, type AutomationRunTrigger, type AutomationTriggerEvent, type SyntheticAgentConfig } from '@propr/shared';
 import { loadMonitoredReposRaw, loadSettings, type RepoToMonitor } from '../../config/configManager.js';
 import { loadAgents, type AgentConfig } from '../../config/configManagerAgents.js';
-import { loadSyntheticAgents } from '../../config/configManagerSyntheticAgents.js';
+import { loadRoutableAgents } from '../../config/providerAccountGroups.js';
 import { getIssueQueue } from '../../queue/taskQueue.js';
 import type { AgentRunJobData, AgentRunPhase } from '../../queue/taskQueue.types.js';
 import logger from '../../utils/logger.js';
@@ -239,11 +239,32 @@ export async function loadConfiguredDefaultAgentAlias(): Promise<string | null> 
   return typeof alias === 'string' && alias.trim() ? alias.trim() : null;
 }
 
+async function defaultAutomationUsesDot(
+  agents: AgentConfig[], configuredAlias: string | null, loadSynthetic: () => Promise<SyntheticAgentConfig[]>,
+): Promise<boolean> {
+  const enabledDirect = (alias: string) => agents.find(agent => agent.enabled && agent.alias === alias);
+  const configured = configuredAlias ? enabledDirect(configuredAlias) : undefined;
+  if (configured) return configured.type === 'dot';
+  const fallback = enabledDirect('default');
+  // When there is no usable Dot account, no pool can select one.
+  if (!agents.some(agent => agent.enabled && agent.type === 'dot')) return false;
+  if (configuredAlias === null && fallback) return fallback.type === 'dot';
+
+  const synthetic = await loadSynthetic();
+  const configuredPool = synthetic.find(agent => agent.enabled && agent.alias === configuredAlias);
+  if (configuredPool) return syntheticModelMayRouteToDot(configuredPool, null, enabledDirect);
+  if (fallback) return fallback.type === 'dot';
+  const fallbackPool = synthetic.find(agent => agent.enabled && agent.alias === 'default');
+  return fallbackPool ? syntheticModelMayRouteToDot(fallbackPool, null, enabledDirect) : false;
+}
+
 async function extensionAdmissionRefusal(agent?: AgentConfig) {
-  const kind = agent?.runtime?.trim().toLowerCase();
-  if (!kind) return;
-  const { configuredExtensionRefusal } = await import('../../agents/runtime/registry.js');
-  return configuredExtensionRefusal(kind);
+  const [{ configuredExtensionRefusal }, { parseAgentRunnerList }] = await Promise.all([import('../../agents/runtime/registry.js'), import('../../agents/runtime/runtimeSelection.js')]);
+  const listed = parseAgentRunnerList(agent?.runtime);
+  if (!listed.length) return;
+  // Placement can choose any listed runner: refused only when none of them applies extensions.
+  const refusals = listed.map(id => configuredExtensionRefusal(id));
+  return refusals.every(Boolean) ? refusals[0] : undefined;
 }
 
 /**
@@ -268,6 +289,7 @@ function defaultAgent(agents: AgentConfig[], configuredAlias: string | null) {
  * - the agent alias is enabled and supports the model (same rule as
  *   `implement_plan`); without an alias the worker uses the default agent,
  *   which must resolve when propr_mcp is needed;
+ * - even a text-only report needs runtime-enforced tool isolation that external Dot workers do not provide;
  * - propr_mcp, requested by the capability or by the acting step of preview
  *   and auto runs, is only used with agent types that support it.
  */
@@ -290,7 +312,7 @@ export async function validateAgentDefinitionRuntime(
   const {
     loadRepos = loadMonitoredReposRaw,
     loadAgents: loadDirectAgents = loadAgents,
-    loadSyntheticAgents: loadSynthetic = () => loadSyntheticAgents(),
+    loadSyntheticAgents: loadSynthetic = () => loadRoutableAgents(),
     loadDefaultAgentAlias = loadConfiguredDefaultAgentAlias,
   } = deps;
 
@@ -306,8 +328,9 @@ export async function validateAgentDefinitionRuntime(
   if (alias === null) {
     if (modelName !== null) return 'A model requires an agent';
     const explicitExtensions = hasAutomationExtensions(definition.extensions);
-    if (!needsProprMcp && !explicitExtensions) return null;
     const [agents, configuredAlias] = await Promise.all([loadDirectAgents(), loadDefaultAgentAlias()]);
+    if (await defaultAutomationUsesDot(agents, configuredAlias, loadSynthetic)) return DOT_AUTOMATION_REFUSAL;
+    if (!needsProprMcp && !explicitExtensions) return null;
     const agent = defaultAgent(agents, configuredAlias);
     const type = agent?.type ?? (agents.length ? null : 'claude');
     const cliVersion = agentCliVersion(agent);
@@ -329,6 +352,9 @@ export async function validateAgentDefinitionRuntime(
   const syntheticAgent = direct ? undefined
     : synthetic.find(agent => agent.alias === alias && syntheticAgentSupportsModel(agent, modelName));
   if (!direct && !syntheticAgent) return 'Choose an enabled agent and a model it supports';
+  if (direct?.type === 'dot' || (syntheticAgent && syntheticModelMayRouteToDot(
+    syntheticAgent, modelName, memberAlias => agents.find(candidate => candidate.alias === memberAlias),
+  ))) return DOT_AUTOMATION_REFUSAL;
 
   if (hasAutomationExtensions(definition.extensions) && (!direct || !agentRuntimeSupportsExtensions(direct.type, agentCliVersion(direct)))) return `Added extensions require a direct ${extensionRuntimesLabel()} task runtime`;
   if (hasAutomationExtensions(definition.extensions)) {

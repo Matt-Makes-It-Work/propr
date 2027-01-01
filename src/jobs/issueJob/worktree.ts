@@ -2,8 +2,10 @@
  * Worktree operations for GitHub issue job.
  */
 
-import { db, materializeSubmissionAttachments, createWorktreeForIssue, TaskStates, updateFileChangesFromWorktree, loadRepositoryVisualPreviewSettings, refineWorkflowPreviews, readAgentIntakeSkipBlocker, readIssueUpdates, pollIssueUpdates, drainIssueUpdatesToPullRequest, directIssueUpdateToPullRequest, retainIssueUpdateDrain, releaseIssueUpdateDrain, isAuthorizedIssueUpdateComment, type IssueUpdate } from '@propr/core';
-import { resolveGithubEventIntakeMode } from '@propr/shared';
+import { IssuePublicationRetryRequired } from '../issuePublicationCheckpoint.js';
+import { issueTaskPageUrl } from '../taskPageUrl.js';
+import { db, materializeSubmissionAttachments, TaskStates, updateFileChangesFromWorktree, loadRepositoryVisualPreviewSettings, refineWorkflowPreviews, readAgentIntakeSkipBlocker, readIssueUpdates, pollIssueUpdates, drainIssueUpdatesToPullRequest, directIssueUpdateToPullRequest, retainIssueUpdateDrain, promoteIssueUpdatePublication, releaseIssueUpdateDrain, isAuthorizedIssueUpdateComment, type IssueUpdate } from '@propr/core';
+import { withGithubTaskBadge, resolveGithubEventIntakeMode } from '@propr/shared';
 import { recordPushedBranch } from '../../taskReplacement/store.js';
 import { simpleGit } from 'simple-git';
 import type { ExecuteWorktreeParams, ExecuteWorktreeResult, ExecutionParams, JobContext } from './types.js';
@@ -14,6 +16,7 @@ import { workflowReportsBlockers } from '../blockedRunText.js';
 import { publishRepeatedNotice } from '../repeatedNoticeComment.js';
 import { redisClient } from './config.js';
 import { runIssueUpdateTurns, triggerTimeComments, withoutStoredTriggerSecondComments } from './lateUpdates.js';
+import { createIssueRunWorktree, withStagedIssueAuthority } from './worktreeAuthority.js';
 
 type IssueRef = ExecuteWorktreeParams['context']['issueRef'];
 type CurrentIssueData = ExecuteWorktreeParams['currentIssueData'];
@@ -24,13 +27,13 @@ function authorizedPromptIssue(currentIssueData: CurrentIssueData, authorizedBod
   return { ...currentIssueData, data: { ...currentIssueData.data, body: authorizedBody.body, body_html: undefined } } as CurrentIssueData;
 }
 
-async function routeRemainingIssueUpdates(issueRef: IssueRef, opened: { pr: number | undefined; branch: string; since: number; applied: ReadonlySet<string>; polling?: { body: string | null; retryCommentId?: number; contextCommentIds?: number[] } },
+async function routeRemainingIssueUpdates(issueRef: IssueRef, opened: { pr: number | undefined; branch: string; publicationTaskId?: string; since: number; applied: ReadonlySet<string>; polling?: { body: string | null; retryCommentId?: number; contextCommentIds?: number[] } },
   correlatedLogger: ExecuteWorktreeParams['context']['correlatedLogger']): Promise<void> {
-  const { pr, branch, since, applied } = opened;
+  const { pr, branch, since, applied, publicationTaskId } = opened;
   if (!pr) {
     // No PR was opened, so nothing is owed. A failed release is harmless: the
     // sweep finds no PR on the branch and drops the drain when it lapses.
-    await releaseIssueUpdateDrain(redisClient, issueRef, branch).catch((error: Error) =>
+    await releaseIssueUpdateDrain(redisClient, issueRef, branch, { taskId: publicationTaskId }).catch((error: Error) =>
       correlatedLogger.warn({ error: error.message }, 'Could not release the retained issue update drain'));
     return;
   }
@@ -39,7 +42,7 @@ async function routeRemainingIssueUpdates(issueRef: IssueRef, opened: { pr: numb
     // The drain was retained for this branch before the PR was opened and is
     // released only once every pending update is owed a redirection, so a
     // failure here is retried by the redirect sweep rather than abandoning the updates.
-    unhandled = await drainIssueUpdatesToPullRequest(redisClient, issueRef, { pr, branch, since, applied, polling: opened.polling });
+    unhandled = await drainIssueUpdatesToPullRequest(redisClient, issueRef, { pr, branch, since, applied, publicationTaskId, polling: opened.polling });
   } catch (error) {
     correlatedLogger.warn({ error: (error as Error).message }, 'Could not route remaining issue updates to the opened pull request; retrying later');
     return;
@@ -60,31 +63,32 @@ export async function executeWorktreeOperations(params: ExecuteWorktreeParams): 
   const { job, context, octokit, currentIssueData, repoValidation, githubToken, repoUrl, localRepoPath } = params;
   const { issueRef, agentAlias, modelName, taskId, correlatedLogger, stateManager, AI_PROCESSING_TAG, AI_DONE_TAG, PR_LABEL } = context;
 
-  const worktreeInfo = await createWorktreeForIssue(localRepoPath, { issueId: issueRef.number, issueTitle: currentIssueData.data.title, owner: issueRef.repoOwner, repoName: issueRef.repoName }, {
+  const authority = context.lifecycle?.worktreeAuthority;
+  const worktreeInfo = await createIssueRunWorktree(localRepoPath, { issueId: issueRef.number, issueTitle: currentIssueData.data.title, owner: issueRef.repoOwner, repoName: issueRef.repoName }, {
     baseBranch: issueRef.baseBranch || null, octokit, modelName,
     // Hooks and validation come from the policy commit, so the agent starts from that same commit.
     startRevision: context.repositoryWorkflow ? { branch: context.repositoryWorkflow.baseBranch, revision: context.repositoryWorkflow.revision } : null,
     // A replacement attempt continues the work branch its predecessor pushed.
     ...(issueRef.replacementBranch ? { reuseBranch: issueRef.replacementBranch } : {}),
-  });
+  }, authority);
   // Pin the task's starting commit before the agent or post-processing can
   // commit and push. The work branch's upstream moves with each push.
-  const fileChangesBase = (await simpleGit(worktreeInfo.worktreePath).revparse(['HEAD'])).trim();
-  await materializeSubmissionAttachments(issueRef, worktreeInfo.worktreePath);
+  const fileChangesBase = (await withStagedIssueAuthority(authority, () => simpleGit(worktreeInfo.worktreePath).revparse(['HEAD']))).trim();
+  await withStagedIssueAuthority(authority, () => materializeSubmissionAttachments(issueRef, worktreeInfo.worktreePath));
   await job.updateProgress(75);
 
   // Construct the task dashboard URL
-  const frontendUrl = process.env.FRONTEND_URL || 'http://localhost:5173';
-  const taskUrl = `${frontendUrl}/tasks/${encodeURIComponent(taskId)}`;
+  const taskUrl = issueTaskPageUrl(taskId);
+  const heading = withGithubTaskBadge(`🤖 AI processing has started for this issue using **${agentAlias}** agent with **${modelName}** model.`, taskUrl);
   const attemptLine = issueRef.replacesTaskId
-    ? `- Attempt: ${issueRef.attemptNumber ?? 2} (replaces [${issueRef.replacesTaskId}](${frontendUrl}/tasks/${encodeURIComponent(issueRef.replacesTaskId)}))\n`
+    ? `- Attempt: ${issueRef.attemptNumber ?? 2} (replaces [${issueRef.replacesTaskId}](${issueTaskPageUrl(issueRef.replacesTaskId)}))\n`
     : '';
 
   // A retry of the same task (a rate-limit requeue) updates its start notice
   // instead of announcing a new run; another task, a new run, posts its own.
   await publishRepeatedNotice(octokit, { owner: issueRef.repoOwner, repo: issueRef.repoName, issueNumber: issueRef.number }, {
     kind: 'started', scope: taskId, fingerprint: 'started',
-    body: `🤖 AI processing has started for this issue using **${agentAlias}** agent with **${modelName}** model.\n\nI'll analyze the problem and work on a solution. This may take a few minutes.\n\n**Processing Details:**\n- Agent: \`${agentAlias}\`\n- Model: \`${modelName}\`\n- Branch: \`${worktreeInfo.branchName}\`\n- Base Branch: \`${issueRef.baseBranch || repoValidation.repoData?.defaultBranch || 'main'}\`\n- Worktree: \`${worktreeInfo.worktreePath.split('/').pop()}\`\n${attemptLine}\n🔍 [Track Task Execution](${taskUrl})`,
+    body: `${heading}\n\nI'll analyze the problem and work on a solution. This may take a few minutes.\n\n**Processing Details:**\n- Agent: \`${agentAlias}\`\n- Model: \`${modelName}\`\n- Branch: \`${worktreeInfo.branchName}\`\n- Base Branch: \`${issueRef.baseBranch || repoValidation.repoData?.defaultBranch || 'main'}\`\n- Worktree: \`${worktreeInfo.worktreePath.split('/').pop()}\`\n${attemptLine}`,
   }, { log: correlatedLogger });
 
   // A fresh issue branch is local until post-processing pushes a commit.
@@ -102,7 +106,7 @@ export async function executeWorktreeOperations(params: ExecuteWorktreeParams): 
   // Resolve once so the prompt and preview publication share the run's workflow restrictions.
   const visualPreviewSettings = refineWorkflowPreviews(await loadRepositoryVisualPreviewSettings(`${issueRef.repoOwner}/${issueRef.repoName}`), context.repositoryWorkflow);
   const execution = { octokit, worktreeInfo, fileChangesBase, issueRef, githubToken, currentIssueData, visualPreviewSettings };
-  const { result: claudeResult, drain, issueUpdateCount, reconcile } = await executeIssueTurns(execution, context, job.timestamp);
+  const { result: claudeResult, drain, issueUpdateCount, reconcile } = await withStagedIssueAuthority(authority, () => executeIssueTurns(execution, context, job.timestamp));
 
   // Check for cancellation after agent execution and before post-processing
   const currentState = await stateManager.getTaskState(taskId);
@@ -114,10 +118,15 @@ export async function executeWorktreeOperations(params: ExecuteWorktreeParams): 
   // Retain the final drain before a PR can be opened, so updates arriving after
   // the last checkpoint stay owed to that PR even if recording the drain later
   // fails. If this cannot be retained, no PR is opened that could lose them.
-  await retainIssueUpdateDrain(redisClient, issueRef, drain);
+  await retainIssueUpdateDrain(redisClient, issueRef, { ...drain, publicationTaskId: taskId });
   // A failed create can still be recovered by final validation. Both phases
   // must use the same checkpoint and hand it off before publishing the done label.
   const finishIssueUpdates = async (pr: number | undefined) => {
+    if (pr) {
+      try {
+        await promoteIssueUpdatePublication(redisClient, issueRef, drain.branch, { taskId, pr });
+      } catch (error) { throw new IssuePublicationRetryRequired(error); }
+    }
     // One last checkpoint for arrivals during commit, push or PR creation.
     if (pr && reconcile) {
       await pollIssueUpdates(issueRef, { ...drain.polling, since: drain.since }, {
@@ -125,23 +134,24 @@ export async function executeWorktreeOperations(params: ExecuteWorktreeParams): 
         report: reason => correlatedLogger.warn({ pr, reason }, 'Issue polling incomplete at publication'),
       }).catch(() => correlatedLogger.warn({ pr }, 'Could not poll at publication; retrying on the PR polling pass'));
     }
-    await routeRemainingIssueUpdates(issueRef, { ...drain, pr }, correlatedLogger);
+    await routeRemainingIssueUpdates(issueRef, { ...drain, pr, publicationTaskId: taskId }, correlatedLogger);
   };
-  const postProcessResult = await performPostProcessing({ octokit, issueRef, worktreeInfo, currentIssueData, claudeResult, modelName, repoValidation, repoUrl, githubToken, PR_LABEL, AI_PROCESSING_TAG, AI_DONE_TAG, jobId: context.jobId, correlatedLogger, taskId, stateManager, visualPreviewSettings,
-    issueUpdateCount, finishIssueUpdates, onBranchPushed: rememberPublishedBranch, reportsBlockers: workflowReportsBlockers(context.repositoryWorkflow), diffBase: fileChangesBase, review: context.repositoryWorkflow?.config.review });
+  const postProcessResult = await withStagedIssueAuthority(authority, () => performPostProcessing({ retainReservedWorktree: !!authority, octokit, issueRef, worktreeInfo, currentIssueData, claudeResult, modelName, repoValidation, repoUrl, githubToken, PR_LABEL, AI_PROCESSING_TAG, AI_DONE_TAG, jobId: context.jobId, correlatedLogger, taskId, stateManager, visualPreviewSettings,
+    issueUpdateCount, finishIssueUpdates, onBranchPushed: rememberPublishedBranch,
+    retainIssuePublication: saved => job.updateData({ ...job.data, issuePublication: saved }), reportsBlockers: workflowReportsBlockers(context.repositoryWorkflow), diffBase: fileChangesBase, review: context.repositoryWorkflow?.config.review }));
   const commitResult = postProcessResult.commitResult;
   const postProcessingResult = postProcessResult.postProcessingResult;
 
   // Update file changes after post-processing to capture final state
   try {
-    await updateFileChangesFromWorktree(taskId, worktreeInfo.worktreePath, fileChangesBase);
+    await withStagedIssueAuthority(authority, () => updateFileChangesFromWorktree(taskId, worktreeInfo.worktreePath, fileChangesBase));
   } catch (fileChangesError) {
     correlatedLogger.warn({ error: (fileChangesError as Error).message }, 'Failed to update file changes after post-processing');
   }
 
   await job.updateProgress(95);
 
-  return { worktreeInfo, claudeResult, postProcessingResult, commitResult, finishIssueUpdates };
+  return { worktreeInfo, claudeResult, postProcessingResult, commitResult, finishIssueUpdates, issuePublication: postProcessResult.issuePublication };
 }
 
 async function executeIssueTurns(execution: Omit<ExecutionParams, 'issueComments' | 'issueUpdatePrompt'>, context: JobContext, timestamp: number) {

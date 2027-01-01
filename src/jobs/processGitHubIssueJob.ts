@@ -1,3 +1,4 @@
+import { usageLimitRetry } from '@propr/core/usage-limits';
 import { formatTaskTerminalReason } from '@propr/shared';
 /**
  * GitHub issue job processor - facade module that imports from issueJob/ subdirectory.
@@ -5,23 +6,25 @@ import { formatTaskTerminalReason } from '@propr/shared';
  */
 
 import { Job } from 'bullmq';
-import { preClaimScope, skipLateClaim, startIssueProcessing } from './issueJob/lateClaim.js';
+import { preClaimScope, skipLateClaim, startIssueProcessing, restoreIssueRateLimitLabels } from './issueJob/lateClaim.js';
 import { postCancellationNotice } from './errorHandlers.js';
 import {
-  isBookkeepingCancellation, taskIntentIssueRef, isIssueClosureProtected, withdrawnIntentReason, updateWithdrawnIssueLabels, excludeWithdrawnIssue, retainClosureCleanup, releaseWithdrawalCleanup, db, associateSubmissionTask, findIssueSubmission, logger, TaskStates, ensureRepoCloned, getRepoUrl, safeAddLabel, safeRemoveLabel, ensureGitRepository,
-  UsageLimitError, resolveAgentTerminationReason, validateRepositoryInfo, addModelSpecificDelay, withRetry, retryConfigs, updatePlanIssueTaskId, runWithAgentAdmissionParent, parentScopeFromIssueBody
+  isBookkeepingCancellation, taskIntentIssueRef, isIssueClosureProtected, withdrawnIntentReason, updateWithdrawnIssueLabels, excludeWithdrawnIssue, retainClosureCleanup, releaseWithdrawalCleanup, db, associateSubmissionTask, findIssueSubmission, logger, TaskStates, ensureRepoCloned, getRepoUrl, ensureGitRepository,
+  resolveAgentTerminationReason, validateRepositoryInfo, addModelSpecificDelay, withRetry, retryConfigs, updatePlanIssueTaskId, runWithAgentAdmissionParent, parentScopeFromIssueBody
 } from '@propr/core';
-import type { TaskStateData, TaskTerminalReason, IssueJobData, JobResult, WorktreeInfo, ClaudeCodeResponse, CommitResult, RepoValidationResult, RunCostGuard } from '@propr/core';
+import type { TaskStateData, TaskTerminalReason, IssueJobData, JobResult, WorktreeInfo, ClaudeCodeResponse, CommitResult, RepoValidationResult, RunCostGuard, IssuePublicationCheckpoint } from '@propr/core';
 import { issueRunCostCapDeps, issueRunCostCapTarget, withRunCostCap, type CommentOctokit } from './runCostCap.js';
 import { handleDispatch } from './issueJobDispatcher.js';
 import { handleUsageLimitError, handleGenericError, updateTaskTitleInStorage, buildFinalResult } from './issueJobHelpers.js';
 import type { PostProcessingResult } from './issueJobHelpers.js';
 import { performFinalValidation } from './issueJobPostProcessing.js';
+import { finishPublicationDeferral } from './issuePublicationTransition.js';
 import {
   initializeJobContext, getAuthenticatedClient, checkLabelConditions,
   executeWorktreeOperations, markTaskComplete
 } from './issueJob/index.js';
 import type { FinishIssueUpdates, IssueExecutionLifecycle } from './issueJob/types.js';
+import { withStagedIssueAuthority } from './issueJob/worktreeAuthority.js';
 import type { GitHubToken, CurrentIssueData, JobContext } from './issueJob/index.js';
 
 import {
@@ -33,6 +36,9 @@ import { admitAgentCapacity, checkJobAgentCapacity, isAgentCapacityRefusal, pers
 import { isAgentExecutionFailure } from './providerReplacement.js';
 import { recordReplayableIssueTask } from '../taskReplacement/store.js';
 import { admitNoChangeRequest, noChangeRequestId, ownsAdmittedIssueRequest, readNoChangeCompletions } from './noChangeCompletionObligation.js';
+
+const isQueueDeferral = (error: unknown) => error instanceof RepositoryWorkflowCapacityError
+  || isAgentCapacityRefusal(error) || (error as Error)?.name === 'DelayedError';
 
 const TERMINAL_TASK_STATES = new Set<string>([TaskStates.COMPLETED, TaskStates.FAILED, TaskStates.CANCELLED]);
 
@@ -204,6 +210,11 @@ async function processAdmittedIssueJob(job: Job<IssueJobData>, lifecycle?: Issue
     context.lifecycle = lifecycle;
   }
   const { issueRef, correlatedLogger, stateManager, taskId, AI_PROCESSING_TAG } = context;
+  if (job.data.issuePublication) {
+    const { resumeIssuePublication } = await import('./issuePublication.js');
+    return resumeIssuePublication(job, context, job.data.issuePublication, checkIssueCancellation)
+      .finally(() => cleanupUserStoppedIssue(context));
+  }
 
   const prepared = await prepareIssueJob(job, context);
   if ('cancelled' in prepared) {
@@ -265,8 +276,9 @@ async function handleIssueProcessingError(error: unknown, progress: {
     }
     return { status: 'cancelled', reason: latest.terminalReason };
   }
-  if (error instanceof UsageLimitError) {
-    await handleUsageLimitError(error, job, issueRef, {
+  const retry = usageLimitRetry(error);
+  if (retry) {
+    await handleUsageLimitError(retry, job, issueRef, {
       octokit, correlatedLogger, stateManager, taskId,
       AI_PROCESSING_TAG: context.processingLabelPending ? undefined : AI_PROCESSING_TAG, AI_WAITING_TAG, waitForRateLimit: context.lifecycle?.waitForRateLimit
     });
@@ -297,7 +309,7 @@ async function processIssueWithAdmission(
   /** The policy is a snapshot from an earlier attempt, not read from the base branch by this one. */
   reusedWorkflowSnapshot: boolean,
 ): Promise<JobResult> {
-  const { jobId, issueRef, correlationId, correlatedLogger, stateManager, taskId, AI_PROCESSING_TAG, AI_DONE_TAG, AI_WAITING_TAG, AI_PRIMARY_TAG } = context;
+  const { jobId, issueRef, correlationId, correlatedLogger, stateManager, taskId, AI_PROCESSING_TAG, AI_DONE_TAG, AI_PRIMARY_TAG } = context;
   // A withdrawn or skipped issue ends before admission, so it never holds
   // repository capacity; deferred attempts repeat these checks on re-entry.
   let currentIssueData: CurrentIssueData;
@@ -344,12 +356,13 @@ async function processIssueWithAdmission(
   // does any user-visible work. The chosen member is kept on the job until it runs.
   let agentCapacity: Awaited<ReturnType<typeof checkJobAgentCapacity>>;
   try {
-    agentCapacity = await checkJobAgentCapacity(job, [{ agentAlias: context.agentAlias, model: context.modelName }]);
+        agentCapacity = await checkJobAgentCapacity(job, [{ agentAlias: context.agentAlias, model: context.modelName }], { taskId });
     await admitAgentCapacity(job, { keepSelections: true });
   } catch (error) {
     if (isAgentCapacityRefusal(error)) throw error;
     return handleIssueProcessingError(error, { job, context, octokit, claudeResult: null });
   }
+  const worktreeAuthority = context.lifecycle?.worktreeAuthority;
   return runWithJobAgentCapacity(agentCapacity, () => withRepositoryWorkflowAdmission({
     workflow: context.repositoryWorkflow, repoOwner: issueRef.repoOwner, repoName: issueRef.repoName,
     redisClient, taskId, stateManager, correlatedLogger, job,
@@ -361,23 +374,7 @@ async function processIssueWithAdmission(
       // The pinned synthetic member now runs; a later ordinary retry selects afresh.
       await job.updateData({ ...job.data, repositoryWorkflowDeferred: false, ...CLEARED_REPOSITORY_WORKFLOW_DEFERRAL, agentCapacitySelections: undefined });
     }
-    // Handle retry from rate limit - swap AI-waiting back to AI-processing
-    if (job.data.isRetryFromRateLimit) {
-      correlatedLogger.info({ jobId, issueNumber: issueRef.number }, 'Resuming from rate limit retry - swapping labels');
-      try {
-        await safeRemoveLabel(
-          { octokit, owner: issueRef.repoOwner, repo: issueRef.repoName, issueNumber: issueRef.number, logger: correlatedLogger },
-          AI_WAITING_TAG
-        );
-        await safeAddLabel(
-          { octokit, owner: issueRef.repoOwner, repo: issueRef.repoName, issueNumber: issueRef.number, logger: correlatedLogger },
-          AI_PROCESSING_TAG
-        );
-        currentLabels = [...currentLabels.filter(label => label !== AI_WAITING_TAG), AI_PROCESSING_TAG];
-      } catch (labelError) {
-        correlatedLogger.warn({ error: (labelError as Error).message }, 'Failed to swap labels on rate limit retry');
-      }
-    }
+    currentLabels = await restoreIssueRateLimitLabels(context, currentLabels, octokit, job.data.isRetryFromRateLimit);
 
     let localRepoPath: string | undefined;
     let worktreeInfo: WorktreeInfo | undefined;
@@ -385,6 +382,7 @@ async function processIssueWithAdmission(
     let postProcessingResult: PostProcessingResult | null = null;
     let commitResult: CommitResult | null = null;
     let finishIssueUpdates: FinishIssueUpdates | undefined;
+    let issuePublication: IssuePublicationCheckpoint | undefined;
 
     try {
       // The snapshot that requested admission can be many deferrals old. Run hooks,
@@ -412,8 +410,8 @@ async function processIssueWithAdmission(
       const repoUrl = getRepoUrl(issueRef);
 
       try {
-        await ensureGitRepository(correlatedLogger);
-        localRepoPath = await ensureRepoCloned({ repoUrl, owner: issueRef.repoOwner, repoName: issueRef.repoName, authToken: githubToken.token });
+        await withStagedIssueAuthority(worktreeAuthority, () => ensureGitRepository(correlatedLogger));
+        localRepoPath = await withStagedIssueAuthority(worktreeAuthority, () => ensureRepoCloned({ repoUrl, owner: issueRef.repoOwner, repoName: issueRef.repoName, authToken: githubToken.token }));
         await job.updateProgress(50);
 
         const worktreeResult = await executeWorktreeOperations({
@@ -424,12 +422,14 @@ async function processIssueWithAdmission(
         postProcessingResult = worktreeResult.postProcessingResult;
         commitResult = worktreeResult.commitResult;
         finishIssueUpdates = worktreeResult.finishIssueUpdates;
+        issuePublication = worktreeResult.issuePublication;
 
       } finally {
         // A pull request found or recreated here decides the run's outcome.
-        postProcessingResult = await performFinalValidation({ finishIssueUpdates, claudeResult: claudeResult || undefined, worktreeInfo, issueRef, octokit, postProcessingResult, commitResult, repoValidation, AI_PROCESSING_TAG, AI_DONE_TAG, localRepoPath: localRepoPath || '', jobId, correlationId, correlatedLogger, taskId, stateManager, currentIssueData, PR_LABEL: context.PR_LABEL, modelName: context.modelName }) ?? postProcessingResult;
+        if (!issuePublication) postProcessingResult = await withStagedIssueAuthority(worktreeAuthority, () => performFinalValidation({ retainReservedWorktree: !!worktreeAuthority, finishIssueUpdates, claudeResult: claudeResult || undefined, worktreeInfo, issueRef, octokit, postProcessingResult, commitResult, repoValidation, AI_PROCESSING_TAG, AI_DONE_TAG, localRepoPath: localRepoPath || '', jobId, correlationId, correlatedLogger, taskId, stateManager, currentIssueData, PR_LABEL: context.PR_LABEL, modelName: context.modelName })) ?? postProcessingResult;
       }
 
+      if (issuePublication) return finishPublicationDeferral({ job, context, issuePublication, worktreeInfo, localRepoPath, claudeResult });
       await job.updateProgress(100);
       await markTaskComplete({
         dispatchManaged: !!context.lifecycle,
@@ -446,7 +446,7 @@ async function processIssueWithAdmission(
       return buildFinalResult(issueRef, localRepoPath || '', { worktreeInfo, claudeResult, postProcessingResult, commitResult });
 
     } catch (error) {
-      if (error instanceof RepositoryWorkflowCapacityError || isAgentCapacityRefusal(error)) throw error;
+      if (isQueueDeferral(error)) throw error;
       return handleIssueProcessingError(error, { job, context, octokit, claudeResult, worktreeInfo });
     }
   })));

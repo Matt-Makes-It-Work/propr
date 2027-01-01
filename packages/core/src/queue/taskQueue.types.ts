@@ -1,3 +1,4 @@
+import type { ManualDotMergeRoute } from '../config/manualDotMergeRoute.js';
 // Task queue type definitions
 import type { Job } from 'bullmq';
 import type { IssueDispatchEnvelope } from './issueDispatchDelivery.js';
@@ -40,10 +41,34 @@ export interface AgentCapacityDeferralData {
      * Synthetic members chosen by the capacity pre-check, reused after a deferral
      * so the job does not select (or advance the round-robin cursor) twice.
      */
-    agentCapacitySelections?: Array<{ requestedAlias: string; requestedModel?: string; directAlias: string; memberId?: string }>;
+    agentCapacitySelections?: Array<{ requestedAlias: string; requestedModel?: string; directAlias: string; memberId?: string; accountScope?: string }>;
+}
+
+/** Worker-owned checkpoint for a finished implementation whose remote branch is already pushed. */
+export interface IssuePublicationCheckpoint {
+    taskId: string;
+    repository: string;
+    issueNumber: number;
+    triggeringLabel: string;
+    prLabel: string;
+    branch: string;
+    baseBranch: string;
+    defaultBranch?: string;
+    commit: { commitHash: string; commitMessage: string };
+    outcome: { success: boolean; summary: string | null; terminationReason?: import('../agents/types.js').AgentTerminationReason };
+    request: { title: string; body: string; marker: string };
+    retryAt: number;
+    /** A GitHub-confirmed PR; once bound, never create a second PR. */
+    pullRequestNumber?: number;
+    /** Consecutive bound-receipt verification failures, persisted across workers. */
+    boundVerificationFailures?: number;
+    /** New unbound checkpoints are fenced before the first POST; a retry then permits lookup only. */
+    unboundCreateRecovery?: 'initial_unbound' | 'retry_once' | 'lookup_only';
 }
 
 export interface IssueJobData extends RepositoryWorkflowDeferralData, AgentCapacityDeferralData {
+    /** Resume publication only; never invoke an agent for this job. */
+    issuePublication?: IssuePublicationCheckpoint;
     /** Same task waiting for repository capacity, rather than a failed execution retry. */
     repositoryWorkflowDeferred?: boolean;
     /** Stable GitHub user ID when a verified triggering recipient is known. */
@@ -187,10 +212,12 @@ export interface CommentJobData extends RepositoryWorkflowDeferralData, AgentCap
     subtitle?: string;
     systemAction?: SystemAction;
     autoResolveContext?: AutoResolveContext;
+    /** Exact verified open PR head for a capture-only processPullRequestPreview job. */
+    previewHeadSha?: string;
     /** Structured slash-command metadata (e.g. /review, /fix) */
     commandMeta?: CommandMeta;
     /** Flattened command mode for queue serialization; defaults to 'default' when absent */
-    commandMode?: 'default' | 'review' | 'fix' | 'validate' | 'switch' | 'use' | 'ultrafix';
+    commandMode?: 'default' | 'review' | 'fix' | 'validate' | 'switch' | 'use' | 'ultrafix' | 'preview';
     /** Explicit model selections from /review or /use commands */
     requestedModels?: string[];
     /** Model chosen by /use or /switch for this run; it beats the pull request's model label. */
@@ -206,6 +233,8 @@ export interface CommentJobData extends RepositoryWorkflowDeferralData, AgentCap
     commandCommentId?: number;
     /** Creation time of the GitHub comment that established the queued command context. */
     commandCommentCreatedAt?: string;
+    /** Exact accepted GitHub revision timestamp, required for capture-only preview work. */
+    commandCommentUpdatedAt?: string;
     /** GitHub resource type of the comment that established the queued command context. */
     commandCommentType?: 'review' | 'issue';
     /** Ultrafix-specific settings when commandMode is 'ultrafix' */
@@ -235,6 +264,10 @@ export interface CommentJobData extends RepositoryWorkflowDeferralData, AgentCap
 }
 
 export interface UnprocessedComment {
+    /** Scoped external prose requires a processing label at execution, including after handoff or batching. */
+    requiresProcessingLabel?: true;
+    /** Trusted per-comment provenance. Explicit API submissions can quote or reproduce a CI report. */
+    ciRequestOrigin?: 'automatic' | 'explicit_api';
     /** Original body retaining the signed resource proof before trigger keywords are stripped. */
     agentAdmissionParentProof?: string;
     /** Verified parent hint; the selected comment body is validated again before admission. */
@@ -248,7 +281,7 @@ export interface UnprocessedComment {
     type: 'review' | 'issue';
     hasCodeContext?: boolean;
     commandMeta?: CommandMeta;
-    commandMode?: 'default' | 'review' | 'fix' | 'validate' | 'switch' | 'use' | 'ultrafix';
+    commandMode?: 'default' | 'review' | 'fix' | 'validate' | 'switch' | 'use' | 'ultrafix' | 'preview';
     /** Explicit model selections from /review or /use commands */
     requestedModels?: string[];
     commandInstructions?: string;
@@ -333,6 +366,8 @@ export interface MergeConflictJobData extends AgentCapacityDeferralData {
     triggerSource: 'pull_request' | 'push' | 'auto_merge' | 'comment' | 'sweep';
     /** The `/merge` comment that requested this run, so its task can be traced back to it. */
     commandCommentId?: number;
+    /** Exact Dot account selected by a manual /merge on the labeled pull request. */
+    manualDotRoute?: ManualDotMergeRoute;
     correlationId: string;
     systemGenerated: true;    // Distinguishes from user-authored follow-up comments
 }

@@ -1,9 +1,9 @@
 import {
-  PLUGIN_CONNECTION_URL, PLUGIN_REPOSITORY_PATTERN, PluginDeliveryError, PluginSdkError, parsePluginRetryAfter,
+  PLUGIN_CONNECTION_URL, PLUGIN_REPOSITORY_PATTERN, PLUGIN_WEBHOOK_DESTINATION_ID, PluginDeliveryError, PluginSdkError, chatRepositoryMapping, isInstanceEventStream, managedChatRuntime, parsePluginRetryAfter,
   type PluginContext, type PluginEventInput, type PluginJsonValue, type PluginSettingValues,
 } from '@propr/shared';
 import { eventName } from './eventSelection.js';
-import { NOTIFICATION_SETTINGS, buildNotification, type Notification } from './notifications.js';
+import { buildNotification, type Notification } from './notifications.js';
 
 /**
  * Destination resolution and delivery shared by the chat notification
@@ -35,26 +35,30 @@ export interface ChatService {
   retryAfterFromBody?(body: string): number | null;
 }
 
-export type Destination = { connection: string; label: string };
-export type DestinationResolution = { destination: Destination } | { muted: true } | { problem: string };
+export type Destination = { connection: string; label: string; startSeq?: number };
+export type DestinationResolution = { destination: Destination } | { muted: true } | { unavailable: true } | { problem: string };
 
 /**
  * The destination of `repository`: its entry in `repositoryDestinations`
  * (keys compared without letter case; the value a connection name or `none`),
- * otherwise the default destination.
+ * otherwise the default destination. Instance-level events (the reserved
+ * `_instance/runners` stream of runner events) always go to the default
+ * destination: they belong to no repository.
  */
 export function resolveDestination(service: Pick<ChatService, 'destinations'>, settings: PluginSettingValues, repository: string): DestinationResolution {
-  const map = settings[NOTIFICATION_SETTINGS.repositoryDestinations];
-  const name = repository.toLowerCase();
-  const entry = map && typeof map === 'object' && !Array.isArray(map)
-    ? Object.entries(map).find(([key]) => key.toLowerCase() === name)?.[1]
-    : undefined;
+  if (isInstanceEventStream(repository)) return { destination: service.destinations[0] };
+  const entry = chatRepositoryMapping(settings, repository);
   const fallback = service.destinations[0];
-  if (entry === undefined || entry.trim() === '') return { destination: fallback };
-  const value = entry.trim().toLowerCase();
+  if (entry === undefined || (typeof entry === 'string' && entry.trim() === '')) return { destination: fallback };
+  const value = typeof entry === 'string' ? entry.trim().toLowerCase() : '';
   if (value === MUTED_DESTINATION) return { muted: true };
   const destination = service.destinations.find(d => d.connection === value);
   if (destination) return { destination };
+  if (PLUGIN_WEBHOOK_DESTINATION_ID.test(value)) {
+    const managed = managedChatRuntime(settings).find(row => row.id === value);
+    if (managed) return { destination: { connection: managed.id, label: 'the selected webhook', startSeq: managed.startSeq } };
+    return { unavailable: true };
+  }
   const choices = [...service.destinations.map(d => d.connection), MUTED_DESTINATION].join(', ');
   // The setting value is the administrator's text: only a coded value is repeated.
   const shown = /^[a-z0-9_-]{1,48}$/.test(value) ? ` ${value},` : '';
@@ -68,6 +72,12 @@ const transientStatus = (status: number) => status === 408 || status === 425 || 
 
 export interface ChatDeliveryResult { [key: string]: PluginJsonValue; event: string; kind: string | null; destination: string | null; skipped: string | null }
 
+/** No transport was attempted. Keep the Activity explanation and the machine-readable result in sync across delivery modes. */
+export function filteredChatNotification(ctx: PluginContext, event: string, kind: string | null, skipped: 'not_selected' | 'muted'): ChatDeliveryResult {
+  ctx.log.info(skipped === 'muted' ? 'No message sent on this attempt: this repository is muted.' : 'No message sent on this attempt: this notification was not selected.');
+  return { event, kind, destination: null, skipped };
+}
+
 /**
  * Post one subscribed event to its destination, or nothing when the `events`
  * setting does not select it or its repository is muted. A rate limit or a
@@ -76,24 +86,36 @@ export interface ChatDeliveryResult { [key: string]: PluginJsonValue; event: str
  * webhook URL, or a bad destination map marks the delivery failed with a
  * readable message.
  */
-export async function deliverChatNotification(service: ChatService, input: PluginEventInput, ctx: PluginContext): Promise<ChatDeliveryResult> {
+export async function deliverChatNotification(service: ChatService, input: PluginEventInput, ctx: PluginContext, onSent?: (response: import('@propr/shared').PluginHttpResponse) => Promise<void>): Promise<ChatDeliveryResult> {
   const { event } = input;
   const name = eventName(event);
   const notification = buildNotification(event, ctx.settings);
-  if (!notification) return { event: name, kind: null, destination: null, skipped: 'not_selected' };
+  if (!notification) return filteredChatNotification(ctx, name, null, 'not_selected');
   const resolution = resolveDestination(service, ctx.settings, event.repository);
-  if ('muted' in resolution) return { event: name, kind: notification.kind, destination: null, skipped: 'muted' };
+  if ('muted' in resolution) return filteredChatNotification(ctx, name, notification.kind, 'muted');
+  if ('unavailable' in resolution) {
+    ctx.log.info('Skipped: the named webhook for this repository is unavailable. Select another destination or mute this repository');
+    return { event: name, kind: notification.kind, destination: null, skipped: 'destination_unavailable' };
+  }
   if ('problem' in resolution) throw new PluginDeliveryError(`${resolution.problem}. Fix the plugin's settings`, { permanent: true });
   const { destination } = resolution;
+  if (destination.startSeq !== undefined && event.seq <= destination.startSeq) {
+    return { event: name, kind: notification.kind, destination: destination.connection, skipped: 'destination_added_later' };
+  }
   const body = JSON.stringify(service.render(notification));
 
+  let completedResponse: import('@propr/shared').PluginHttpResponse | undefined;
   let status: number; let retryAfter: string | undefined; let text = '';
   try {
     const response = await ctx.http(destination.connection)(PLUGIN_CONNECTION_URL, { method: 'POST', body, headers: { 'content-type': 'application/json' } });
+    if (response.ok) completedResponse = response;
     status = response.status; retryAfter = response.headers['retry-after'];
     if (!response.ok) text = (await response.text()).slice(0, 2_000);
   } catch (error) {
     const sdk = error instanceof PluginSdkError ? error : null;
+    if (destination.startSeq !== undefined && sdk?.code === 'not_found') {
+      return { event: name, kind: notification.kind, destination: destination.connection, skipped: 'destination_changed' };
+    }
     if (sdk?.code === 'connection_unavailable') {
       throw new PluginDeliveryError(`The ${service.name} webhook URL of ${destination.label} is not set. Set it under Connections`, { permanent: true });
     }
@@ -103,6 +125,7 @@ export async function deliverChatNotification(service: ChatService, input: Plugi
     throw new PluginDeliveryError(`${service.name} could not be reached for ${destination.label}: ${sdk ? sdk.message : 'the request failed'}`);
   }
   if (status >= 200 && status < 300) {
+    if (completedResponse && onSent) await onSent(completedResponse);
     ctx.log.info(`Posted ${notification.kind} to ${destination.label}`, { destination: destination.connection, status });
     return { event: name, kind: notification.kind, destination: destination.connection, skipped: null };
   }

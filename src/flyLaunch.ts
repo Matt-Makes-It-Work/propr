@@ -20,6 +20,8 @@
  *
  * Only names are logged, never secret values. The setup code is the one
  * value printed on purpose: reading it from the logs proves Fly access.
+ * On Hosted Lite, PROPR_FLY_SETUP_CODE_SHA256 replaces the printed code
+ * (flyLaunch/setupAccess.ts).
  */
 import { existsSync } from 'node:fs';
 import { FLY_LAUNCH_ENV } from '@propr/shared';
@@ -27,8 +29,8 @@ import { createFlySetupSession, type FlySetupSession } from '../packages/api/fly
 import { ensureBootSecrets, flyLaunchEnablesMcp } from './flyLaunch/bootSecrets.js';
 import { applyLaunchEnv, launchPublicUrl, readLaunchConfig, setupRequired, writeLaunchConfig } from './flyLaunch/launchConfig.js';
 import { createLaunchStore, launchStoreDir } from './flyLaunch/launchStore.js';
-import { createSetupAccess } from './flyLaunch/setupAccess.js';
-import { announceSetupCode, reportClaims } from './flyLaunch/setupCodeAnnouncer.js';
+import { createSetupAccess, issuedSetupCodeDigest } from './flyLaunch/setupAccess.js';
+import { announceIssuedSetupCode, announceSetupCode, reportClaims } from './flyLaunch/setupCodeAnnouncer.js';
 import { runSetupWizard } from './flyLaunch/setupWizard.js';
 
 const log = (message: string): void => console.log(message);
@@ -44,14 +46,23 @@ export async function prepareFlyLaunch(env: NodeJS.ProcessEnv = process.env, das
     let config = readLaunchConfig(store);
     if (setupRequired(config, startEnv)) {
         const publicUrl = launchPublicUrl(env);
-        const access = createSetupAccess(store);
-        // Reprinted every minute until claimed, so it stays near the end of Fly's Live Logs.
-        const announcer = announceSetupCode({ access, publicUrl, log });
+        // Hosted Lite: ProPR hosting issued the code and shows it only to the owner.
+        const issuedCodeSha256 = issuedSetupCodeDigest(env);
+        const access = createSetupAccess(store, { issuedCodeSha256 });
+        // Otherwise reprinted every minute until claimed, so it stays near the end of Fly's Live Logs.
+        const announcer = issuedCodeSha256
+            ? announceIssuedSetupCode({ access, publicUrl, log })
+            : announceSetupCode({ access, publicUrl, log });
         try {
             config = await runSetupWizard({
                 // A claim stops the reprints at once and is reported a single time.
                 store, access: reportClaims(access, announcer), publicUrl, dashboardSession,
+                ...(issuedCodeSha256 ? { issuedSetupCode: true } : {}),
                 controlPlaneApp: env.FLY_APP_NAME?.trim(),
+                hostedGates: { proof: env.PROPR_FLY_CONNECT_ORIGIN_PROOF, enroll: env.PROPR_FLY_CONNECT_ENROLLMENT,
+                    signIn: env.PROPR_FLY_CONNECT_SIGN_IN, connectUrl: env.PROPR_CONNECT_URL, installation: env.GH_INSTALLATION_ID,
+                    apiUrl: env.API_PUBLIC_URL, frontendUrl: env.FRONTEND_URL, callbackUrl: env.GH_OAUTH_CALLBACK_URL, cookieDomain: env.COOKIE_DOMAIN,
+                    authMode: env.GH_AUTH_MODE, browserMode: env.PROPR_WEB_AUTH_MODE, registration: env.PROPR_FLY_CONNECT_REGISTRATION },
                 // As the control plane will see them: a Fly secret wins over the derived PROPR_INSTANCE_ID.
                 ...(env.PROPR_INSTANCE_ID?.trim() ? { instanceId: env.PROPR_INSTANCE_ID.trim() } : {}),
                 ...(env.DATA_DIR?.trim() ? { dataDir: env.DATA_DIR.trim() } : {}),
@@ -68,7 +79,7 @@ export async function prepareFlyLaunch(env: NodeJS.ProcessEnv = process.env, das
     }
     const applied = applyLaunchEnv(env, store, config, { mcp, keyExists: existsSync });
     // A Fly secret can replace the installation or relay the wizard verified.
-    if (['GH_INSTALLATION_ID', 'PROPR_GH_RELAY_TOKEN', 'PROPR_GH_RELAY_URL', 'GH_AUTH_MODE', 'PROPR_WEB_AUTH_MODE']
+    if (['GH_INSTALLATION_ID', 'PROPR_GH_RELAY_TOKEN', 'PROPR_GH_RELAY_URL', 'GH_AUTH_MODE', 'PROPR_WEB_AUTH_MODE', 'PROPR_FLY_CONNECT_REGISTRATION']
         .some(key => applied.overridden.includes(key) && env[key] !== config.env[key])) dashboardSession?.clear();
     log(`fly-launch: setup values applied: [${applied.applied.join(', ')}]${applied.overridden.length ? `, overridden by Fly secrets: [${applied.overridden.join(', ')}]` : ''}`);
 

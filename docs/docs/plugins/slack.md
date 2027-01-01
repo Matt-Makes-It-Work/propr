@@ -28,18 +28,40 @@ delivery rules (`packages/plugins/_shared/`); only the message format differs.
    on **Incoming Webhooks**, choose **Add New Webhook to Workspace** and pick the
    channel. Copy the webhook URL: `https://hooks.slack.com/services/T…/B…/…`.
    See [Sending messages using incoming webhooks](https://docs.slack.dev/messaging/sending-messages-using-incoming-webhooks).
-2. In ProPR, open **Plugins**, choose **Slack** and install it. It asks for two
-   permissions: `events.read`, and `issues.create`, which only app mode's
-   mentions use.
+2. In ProPR, open **Plugins**, choose **Slack** and install it. It asks for `events.read`, `issues.create`, `tasks.read` and `tasks.followup`.
+   Inbound writes additionally require a verified mention and actor grants.
 3. Under **Connections**, paste the URL into **Default webhook URL**. ProPR
    accepts only `https://hooks.slack.com/services/…` (or
    `https://hooks.slack-gov.com/services/…` for GovSlack), stores it sealed and
    never shows it again.
-4. Optionally add more webhooks (one per channel) as **Webhook URL 2** to **4**
-   and map repositories to them in **Repository destinations**.
+4. Under **Connections**, choose **Add webhook URL** to add another channel's
+   webhook. Give it a name, then select that name in **Repository destinations**
+   for each repository that should use it.
 5. In **Settings**, keep or narrow **Events to post**, and set **ProPR address**
    (such as `https://propr.example.com`) so messages link to the task.
-6. **Enable** the plugin.
+6. **Enable** the plugin. For named-only delivery, deselect runner events and
+   limit the plugin to repositories mapped to saved webhooks (or choose
+   **None** to mute a repository). Runner events always use Default, and an
+   unmapped repository with no Default can produce failed deliveries.
+
+### Try one notification in a test channel
+
+<div className="propr-flow propr-flow--compact" role="img" aria-label="A disposable GitHub draft PR opens, ProPR selects the configured repository and event, and a Slack incoming webhook posts to a dedicated test channel.">
+  <div className="propr-flow__row">
+    <div className="propr-flow__node"><span className="propr-flow__title">GitHub</span><span className="propr-flow__detail">Open a draft pull request</span></div>
+    <div className="propr-flow__arrow" aria-hidden="true">→</div>
+    <div className="propr-flow__node"><span className="propr-flow__title">ProPR · Slack</span><span className="propr-flow__detail">One repository · one event</span></div>
+    <div className="propr-flow__arrow" aria-hidden="true">→</div>
+    <div className="propr-flow__node"><span className="propr-flow__title">Slack</span><span className="propr-flow__detail">Dedicated test channel</span></div>
+  </div>
+</div>
+
+1. Create a dedicated test channel and add an incoming webhook for **that channel only** using the Slack setup above. No bot token, event subscription, slash command or incoming mention integration is required for this mode.
+2. In ProPR, keep **Delivery mode** at **Incoming webhook**. Save the webhook as Default for this isolated test, or as a named destination mapped to the test repository. Limit the plugin to that repository and select only the pull-request-opened event (deselect runner events and all others).
+3. Open one harmless draft PR in the enabled test repository, with automatic agent work and PR follow-ups disabled. Check for one message with the PR link in the dedicated Slack channel, and a successful delivery in ProPR **Activity**.
+4. Close the draft without merging. Disable the plugin or remove the test destination, then revoke the temporary webhook in Slack. No credentials should appear in screenshots or in the channel.
+
+**Verified pilot:** the incoming webhook posted the PR-open notification to the intended channel. This validates outbound messaging only, not Slack app mode, bot mentions, or thread grouping.
 
 ### The webhook URL is a secret
 
@@ -49,6 +71,8 @@ It is stored as a [webhook URL connection](../features/plugins.md#webhook-url-co
 plugin's handler: ProPR substitutes it when the request is sent and removes it
 from the response, logs and error messages. A URL is accepted only on
 `hooks.slack.com` and `hooks.slack-gov.com` (GovSlack), with a path under `/services/`. Clearing the connection stops the plugin posting there.
+
+The instance limit for additional named webhook destinations is 25 by default (1–64 under **Settings → Integrations & MCP → Plugin destination limits**). It is counted separately per chat plugin. Lowering it preserves saved URLs and existing repository routes; Default and legacy URLs do not consume named slots.
 
 ## Slack app mode
 
@@ -63,8 +87,9 @@ bot token and signing secret.
    its **Webhooks** section (`https://<your ProPR>/api/plugins/<key>/hooks/events`,
    see [inbound webhooks](../features/plugins.md#inbound-webhooks)).
 2. On [api.slack.com/apps](https://api.slack.com/apps) choose **Create New App**
-   › **From a manifest**, pick the workspace and paste the manifest, with
-   `request_url` set to that URL.
+   › **From a manifest**, pick the workspace and paste the manifest below.
+   Leave **Event Subscriptions** off for now; Slack verifies the URL only
+   after ProPR has the signing secret and the plugin is enabled.
 3. **Install to Workspace**, then copy the **Bot User OAuth Token** (`xoxb-…`)
    and the **Signing Secret** (**Basic Information** › **App Credentials**).
 4. In ProPR, under **Connections**, paste them into **Bot token (app mode)**
@@ -75,6 +100,16 @@ bot token and signing secret.
 6. In **Settings**, set **Delivery mode** to `app`, map repositories to channel
    IDs in **Repository channels**, optionally set a **Default channel**, list
    who may start tasks and check the **Trigger label**. Enable the plugin.
+7. In Slack, turn on **Event Subscriptions**, set **Request URL** to the
+   ProPR events URL, and subscribe to the `app_mention` bot event.
+
+To use only mentions and not send outbound updates, clear **Events to post**.
+Save the bot token and signing secret, map a channel to one included repository,
+and grant at least one action: a start-task user/group or a status reader or
+follow-up writer for that repository. No incoming-webhook URL is needed.
+For outbound app delivery, a bot token and a channel route are enough; add the
+signing secret to receive signed mentions. Without a Default channel, deselect
+runner events and scope or mute repositories without a channel mapping.
 
 ```yaml
 _metadata:
@@ -94,10 +129,6 @@ oauth_config:
       - chat:write
       - usergroups:read
 settings:
-  event_subscriptions:
-    request_url: https://propr.example.com/api/plugins/<key>/hooks/events
-    bot_events:
-      - app_mention
   org_deploy_enabled: false
   socket_mode_enabled: false
   token_rotation_enabled: false
@@ -144,7 +175,20 @@ first message was deleted (`thread_not_found`), a new thread is started.
 **Repository destinations** keeps one meaning in app mode: `none` posts nothing
 for the repository. The message format is the same in both modes.
 
+### Follow up in the thread
+
+Use a new top-level mention to start work in a mapped channel. In its ProPR thread, no task ID is needed:
+
+- `@ProPR status` replies with the linked work’s state, not prompts or logs.
+- `@ProPR Also cover the mobile flow` adds instructions to existing work. It does **not** create a second GitHub issue.
+
+Under **Status readers per repository** and **Follow-up writers per repository**, map each repository to the Slack member IDs allowed that action, separated by commas. These grants are independent: a reader cannot request a follow-up unless also listed as a writer. Neither channel membership nor **Who may start tasks** grants either permission. Leave both blank to disable contextual actions. Review the plugin’s requested ProPR permissions when upgrading; no extra Slack OAuth scope is needed beyond app mentions and posting. Incoming-webhook delivery alone cannot receive commands.
+
+If the thread has no linked item, is stale after a channel remap, or maps to several pull requests, ProPR refuses instead of guessing. Use the intended work’s own thread or open ProPR. ProPR ignores ordinary conversation, bot messages and edits. Slash commands, service administration and CLI passthrough are not supported.
+
 ### Mentions start tasks
+
+A new channel message is a work description, so a title such as `@ProPR Deploy script fails` starts an issue. Exact help/status queries and recognizable `propr` command syntax instead receive a help reply. Complete command paths and their declared positional arguments are recognized (quoted arguments count as one). Extra free text remains a work description, including unquoted variadic arguments; prefix a message with an explicit slash command or `propr-cli` if you intend an unsupported command rather than a new issue. Neither form executes the CLI.
 
 A mention such as
 
@@ -166,6 +210,8 @@ issue in `acme/api`:
 
 The bot replies in the thread with the issue link, and the issue's pull
 request is then posted in the same thread.
+
+In a linked thread, address the bot at the start of your message. Quoting an example or mentioning the bot in passing does not invoke it. A status reply is visible to everyone who can read the thread. Follow-up instructions can appear on the linked GitHub item, potentially in a public repository; do not send Slack-only information.
 
 Nothing is created when:
 
@@ -214,8 +260,14 @@ it goes.
 | `task.failed` | A task fails, with its coded failure category, agent, model, attempts and duration. |
 | `epic_queue.blocked` | An epic queue is blocked, with the issue it is blocked at. |
 | `epic_queue.completed` | An epic queue completes. |
+| `runner.connected` | An enrolled runner connects, with the agents that use it: *Runner `gpu-box` connected (used by claude-prod, codex)*. |
+| `runner.disconnected` | An enrolled runner disconnects: *Runner `gpu-box` disconnected (used by claude-prod, codex)*. |
+| `runner.at_limit` | A runner has had no free slot, with launches waiting on it, for the alert window (5 minutes unless `PROPR_RUNNER_AT_LIMIT_ALERT_SECONDS` sets another), once per episode: *Runner `gpu-box` has been at its limit (4/4, 3 waiting) for 6m*. |
+| `runner.provision_failed` | A provider plugin could not provision a machine for a provider-backed runner: *Runner `cloud-pool`: provider plugin hetzner/cx could not provision a machine (attempt 3, giving up): …*, ending with the provider's error. |
 
-All nine are selected by default. The review threshold is the **Review
+A new installation selects all of them but `runner.connected`. An installation
+made before runner events existed keeps its saved selection: select the runner
+events in **Events to post** to receive them. The review threshold is the **Review
 threshold** setting and uses the 1–10 review scale. Leave it empty to use
 the review's own goal, or 8 for an ordinary review. A score equal to the threshold is "at or above".
 
@@ -225,27 +277,34 @@ They are built only from numbers, identifiers, coded states (such as
 `timed_out` or `goal_reached`) and links made from the repository name. They
 never contain code, diffs, logs, prompt text, agent or tool output, pull
 request or issue titles, free-text reasons (such as the Ultrafix reason or why
-an epic queue is blocked) or credentials. A test sends every event with
+an epic queue is blocked) or credentials. The one exception is a failed
+provision's error from the provider plugin, which is reduced to one line of at
+most 200 characters, with URLs cut to their scheme and host and anything that
+looks like a credential replaced with `[redacted]`. A test sends every event with
 sentinel values in each of those places and checks that none reaches a
 message, a log line or a result (`packages/plugins/test/chatNotifications.test.ts`).
 
 ### Destinations
 
-Each plugin has four webhook URL connections: **Default webhook URL**
-(`default-webhook`) and **Webhook URL 2** to **4** (`webhook-2` to `webhook-4`).
-Every event goes to the default webhook unless **Repository destinations**
-names another one for its repository:
+Unlisted repositories use **Default webhook URL**. Under **Repository
+destinations**, choose a saved webhook by name for an individual repository, or
+choose **None** to mute it. Repository names are compared without letter case.
+Existing `webhook-2`, `webhook-3` and `webhook-4` mappings still work; there is no
+need to re-enter those URLs.
 
-| Repository (`owner/repo`) | Destination |
-| --- | --- |
-| `acme/web` | `webhook-2` |
-| `acme/sandbox` | `none` |
+Named URLs are write-only. To move a repository to a different URL, add the
+new destination and update its mapping explicitly. Removing a destination
+leaves any old mapping unavailable: its events are not sent to the default
+webhook and do not count as delivery failures. A retry stays bound to its
+original named destination; it is skipped if the repository has since been
+reassigned or muted. Newly added destinations do not receive earlier events.
+To limit the plugin to some repositories altogether, use its repository limit.
 
-Repository names are compared without letter case. `none` posts nothing for
-that repository. A destination that is not one of `default-webhook`,
-`webhook-2`, `webhook-3`, `webhook-4` or `none` fails the delivery with a
-message naming the repository. To limit the plugin to some repositories
-altogether, use the plugin's repository limit on the Plugins page.
+Runner events concern the whole ProPR instance, not a repository: they always
+go to the default webhook (in app mode, the **Default channel**, outside
+any thread), whatever **Repository destinations** says, carry no
+GitHub links, and are posted even when the plugin is limited to some
+repositories.
 
 ## Message format
 
@@ -314,14 +373,16 @@ expects an answer within three seconds
 
 | Setting | Description |
 | --- | --- |
-| **Events to post** (`events`) | The events above; all by default. |
+| **Events to post** (`events`) | The events above; all but `runner.connected` by default. |
 | **Review threshold** (`reviewThreshold`) | 1 to 10. Leave empty to use the review's goal, or 8 for an ordinary review. |
 | **ProPR address** (`proprUrl`) | The address people open ProPR at. Messages link to the task when it is set. |
-| **Repository destinations** (`repositoryDestinations`) | `owner/repo` → `webhook-2`, `webhook-3`, `webhook-4` or `none`. In app mode only `none` applies. |
+| **Repository destinations** (`repositoryDestinations`) | `owner/repo` → a named webhook, Default or None. In app mode only `none` applies. |
 | **Delivery mode** (`mode`) | `incoming-webhook` (default) or `app`. |
 | **Repository channels (app mode)** (`repositoryChannels`) | `owner/repo` → Slack channel ID (`C0123ABCDEF`). Updates go there; mentions there create issues in that repository. |
 | **Default channel (app mode)** (`defaultChannel`) | Channel ID for repositories not listed. Mentions in it start nothing unless it is also mapped. |
 | **Who may start tasks: Slack user IDs** (`allowedUsers`) | Member IDs (`U…`, `W…`) whose mentions create issues. |
+| **Status readers per repository** (`repositoryStatusUsers`) | Map a repository to the Slack member IDs allowed to request status in linked threads. |
+| **Follow-up writers per repository** (`repositoryFollowupUsers`) | Map a repository to the Slack member IDs allowed to send follow-up instructions. |
 | **Who may start tasks: Slack user group ID** (`allowedUserGroup`) | A user group (`S…`) whose members may also start tasks; needs `usergroups:read`. |
 | **Trigger label** (`triggerLabel`) | The only label of issues created from Slack; ProPR's trigger label (`AI` by default). |
 

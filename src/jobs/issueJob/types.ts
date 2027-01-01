@@ -3,18 +3,20 @@
  */
 
 import type { Logger } from 'pino';
-import type { WorkerStateManager, IssueJobData, WorktreeInfo, CommitResult, ClaudeCodeResponse } from '@propr/core';
+import type { WorkerStateManager, IssueJobData, IssuePublicationCheckpoint, WorktreeInfo, CommitResult, ClaudeCodeResponse } from '@propr/core';
 import type { PostProcessingResult } from '../issueJobHelpers.js';
 import type { GitHubToken } from '../githubTypes.js';
 
 export type { GitHubToken };
 
 export interface IssueExecutionLifecycle {
+  /** Internal staged durable claim; absent for every normal production execution. */
+  worktreeAuthority?: import('@propr/core').DurableIssueWorktreeAuthority;
   bindTask(taskId: string): Promise<void>;
   startWork(): Promise<void>;
   finishRuntime(): Promise<void>;
   candidateProviderRetry(error: unknown, terminationReason?: string): void;
-  waitForRateLimit(payload: IssueJobData, retryAt: number): Promise<void>;
+  waitForRateLimit(payload: IssueJobData, retryAt: number, reason?: 'publication_verification_pending' | 'publication_create_pending'): Promise<void>;
 }
 
 export interface JobContext {
@@ -93,6 +95,7 @@ export interface ExecuteWorktreeParams {
 export type FinishIssueUpdates = (pr: number | undefined) => Promise<void>;
 
 export interface ExecuteWorktreeResult {
+  issuePublication?: IssuePublicationCheckpoint;
   finishIssueUpdates?: FinishIssueUpdates;
   worktreeInfo: WorktreeInfo;
   claudeResult: ClaudeCodeResponse;

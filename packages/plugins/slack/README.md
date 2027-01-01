@@ -8,7 +8,7 @@ tool output or credentials.
 
 It works in two modes (setting **Delivery mode**):
 
-- **Incoming webhook** (`incoming-webhook`, the default): posts to up to four
+- **Incoming webhook** (`incoming-webhook`, the default): posts to saved
   incoming webhook URLs. Nothing comes back from Slack.
 - **Slack app** (`app`): with your own Slack app, posts with the bot token to
   the repository's channel, **one thread per pull request**. Mentioning the bot
@@ -30,16 +30,20 @@ The full reference (events, message format, threads, mentions, retries) is
    **Add New Webhook to Workspace**, pick a channel and copy the URL
    (`https://hooks.slack.com/services/T…/B…/…`).
 2. In ProPR, open **Plugins**, choose **Slack** and install it (permissions:
-   `events.read`, `issues.create`; the second is used only by app mode's mentions).
+   `events.read`, `issues.create`, `tasks.read`, `tasks.followup`; contextual actions also require per-repository grants).
 3. Under **Connections**, paste the URL into **Default webhook URL**. It must be
    on `hooks.slack.com` or `hooks.slack-gov.com`, under `/services/`. ProPR stores it sealed and never shows it again; the
    handler never sees it.
-4. Optionally add up to three more webhook URLs (**Webhook URL 2** to **4**) and,
-   in **Settings** › **Repository destinations**, map `owner/repo` to
-   `webhook-2`, `webhook-3`, `webhook-4` or `none`.
+4. Choose **Add webhook URL** to save an additional channel destination, then
+   select it under **Repository destinations** for an individual `owner/repo`.
+   **None** mutes the repository; unmapped repositories use Default. Removing a
+   named destination does not reroute repositories to Default.
 5. In **Settings**, keep or narrow **Events to post**, set a **Review threshold**
    from 1 to 10 (empty uses the review's goal, or 8) and the **ProPR address** for task links.
-6. **Enable** the plugin.
+6. **Enable** the plugin. For named-only delivery, deselect runner events and
+   limit the plugin to repositories mapped to saved webhooks (or mute them
+   with **None**). Runner events always use Default, and an unmapped
+   repository with no Default can produce failed deliveries.
 
 ## Setup: Slack app mode
 
@@ -48,14 +52,13 @@ The full reference (events, message format, threads, mentions, retries) is
    (`https://<your ProPR>/api/plugins/<key>/hooks/events`). Copy it.
 2. In Slack, open [api.slack.com/apps](https://api.slack.com/apps), choose
    **Create New App** › **From a manifest**, pick the workspace and paste the
-   manifest below, with `request_url` replaced by the URL from step 1.
+   manifest below. Leave **Event Subscriptions** off for now.
 3. **Install to Workspace**. Copy the **Bot User OAuth Token** (`xoxb-…`, under
    **OAuth & Permissions**) and the **Signing Secret** (under **Basic
    Information** › **App Credentials**).
 4. In ProPR, under **Connections**, paste them into **Bot token (app mode)** and
    **Signing secret (app mode)**. Both are stored sealed; the handler sees
-   neither. Slack's **Event Subscriptions** page should now show the request URL
-   as *Verified* (re-check it there if you pasted the URL before the secret).
+   neither.
 5. In Slack, invite the bot to each channel it posts to or listens in
    (`/invite @ProPR`).
 6. In **Settings**:
@@ -67,7 +70,14 @@ The full reference (events, message format, threads, mentions, retries) is
    - **Who may start tasks**: Slack member IDs (`U…`/`W…`) and/or a user group
      ID (`S…`). Nobody else can start tasks; they get a polite refusal.
    - **Trigger label**: ProPR's trigger label (`AI` by default).
-7. **Enable** the plugin.
+7. **Enable** the plugin. In Slack, turn on **Event Subscriptions**, set
+   **Request URL** to the ProPR events URL, and subscribe to `app_mention`.
+   Slack verifies the URL only once ProPR is enabled with the signing secret.
+
+For mentions only, clear **Events to post** and set the bot token, signing
+secret, one unambiguous included repository/channel map, and at least one authorized
+start-task user/group or repository-specific status reader/follow-up writer. No incoming-webhook URL is needed. For app notifications without a
+Default channel, deselect runner events and scope or mute unmapped repositories.
 
 ### Slack app manifest
 
@@ -89,10 +99,6 @@ oauth_config:
       - chat:write
       - usergroups:read
 settings:
-  event_subscriptions:
-    request_url: https://propr.example.com/api/plugins/<key>/hooks/events
-    bot_events:
-      - app_mention
   org_deploy_enabled: false
   socket_mode_enabled: false
   token_rotation_enabled: false
@@ -109,7 +115,20 @@ settings:
 `chat.getPermalink` (the link back to the Slack message in the issue) needs no
 scope. Token rotation must stay off: the plugin stores one long-lived bot token.
 
+### Follow up in the thread
+
+Use a new top-level mention to start work in a mapped channel. In its ProPR thread, no task ID is needed:
+
+- `@ProPR status` replies with the linked work’s state, not prompts or logs.
+- `@ProPR Also cover the mobile flow` adds instructions to existing work. It does **not** create a second GitHub issue.
+
+Under **Status readers per repository** and **Follow-up writers per repository**, map each repository to the Slack member IDs allowed that action, separated by commas. These grants are independent: a reader cannot request a follow-up unless also listed as a writer. Neither channel membership nor **Who may start tasks** grants either permission. Leave both blank to disable contextual actions. Review the plugin’s requested ProPR permissions when upgrading; no extra Slack OAuth scope is needed beyond app mentions and posting. Incoming-webhook delivery alone cannot receive commands.
+
+If the thread has no linked item, is stale after a channel remap, or maps to several pull requests, ProPR refuses instead of guessing. Use the intended work’s own thread or open ProPR. ProPR ignores ordinary conversation, bot messages and edits. Slash commands, service administration and CLI passthrough are not supported.
+
 ## How mentions become tasks
+
+A new channel message is a work description, so a title such as `@ProPR Deploy script fails` starts an issue. Exact help/status queries and recognizable `propr` command syntax instead receive a help reply. Complete command paths and their declared positional arguments are recognized (quoted arguments count as one). Extra free text remains a work description, including unquoted variadic arguments; prefix a message with an explicit slash command or `propr-cli` if you intend an unsupported command rather than a new issue. Neither form executes the CLI.
 
 - ProPR verifies each Events API request before the plugin sees it: the
   `X-Slack-Signature` must be `v0=` + the HMAC-SHA256, keyed with the signing
@@ -178,8 +197,8 @@ Incoming webhook mode:
       one message with its outcome.
 - [ ] No message shows code, diffs, logs, prompt text, a pull request title or
       the webhook URL.
-- [ ] Add **Webhook URL 2** for another channel and map a repository to
-      `webhook-2`: its events arrive there only. Map it to `none`: nothing
+- [ ] Choose **Add webhook URL**, save another channel, and map a repository to
+      the new destination: its events arrive there only. Map it to `none`: nothing
       arrives for it.
 - [ ] Deselect every event and merge a pull request: nothing is posted.
 - [ ] Send a burst of events (merge several pull requests at once). If
@@ -239,3 +258,5 @@ Checked while implementing (November 2026):
 - [`usergroups.users.list` (scope `usergroups:read`)](https://docs.slack.dev/reference/methods/usergroups.users.list)
 - [App manifests](https://docs.slack.dev/reference/app-manifest)
 - [Tokens (bot tokens)](https://docs.slack.dev/authentication/tokens)
+
+**Who sees a reply:** Status replies are visible to everyone who can read the Slack thread. Only address the bot at the start of a message to issue a thread command. Follow-up instructions can appear on the linked GitHub item, potentially in a public repository; do not send Slack-only information.

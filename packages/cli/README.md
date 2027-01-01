@@ -537,11 +537,24 @@ propr log list --page 2 -l 100      # Pagination
 propr backend status     # Remote backend health (API, Redis, daemon, worker); same as remote-status
 propr backend queue      # Queue statistics; same as queue
 propr queue --json       # JSON output
-propr admission [-j]     # Agent-run admission: global limit, per-agent ceilings, running/waiting/deferred work
+propr admission [-j]     # Agent-run admission: global limit, per-agent ceilings, per-runner limits and waits, running/waiting/deferred work
 propr status             # Local Docker stack status, not the backend
 ```
 
 `propr admission` is not subscription usage; see `propr tank` for provider quota.
+
+### Runners (administrators)
+
+```bash
+propr runner list [-j]                     # Runners: connection, limits (inferred/operator/effective), running, waiting, rate, packages, health; provider machines
+propr runner add build-box --ssh ci@build-box   # Remote runner: prints the one-time join and SSH commands
+propr runner add --provider hetzner/cloud --id hetzner --max-machines 3 --setting serverType=cpx31
+propr runner limit <id> <n|none>
+propr runner rate <id> --per-hour 0.12     # Or --per-cpu-second, --per-gib-hour, --monthly, --[no-]billed-while-idle, --clear
+propr runner enable <id>
+propr runner disable <id>
+propr runner revoke <id> [--yes]
+```
 
 ---
 
@@ -683,6 +696,8 @@ End-to-end tests run against a live ProPR instance and exercise the full workflo
 - A running ProPR backend (e.g., `https://api.gitfix.dev`)
 - GitHub authentication (via `gh auth login` or a token)
 - A dedicated test repo on GitHub (e.g., `integry/propr-e2e-test`) — the tests will auto-add and index it if needed
+- On the instance targeted by `PROPR_E2E_API_URL`, open **Settings → AI models & reasoning**. Select a **Planning → Summarization model** and enable **Knowledge base → Enable semantic codebase indexing**. A previously indexed repo is not evidence that indexing is still enabled.
+- For the full suite, the **Planning → Plan generation model** must have a working provider account on that instance. Authenticating the CLI to the ProPR API does not authenticate the planner to its provider. If plan generation fails, model-matrix dispatch cannot be validated until plan creation succeeds.
 
 ### Environment Variables
 

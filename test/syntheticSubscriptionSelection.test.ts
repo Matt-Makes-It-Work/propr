@@ -3,34 +3,56 @@ import { EventEmitter, once } from 'node:events';
 import assert from 'node:assert/strict';
 import { setTimeout as delay } from 'node:timers/promises';
 import knex from 'knex';
+import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import type { AgentConfig } from '../packages/core/src/agents/types.js';
-import { up } from './helpers/accountUsageSnapshots.js';
+import { persistedUsageAgents, up } from './helpers/accountUsageSnapshots.js';
 
 const db = knex({ client: 'better-sqlite3', connection: { filename: ':memory:' }, useNullAsDefault: true });
 await up(db);
+await (await import('../packages/core/src/db/migrations/20251217000000_add_system_configs.js')).up(db);
 await (await import('../packages/core/src/db/migrations/20261017230000_create_agent_tank_usage_history.js')).up(db);
 await (await import('../packages/core/src/db/migrations/20261211021000_scope_account_usage_history.js')).up(db);
-after(() => db.destroy());
+const fixtureRoot = await mkdtemp(path.join(tmpdir(), 'propr-synthetic-probe-'));
+after(async () => { await db.destroy(); await rm(fixtureRoot, { recursive: true, force: true }); });
 const accounts: AgentConfig[] = ['primary', 'fallback'].map(alias => ({
-  id: alias, alias, enabled: true, type: 'codex', configPath: alias, dockerImage: 'agent', supportedModels: ['gpt-5-mini'],
+  id: alias, alias, enabled: true, type: 'codex', configPath: path.join(fixtureRoot, alias), dockerImage: 'agent', supportedModels: ['gpt-5-mini'],
 }));
+for (const account of accounts) {
+  await mkdir(account.configPath);
+  await writeFile(path.join(account.configPath, 'auth.json'), JSON.stringify({ fixture: account.alias }));
+}
 let probe: () => Promise<number>;
 let mode: 'bundled' | 'external';
 const previousTimeout = process.env.AGENT_TANK_BUNDLED_TIMEOUT_MS;
+const previousAliasLimits = process.env.PROPR_AGENT_RUN_ALIAS_LIMITS;
 beforeEach(async () => {
   await db('account_usage_snapshots').del();
   probe = async () => 10;
   mode = 'bundled';
   process.env.AGENT_TANK_BUNDLED_TIMEOUT_MS = '8000';
+  // Use real admission helpers without computing per-alias occupancy or connecting to Redis.
+  delete process.env.PROPR_AGENT_RUN_ALIAS_LIMITS;
 });
 afterEach(() => {
   if (previousTimeout === undefined) delete process.env.AGENT_TANK_BUNDLED_TIMEOUT_MS;
   else process.env.AGENT_TANK_BUNDLED_TIMEOUT_MS = previousTimeout;
+  if (previousAliasLimits === undefined) delete process.env.PROPR_AGENT_RUN_ALIAS_LIMITS;
+  else process.env.PROPR_AGENT_RUN_ALIAS_LIMITS = previousAliasLimits;
 });
+await mock.module('../packages/core/src/services/agents/agentRunTrigger.js', { namedExports: {
+  loadConfiguredDefaultAgentAlias: async () => null,
+} });
+const loadTestAgents = await persistedUsageAgents(db, () => accounts);
+const loadTestSyntheticAgents = async () => [];
 await mock.module('../packages/core/src/config/configManager.js', { namedExports: {
-  loadAgents: async () => accounts, loadSyntheticAgents: async () => [], getConfig: async () => undefined,
+  loadAgents: loadTestAgents, loadSyntheticAgents: loadTestSyntheticAgents, getConfig: async () => undefined,
   loadAgentTankSettings: async () => ({ mode, enabled: true, url: 'https://tank.invalid' }),
 } });
+// The cost gate reads agent configuration through its specific modules, not the config facade.
+await mock.module('../packages/core/src/config/configManagerAgents.js', { namedExports: { loadAgents: loadTestAgents } });
+await mock.module('../packages/core/src/config/configManagerSyntheticAgents.js', { namedExports: { loadSyntheticAgents: loadTestSyntheticAgents } });
 await mock.module('../packages/core/src/db/connection.js', { namedExports: { db } });
 const updates = new EventEmitter();
 await mock.module('../packages/core/src/utils/eventPublisher.js', { namedExports: {
@@ -48,7 +70,6 @@ await mock.module('../packages/core/src/services/agentTankBundledRunner.js', { n
   }),
 } });
 await mock.module('../packages/core/src/utils/tokenCalculation.js', { namedExports: { estimateTokens: () => 1 } });
-await mock.module('../packages/core/src/agents/agentCapacity.js', { namedExports: { AgentCapacityError: Error, agentAliasHasCapacity: async () => true } });
 const { SyntheticRoutingService } =
   await import('../packages/core/src/services/syntheticRoutingService.js');
 const { eligiblePanelCandidates } = await import('../packages/core/src/services/syntheticReviewerPool.js');
@@ -80,12 +101,9 @@ function route(aliases: string[], failPrimary?: () => Promise<void>) {
 }
 
 test('a failed refresh preserves a recent cost brake but cannot authorize capped routing', async () => {
-  await mock.module('../packages/core/src/services/agents/agentRunTrigger.js', { namedExports: {
-    loadConfiguredDefaultAgentAlias: async () => null,
-  } });
   const { evaluateProviderCapacity } = await import('../packages/core/src/services/agents/agentRunCostGate.js');
   const { readAccountUsageForAlias } = await import('../packages/core/src/services/accountUsageSources.js');
-  const capacity = () => evaluateProviderCapacity('fallback', 90, { loadAgents: async () => accounts });
+  const capacity = () => evaluateProviderCapacity('fallback', 90);
   let probes = 0;
   probe = async () => { probes++; return 95; };
   await withPublication(() => readAccountUsageForAlias('fallback'));
@@ -157,6 +175,8 @@ test('a configured probe timeout fails closed, without cancelling the late cappe
   process.env.AGENT_TANK_BUNDLED_TIMEOUT_MS = '150';
   await assert.rejects(route(['fallback']).select(), /fresh alias-specific usage data unavailable .*unknown/);
   process.env.AGENT_TANK_BUNDLED_TIMEOUT_MS = '8000';
+  // Use real admission helpers without computing per-alias occupancy or connecting to Redis.
+  delete process.env.PROPR_AGENT_RUN_ALIAS_LIMITS;
   await withPublication(() => assert.rejects(route(['fallback']).select(), /session usage cap reached/));
   assert.equal(starts, 1, 'a timed-out caller leaves the active lease alone');
 });

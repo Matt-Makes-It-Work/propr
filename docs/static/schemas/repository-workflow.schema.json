@@ -118,17 +118,20 @@
         "protected_paths": {
           "type": "array",
           "maxItems": 200,
-          "description": "Repository-root-anchored globs (*, ?, **, [...]); any changed path that matches keeps auto-merge disarmed. Case-insensitive; a matching directory protects its contents.",
+          "description": "Repository-root-anchored globs (*, ?, **, [...]); any changed path that matches keeps auto-merge disarmed. Case-insensitive; a matching directory protects its contents. Positive globs only; leading !, braces outside character classes, and root/dot-only patterns are invalid. Use [{] and [}] for literal braces.",
           "items": {
-            "type": "string",
-            "minLength": 1,
-            "pattern": "^(?=[\\s\\S]*\\S)(?![\\s\\S]*(?:^|/)\\.\\.(?:/|$))[^\\u0000]+$"
+            "$ref": "#/definitions/repositoryPathGlob"
           }
         },
         "require_up_to_date": {
           "type": "boolean",
           "default": false,
           "description": "Merge only a head that contains the latest base commit. A behind PR is updated from its base (one PR per repository at a time) and merged after CI passes on the updated head."
+        },
+        "update_before_ci": {
+          "type": "boolean",
+          "default": false,
+          "description": "With require_up_to_date, update the next eligible ordinary auto-merge PR while its old-head CI is pending, then wait for the updated head to pass all merge gates."
         },
         "max_branch_updates_per_hour": {
           "type": "integer",
@@ -179,14 +182,34 @@
         "risk_paths": {
           "type": "array",
           "maxItems": 200,
-          "description": "Repository-root-anchored globs (*, ?, **, [...]), matched like auto_merge.protected_paths, that mark matching changed paths as high risk in the review digest. Case-insensitive; a matching directory covers its contents.",
+          "description": "Repository-root-anchored globs (*, ?, **, [...]), matched like auto_merge.protected_paths, that mark matching changed paths as high risk in the review digest. Case-insensitive; a matching directory covers its contents. Positive globs only; leading !, braces outside character classes, and root/dot-only patterns are invalid. Use [{] and [}] for literal braces.",
           "items": {
-            "type": "string",
-            "minLength": 1,
-            "pattern": "^(?=[\\s\\S]*\\S)(?![\\s\\S]*(?:^|/)\\.\\.(?:/|$))[^\\u0000]+$"
+            "$ref": "#/definitions/repositoryPathGlob"
           }
         }
       }
+    }
+  },
+  "definitions": {
+    "repositoryPathGlob": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^(?=[\\s\\S]*\\S)(?![\\s\\S]*(?:^|/)\\.\\.(?:/|$))[^\\u0000]+$",
+      "allOf": [
+        {
+          "not": {
+            "pattern": "^\\s*[\\\\/]*(?:\\.[\\\\/]+)*!"
+          }
+        },
+        {
+          "not": {
+            "pattern": "^\\s*[\\\\/]*(?:\\.[\\\\/]+)*\\.?\\s*$"
+          }
+        },
+        {
+          "pattern": "^(?:\\[[\\s\\S][^\\]]*\\]|[^\\[{}])*(?:\\[[^{}]?[^\\]{}]*)?$"
+        }
+      ]
     }
   }
 }

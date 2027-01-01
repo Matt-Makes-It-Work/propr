@@ -1,5 +1,8 @@
 import type { Request, RequestHandler } from 'express';
-import { db } from '@propr/core';
+import { OUTBOUND_WEBHOOK_PLUGIN_ID } from '@propr/shared';
+import { changeChatWebhookDestination } from '../../core/src/plugins/chatWebhookDestinations.js';
+import { changeOutboundWebhookEndpoint } from '../../core/src/plugins/outboundWebhookEndpoints.js';
+import { currentRunnerProviderController, db } from '@propr/core';
 import { PluginError, PluginStore } from '../../core/src/plugins/pluginStore.js';
 import { loadPluginSettingOptions } from '../../core/src/plugins/pluginSettingOptions.js';
 import type { RunPluginHandlerOptions } from '../../core/src/plugins/pluginHandlerRunner.js';
@@ -49,6 +52,9 @@ export function createPluginRoutes(store = new PluginStore(db), environment: Nod
   const id = (req: Request) => String(req.params.pluginId);
   const connection = (req: Request) => String(req.params.connectionName);
   const command = (req: Request) => String(req.params.commandName);
+  const outboundOnly = (req: Request) => {
+    if (id(req) !== OUTBOUND_WEBHOOK_PLUGIN_ID) throw new PluginError(404, 'Outbound webhook endpoints are not available for this plugin');
+  };
   return {
     list: handle(async (_req, actor) => ({ plugins: await store.list(actor) })),
     get: handle(async (req, actor) => ({ plugin: await store.get(actor, id(req)) })),
@@ -58,8 +64,36 @@ export function createPluginRoutes(store = new PluginStore(db), environment: Nod
     /** The choices of a setting with `optionsFrom`, from its handler (through `ctx.http`); refused (409) with the handler's message when it fails, for example before the service is connected. */
     settingOptions: handle(async req => loadPluginSettingOptions(database, id(req), String(req.params.settingKey), { environment, ...runOptions })),
     setRepositories: handle(async (req, actor) => ({ plugin: await store.setRepositories(actor, id(req), body(req, ['repositories']).repositories) })),
-    /** `value` sets the secret; `null` clears it. */
-    setConnection: handle(async (req, actor) => ({ plugin: await store.setConnection(actor, id(req), String(req.params.connectionName), body(req, ['value']).value) })),
+    /**
+     * `value` sets the secret; `null` clears it. A token whose connection declares a `check` is verified first: refused (400)
+     * with the check's reason when the service rejects it, saved with `check.status: 'unverified'` when it cannot be verified.
+     */
+    setConnection: handle(async (req, actor) => {
+      const plugin = await store.setConnection(actor, id(req), String(req.params.connectionName), body(req, ['value']).value, { environment, ...runOptions });
+      // A login or placement in this process sees a replaced provider token at once; the worker sees it on its next pass.
+      await currentRunnerProviderController()?.pluginChanged(plugin.id).catch(() => undefined);
+      return { plugin };
+    }),
+    createChatDestination: handle(async (req, actor) => ({
+      plugin: await changeChatWebhookDestination(store, actor, id(req), { type: 'create', input: body(req, ['name', 'url']) }),
+    })),
+    removeChatDestination: handle(async (req, actor) => {
+      body(req, []);
+      return { plugin: await changeChatWebhookDestination(store, actor, id(req), { type: 'remove', id: String(req.params.destinationId) }) };
+    }),
+    createOutboundEndpoint: handle(async (req, actor) => {
+      outboundOnly(req);
+      return { plugin: await changeOutboundWebhookEndpoint(store, actor, { type: 'create', input: req.body }) };
+    }),
+    editOutboundEndpoint: handle(async (req, actor) => {
+      outboundOnly(req);
+      return { plugin: await changeOutboundWebhookEndpoint(store, actor, { type: 'edit', endpointId: String(req.params.endpointId), input: req.body }) };
+    }),
+    removeOutboundEndpoint: handle(async (req, actor) => {
+      outboundOnly(req);
+      body(req, []);
+      return { plugin: await changeOutboundWebhookEndpoint(store, actor, { type: 'remove', endpointId: String(req.params.endpointId) }) };
+    }),
     setEnabled: handle(async (req, actor) => ({ plugin: await store.setEnabled(actor, id(req), body(req, ['enabled']).enabled) })),
     approve: handle(async (req, actor) => ({ plugin: await store.approve(actor, id(req), body(req, ['acknowledgements'], []).acknowledgements) })),
     uninstall: handle(async (req, actor) => ({ plugin: await store.uninstall(actor, id(req), body(req, ['confirm']).confirm) })),

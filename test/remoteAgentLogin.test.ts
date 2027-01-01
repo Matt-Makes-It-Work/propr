@@ -7,7 +7,7 @@ import { PassThrough } from 'node:stream';
 import { describe, test } from 'node:test';
 import Redis from 'ioredis-mock';
 import { FLY_LOGIN_DIR, flyLoginRelayScript, parseFlyLoginPoll, startFlyLogin } from '../packages/core/src/agents/runtime/fly/flyLogin.js';
-import { MachinesHttpError, type MachineLaunch, type MachinesApi } from '../packages/core/src/agents/runtime/fly/api.js';
+import { MachineCreateUnconfirmedError, MachineNotFoundAfterCreateError, MachinesHttpError, type MachineLaunch, type MachinesApi } from '../packages/core/src/agents/runtime/fly/api.js';
 import type { FlyConfig } from '../packages/core/src/agents/runtime/fly/config.js';
 import { startSpriteLogin } from '../packages/core/src/agents/runtime/sprites/spritesLogin.js';
 import { FlyMachinesRuntime, flyLoginSupported } from '../packages/core/src/agents/runtime/flyMachinesRuntime.js';
@@ -17,7 +17,7 @@ import { SpriteInventory } from '../packages/core/src/agents/runtime/sprites/spr
 import { SpritesRuntime } from '../packages/core/src/agents/runtime/spritesRuntime.js';
 import { FakeSpriteOrganization } from './helpers/fakeSprites.js';
 import { SPRITES_AGENT_TYPES } from '../packages/core/src/agents/runtime/sprites/spritesCliVersions.js';
-import { RemoteLoginCapacityError, parseRemoteFileReply } from '../packages/core/src/agents/runtime/remoteLogin.js';
+import { RemoteLoginCapacityError, RemoteLoginCleanupError, parseRemoteFileReply } from '../packages/core/src/agents/runtime/remoteLogin.js';
 import { checkRemoteRuntimeReadiness } from '../packages/core/src/agents/runtime/remoteRuntimeReadiness.js';
 import { FlyImageResolutionError, parseImageReference, resolveFlyImage } from '../packages/core/src/agents/runtime/fly/imageResolution.js';
 import {
@@ -29,7 +29,7 @@ import type { AgentConfig } from '../packages/core/src/agents/types.js';
 
 const request = (overrides: Partial<Parameters<typeof startFlyLogin>[2]> = {}) => ({
     agentType: 'claude' as const,
-    command: ['claude', 'auth', 'login'],
+    command: AGENT_LOGIN_DESCRIPTORS.claude.command,
     directories: ['/home/node/.claude'],
     signal: new AbortController().signal,
     ...overrides,
@@ -104,7 +104,7 @@ describe('Fly Machines interactive login', () => {
 
     test('streams the transcript, forwards input, reads the login file back and destroys the Machine', async () => {
         const { api, calls } = fakeMachines({ files: { '/home/node/.claude/.credentials.json': '{"claudeAiOauth":{}}' } });
-        const login = await startFlyLogin(api, flyConfig(), request(), { pollMs: 1 });
+        const login = await startFlyLogin(api, flyConfig(), request({ environment: { ENABLE_CLAUDEAI_MCP_SERVERS: 'true' } }), { pollMs: 1 });
         const output: string[] = [];
         login.onOutput(chunk => output.push(chunk));
         const [launch] = calls.created;
@@ -112,6 +112,9 @@ describe('Fly Machines interactive login', () => {
         assert.equal(launch.config.image, 'registry.fly.io/agents:bundle');
         assert.equal(launch.config.auto_destroy, true);
         assert.deepEqual(launch.config.processes[0].entrypoint, ['/bin/sh', '-c']);
+        assert.match(launch.config.processes[0].cmd![0], /ENABLE_CLAUDEAI_MCP_SERVERS=false/);
+        assert.doesNotMatch(launch.config.processes[0].cmd![0], /ENABLE_CLAUDEAI_MCP_SERVERS=true/);
+        assert.match(launch.config.processes[0].cmd![0], /claude.*--settings.*\{"disableClaudeAiConnectors":true\}.*auth.*login/);
         while (!output.join('').includes('Paste code')) await new Promise(resolve => setTimeout(resolve, 2));
         await login.write('abc\r');
         assert.deepEqual(calls.inputs, ['abc\r']);
@@ -203,6 +206,23 @@ describe('Fly Machines interactive login', () => {
         assert.equal(refused.calls.created.length, 0);
     });
 
+    for (const Failure of [MachineCreateUnconfirmedError, MachineNotFoundAfterCreateError]) {
+        test('rechecks the exact launch after ' + Failure.name + ' without a capacity cap', async () => {
+            const { api, calls } = fakeMachines();
+            api.create = async launch => { calls.created.push(launch); throw new Failure('Unconfirmed'); };
+            const outcome = await startFlyLogin(api, flyConfig(), request()).catch(error => error);
+            assert.ok(outcome instanceof RemoteLoginCleanupError);
+            assert.equal(calls.created.length, 1);
+            const launch = calls.created[0].name;
+            api.find = async name => { assert.equal(name, launch); return undefined; };
+            await assert.rejects(outcome.retry(), /settle/);
+            api.find = async name => { assert.equal(name, launch); return 'late-machine'; };
+            await outcome.retry();
+            assert.deepEqual(calls.destroyed, ['late-machine']);
+            assert.equal(calls.created.length, 1);
+        });
+    }
+
     test('reports the organization machine limit (Free Plan) as a capacity error', async () => {
         const { api } = fakeMachines();
         api.create = async () => { throw new MachinesHttpError('POST', 422, 'machine limit reached'); };
@@ -229,6 +249,16 @@ function fakeSprite(files: Record<string, string> = {}) {
 }
 
 describe('Sprites interactive login', () => {
+    test('Claude sign-in overrides an enabling login environment before spawning', async () => {
+        const { sprite, calls } = fakeSprite();
+        const pool = { acquire: async () => ({ sprite }) as never, discard: async () => {} };
+        const login = await startSpriteLogin(pool, request({ environment: { ENABLE_CLAUDEAI_MCP_SERVERS: 'true' } }));
+        try {
+            const spawned = calls.spawned[0];
+            assert.deepEqual(spawned.filter(arg => arg.startsWith('ENABLE_CLAUDEAI_MCP_SERVERS=')), ['ENABLE_CLAUDEAI_MCP_SERVERS=false']);
+            assert.deepEqual(spawned.slice(-5), ['claude', '--settings', '{"disableClaudeAiConnectors":true}', 'auth', 'login']);
+        } finally { await login.close(); }
+    });
     test('runs the login with a TTY as node on a pooled Sprite and deletes the Sprite afterwards', async () => {
         const { sprite, command, calls } = fakeSprite({ '/home/node/.codex/auth.json': '{"tokens":{}}' });
         const discarded: string[] = [];
@@ -265,6 +295,31 @@ describe('Sprites interactive login', () => {
         await assert.rejects(login.readFile('/etc/shadow'), /Invalid remote login path/);
         await login.close();
         assert.deepEqual(discarded, ['propr-abc-1']);
+    });
+
+    test('a shared Sprite that lost its lease is rechecked by name without a second deletion', async () => {
+        const { sprite } = fakeSprite();
+        const provider = new FakeSpriteOrganization();
+        await provider.createSprite(sprite.name);
+        let attempts = 0;
+        const pool = new SpritePool(provider, {
+            start() {},
+            deleteOwned: async () => { attempts++; throw new Error('Provider unavailable'); },
+            finish: async () => {},
+        } as unknown as SpriteInventory);
+        const login = await startSpriteLogin({
+            acquire: async () => ({ sprite }) as never,
+            discard: value => pool.discard(value),
+            recheckLoginRemoval: value => pool.recheckLoginRemoval(value),
+        }, request());
+        const outcome = await login.close().catch(error => error);
+        assert.ok(outcome instanceof RemoteLoginCleanupError);
+        await assert.rejects(outcome.retry(), /still being removed/);
+        assert.deepEqual(provider.deleted, []);
+        await provider.deleteSprite(sprite.name); // The shared inventory sweeper completes reclamation.
+        await outcome.retry();
+        assert.equal(attempts, 1);
+        assert.deepEqual(provider.deleted, [sprite.name]);
     });
 
     test('the first login after a Redis reset waits past the slot timeout and reaches the provider prompt', { timeout: 5000 }, async t => {
@@ -410,6 +465,9 @@ describe('pasted credentials', () => {
         assert.throws(() => applyPastedCredential('codex-auth-json', '[]', undefined), /JSON object/);
         assert.equal(removePastedCredential('codex-auth-json', Buffer.from(JSON.stringify(auth))), null);
         assert.throws(() => applyPastedCredential('opencode-auth-json', '{"anthropic":{}}', undefined), /has no "type"/);
+        // Codex's auth.json pasted into an OpenCode agent says which agent it belongs to.
+        assert.throws(() => applyPastedCredential('opencode-auth-json', '{"OPENAI_API_KEY":null,"tokens":{"access_token":"a","refresh_token":"r"},"last_refresh":"2026-12-15T00:00:00Z"}', undefined),
+            /This is a Codex auth\.json \(~\/\.codex\/auth\.json\), not an OpenCode one\. Add a Codex agent/);
         assert.throws(() => applyPastedCredential('opencode-auth-json', '{"anthropic":{"type":"api"}}', undefined), /has no credential/);
         assert.throws(() => applyPastedCredential('opencode-auth-json', '{"anthropic":{"type":"oauth","expires":1}}', undefined), /has no credential/);
         assert.throws(() => applyPastedCredential('opencode-auth-json', '{"anthropic":{"type":"custom","key":"k"}}', undefined), /unsupported type/);
@@ -524,10 +582,15 @@ describe('remote runtime readiness', () => {
         assert.match(missing?.error ?? '', /PROPR_SPRITES_TOKEN/);
         const refused = await checkRemoteRuntimeReadiness(agent, 'sprites', { PROPR_SPRITES_TOKEN: 't' },
             { listSprites: async () => { throw Object.assign(new Error('unauthorized'), { statusCode: 401 }); } });
-        assert.match(refused?.error ?? '', /refused PROPR_SPRITES_TOKEN \(HTTP 401\)/);
+        assert.match(refused?.error ?? '', /refused the configured token \(HTTP 401\).*Settings.*PROPR_SPRITES_TOKEN/);
         const pinned = await checkRemoteRuntimeReadiness({ ...agent, cliVersionType: 'specific', cliVersion: '0.0.1', cliVersionResolved: '0.0.1' },
             'sprites', { PROPR_SPRITES_TOKEN: 't' }, { listSprites: async () => ({}) });
         assert.match(pinned?.error ?? '', /runs only claude CLI/);
+    });
+
+    test('a plugin provider runner is ready without a local agent image: it never falls back to Docker checks', async () => {
+        const ready = await checkRemoteRuntimeReadiness(agent, 'plugin', {}, { runnerId: 'flym3' });
+        assert.deepEqual(ready, { runtime: 'plugin', ready: true, detail: 'Provider runner flym3: a machine is started for its runs' });
     });
 
     test('Sprites: Antigravity, OpenCode, Pi and Vibe are ready on their pinned CLI versions', async () => {

@@ -1,3 +1,4 @@
+import { isSyntheticPoolFailureMessage } from '@propr/core/usage-limits';
 import type { OmittedCoverage } from './epicCoverageOmissions.js';
 /**
  * Review comment formatter helpers.
@@ -11,10 +12,12 @@ import type { OmittedCoverage } from './epicCoverageOmissions.js';
  *     implementation-completion comments.
  */
 
-import { getModelName, type AnalysisResult } from '@propr/core';
-import { CLAUDE_LOGIN_EXPIRED_FAILURE_SENTENCE, formatFixCommand, isClaudeLoginExpiredFailure } from '@propr/shared';
+import type { AnalysisResult } from '@propr/core';
+import { withGithubTaskBadge, readDotReviewExecution } from '@propr/shared';
+import { CLAUDE_LOGIN_EXPIRED_FAILURE_SENTENCE, DOT_REVIEW_UNCLAIMED_MESSAGE, formatFixCommand, isClaudeLoginExpiredFailure } from '@propr/shared';
 import { stripUpstreamPageTitles } from './upstreamPageTitle.js';
 import type { ReviewAssignment } from './prReviewRunner.js';
+import { reviewModelDisplayName } from './reviewModelDisplay.js';
 import { countFindingsByCategory, type ReviewFindingCategoryCounts } from './reviewFindingCategory.js';
 import {
     analyzePublishableReview, FIX_COMMAND_COPY_LABEL, highestReviewRecordNumber, parsePublishableReview,
@@ -186,6 +189,15 @@ function describeRepositoryAccess(access: ReviewRepositoryAccessOutcome): string
         : `Not available for this reviewer (${access.reason}); reviewed from the supplied diff only`;
 }
 
+function formatReviewModelDetails(requested: string, result: AnalysisResult, modelDisplayName: string): string {
+    if (!result.success || !result.dotReviewExecution) return `* **Model:** ${modelDisplayName}\n`;
+    const { actualModel, reasoningEffort } = readDotReviewExecution(result.dotReviewExecution) ?? {};
+    // The dot- prefix is ProPR's catalog namespace; display the worker's exact ID.
+    const differs = actualModel && actualModel.replace(/^dot-/u, '') !== requested.replace(/^dot-/u, '');
+    const model = actualModel ? `\`${actualModel}\`${differs ? ' (differs from requested)' : ''}` : 'Not reported';
+    return `* **Requested model:** ${modelDisplayName}\n* **Worker-reported model:** ${model}\n* **Reasoning effort:** ${reasoningEffort ?? 'Not reported'}\n`;
+}
+
 export function buildReviewComment(
     assignment: ReviewAssignment,
     analysisResult: AnalysisResult,
@@ -212,13 +224,12 @@ export function buildReviewComment(
         changedFilePaths?: readonly string[];
     } = {},
 ): string {
-    const { model, label } = assignment;
+    const { model } = assignment;
     const { response, executionTimeMs, tokenUsage, modelUsed } = analysisResult;
     const omittedDiffFiles = options.omittedDiffFiles ?? [];
     const isPartialReview = options.prDiffTruncated === true || omittedDiffFiles.length > 0;
 
     const effectiveModel = modelUsed || model;
-    const modelDisplayName = getModelName(effectiveModel);
 
     const sanitizedResponse = normalizeSuggestionMetadata(response);
     const publicResponse = renderPublicReview(sanitizedResponse, currentCheckScoreCap(options.hasCurrentCheckFailure), {
@@ -226,12 +237,13 @@ export function buildReviewComment(
         firstSuggestionNumber: options.firstSuggestionNumber,
         changedFilePaths: options.changedFilePaths,
     });
-    let comment = `## 🔍 AI Code Review — ${label}\n\n`;
+    const modelDisplayName = reviewModelDisplayName(assignment, modelUsed);
+    let comment = withGithubTaskBadge(`## 🔍 AI Code Review — ${modelDisplayName}\n\n`, taskUrl, 'review');
     comment += publicResponse ?? `⚠️ **Review output was invalid.** ${describeInvalidReviewOutput(sanitizedResponse)}`;
 
     // --- Review Details ---
     comment += `\n\n---\n### 🤖 Review Details\n\n`;
-    comment += `* **Model:** ${modelDisplayName}\n`;
+    comment += formatReviewModelDetails(effectiveModel, analysisResult, modelDisplayName);
     comment += `* **Time:** ${formatDuration(executionTimeMs)}\n`;
     if (tokenUsage) {
         const input = (tokenUsage.input_tokens || 0)
@@ -252,9 +264,6 @@ export function buildReviewComment(
     }
     if (options.repositoryAccess) {
         comment += `* **Repository access:** ${describeRepositoryAccess(options.repositoryAccess)}\n`;
-    }
-    if (taskUrl) {
-        comment += `\n[View Task](${taskUrl})`;
     }
     comment += coverageLimitations(options.subReviewCoverage);
     if (omittedDiffFiles.length > 0) {
@@ -404,28 +413,42 @@ export function describeInvalidReviewOutput(response: string): string {
     return `The review output could not be parsed, so it is not shown.${reason}`;
 }
 
+/** Classify untrusted provider diagnostics without copying their text into user-visible metadata. */
+export function reviewFailureDetail(errorMessage: string | undefined): string | undefined {
+    const text = errorMessage?.slice(0, 2000).trim();
+    if (!text || /^unknown error\.?$/i.test(text)) return undefined;
+    if (text === DOT_REVIEW_UNCLAIMED_MESSAGE) return DOT_REVIEW_UNCLAIMED_MESSAGE;
+    if (isSyntheticPoolFailureMessage(text)) return 'The configured agent pool is unavailable; see individual member failures in task logs';
+    if (isClaudeLoginExpiredFailure(text)) return CLAUDE_LOGIN_EXPIRED_FAILURE_SENTENCE;
+    const status = /\b(?:HTTP|API Error:)\s*(?:HTTP\s+)?([45]\d{2})\b/i.exec(stripUpstreamPageTitles(text))?.[1];
+    if (status) return `API Error: HTTP ${status}`;
+    if (/\b(?:timed out|timeout|deadline exceeded|ETIMEDOUT)\b/i.test(text)) return 'The review timed out';
+    if (/\brunner\b.{0,80}\b(?:refus|declin|unavailab|does not support)/i.test(text)) return 'Runner refused the request';
+    if (/\brate[- ]limit|\bquota\b/i.test(text)) return 'The reviewer reached a usage limit';
+    if (/\b(?:failed to route|no agent|agent not found|model unavailable|model not found)\b/i.test(text)) return 'The reviewer or model is unavailable';
+    if (/\b(?:not authenticated|authentication failed|invalid credentials|unauthorized)\b/i.test(text)) return 'The reviewer could not authenticate';
+    return 'The reviewer reported an error; see task logs for details';
+}
+
 /** One sentence saying why a reviewer call failed; never empty. */
 export function describeReviewFailure(errorMessage: string | undefined): string {
-    if (isClaudeLoginExpiredFailure(errorMessage)) return CLAUDE_LOGIN_EXPIRED_FAILURE_SENTENCE;
-    const detail = stripUpstreamPageTitles((errorMessage ?? '').split('\n').map(line => line.trim()).find(Boolean) ?? '');
-    if (!detail || /^unknown error\.?$/i.test(detail)) return 'The provider call failed without an error message.';
-    const bounded = detail.length > 300 ? `${detail.slice(0, 300)}…` : detail;
-    return `The provider call failed: ${/[.!?…]$/.test(bounded) ? bounded : `${bounded}.`}`;
+    if (!isSyntheticPoolFailureMessage(errorMessage) && isClaudeLoginExpiredFailure(errorMessage)) return CLAUDE_LOGIN_EXPIRED_FAILURE_SENTENCE;
+    const detail = reviewFailureDetail(errorMessage);
+    if (!detail) return 'The provider call failed without an error message.';
+    return `The provider call failed: ${/[.!?…]$/.test(detail) ? detail : `${detail}.`}`;
 }
 
 /**
  * Build the GitHub comment body for a *failed* review.
  */
 export function buildReviewErrorComment(
-    label: string,
-    model: string,
+    assignment: ReviewAssignment,
     errorMessage: string,
+    taskUrl?: string,
 ): string {
-    return (
-        `## 🔍 AI Code Review — ${label}\n\n` +
-        `❌ **Review failed.** ${describeReviewFailure(errorMessage)}\n\n` +
-        `<!-- propr:ai-review model="${model}" error="true" -->`
-    );
+    const heading = withGithubTaskBadge(`## 🔍 AI Code Review — ${reviewModelDisplayName(assignment)}\n\n`, taskUrl, 'review');
+    return heading + `❌ **Review failed.** ${describeReviewFailure(errorMessage)}\n\n` +
+        `<!-- propr:ai-review model="${assignment.model}" error="true" -->`;
 }
 
 /** Whether a posted review comment is an error review (failed or invalid output). */

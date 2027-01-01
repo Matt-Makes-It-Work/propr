@@ -1,3 +1,4 @@
+import type { AgentRunnerPlacement } from './agentRunner';
 import type { LiveOutputPosition, PublishedVisualPreview } from '@propr/shared';
 
 export interface TokenUsage {
@@ -97,6 +98,12 @@ export interface HistoryItemMetadata {
   networkEgress?: NetworkEgressSummary;
   /** `agent.runtime`: the agent CLI version and image a run used. */
   agentRuntime?: AgentRuntimeSummary;
+  /** `agent.runner`: the runner a run was placed on, the runners skipped and any spill. */
+  agentRunner?: AgentRunnerPlacement;
+  /** Recorded setup, connectivity, emulation and teardown for a remote runner attempt. */
+  remoteRunner?: { event?: string; runner?: string; run?: string; state?: string; step?: string; status?: string; since?: string; architecture?: string | null; outcome?: string; slotReleased?: boolean; reapedAt?: string; providerMachineRemovedAt?: string };
+  /** `agent.mcp_policy`: account connectors blocked at a confirmed Claude launch. */
+  accountConnectors?: 'blocked';
   pushFailure?: PushFailure;
   pushSalvage?: PushSalvageEvent;
   model?: string;
@@ -144,6 +151,8 @@ export interface HistoryItem {
 }
 
 export interface TaskInfo {
+  /** Fixed, server-projected stage of the current Dot implementation, never raw worker text. */
+  dotImplementationStatus?: string;
   githubGrants?: { entries: import('@propr/shared').RecordedGitHubTokenScope[]; hasMore: boolean };
   title?: string;
   subtitle?: string;
@@ -268,12 +277,15 @@ export interface ComputeUsage {
   provisioningMs?: number;
   restoreMs?: number;
   runtime: string;
+  /** Runner the run was placed on, when it says more than the runtime kind. */
+  runner?: string;
   wallTimeMs: number;
   cpuSeconds: number | null;
   peakMemoryBytes: number | null;
   avgMemoryBytes: number | null;
   costUsd: number | null;
-  costSource: 'runtime' | 'rate_table' | null;
+  /** Where the cost came from: the runtime's own figure, the provider's price, the operator's runner rate, or the `PROPR_COMPUTE_RATES` table. */
+  costSource: 'runtime' | 'provider_price' | 'runner_rate' | 'rate_table' | null;
 }
 
 export interface AgentRuntimeSummary {

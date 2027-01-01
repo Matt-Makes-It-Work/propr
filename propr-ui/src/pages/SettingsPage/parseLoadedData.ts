@@ -1,5 +1,5 @@
 import { DEFAULT_MAX_PROVIDER_REPLACEMENTS, parseUsageTipsSettings } from '@propr/shared';
-import { AgentConfig, SummarizationSettings } from '../../api/proprApi';
+import { AgentConfig, type AgentCliVersionState, SummarizationSettings } from '../../api/proprApi';
 import { Settings } from './types';
 import { agentTankModeFromLegacyEnabled, isAgentTankMode, normalizeEpicSubPrCoverage, normalizeReviewContextBudgetPercent, normalizeReviewRepositoryAccess } from '@propr/shared';
 
@@ -10,11 +10,11 @@ export const MAX_PLAN_UNATTENDED_MAX_ISSUES = 1000;
 // Helper function to determine default agent alias
 function resolveDefaultAgentAlias(savedAlias: string | undefined, enabledAgents: AgentConfig[]): string {
   if (savedAlias) return savedAlias;
-  if (enabledAgents.length === 0) return '';
-  const claudeAgent = enabledAgents.find((a: AgentConfig) =>
+  const defaultCandidates = enabledAgents.filter(agent => agent.type !== 'dot');
+  const claudeAgent = defaultCandidates.find((a: AgentConfig) =>
     a.alias.toLowerCase() === 'claude' || a.alias.toLowerCase().includes('claude')
   );
-  return claudeAgent ? claudeAgent.alias : enabledAgents[0].alias;
+  return claudeAgent?.alias ?? defaultCandidates[0]?.alias ?? '';
 }
 
 interface SettingsApiData {
@@ -30,6 +30,8 @@ interface SettingsApiData {
   default_agent_alias?: string;
   github_user_whitelist?: string[];
   usage_tips_enabled?: boolean;
+  plugin_outbound_endpoint_limit?: number;
+  plugin_chat_destination_limit?: number;
   clean_branch_update_mode?: 'off' | 'failing_or_active' | 'all_open';
   auto_resolve_merge_conflicts?: boolean;
   followup_requires_assignment?: boolean;
@@ -134,20 +136,18 @@ export function planIssueLimitToSave(value: string): { plan_unattended_max_issue
   return Number.isSafeInteger(limit) && limit <= MAX_PLAN_UNATTENDED_MAX_ISSUES ? { plan_unattended_max_issues: limit } : {};
 }
 
-/** The spend cap, agent watchdog and agent network overrides as sent on save. */
-export function runLimitSettingsToSave(settings: Settings) {
-  return {
-    ...costCapToSave(settings.default_max_cost_usd),
-    ...planCostCeilingToSave(settings.default_max_plan_cost_usd),
-    ...planIssueLimitToSave(settings.plan_unattended_max_issues),
-    agent_stall_timeout_ms: settings.agent_stall_timeout_ms,
-    agent_tool_stall_timeout_ms: settings.agent_tool_stall_timeout_ms,
-    agent_degenerate_output_limit: settings.agent_degenerate_output_limit,
-    agent_network_mode: settings.agent_network_mode,
-    agent_network_mode_enforced: settings.agent_network_mode_enforced,
-    agent_network_allow: settings.agent_network_allow,
-    agent_network_ignore_repository_allow: settings.agent_network_ignore_repository_allow
-  };
+/** Convert one edited form field to its wire representation. */
+export function settingDraftToSave(name: string, value: string | number | boolean): Record<string, unknown> {
+  if (name === 'worker_concurrency') {
+    if (!value) return {};
+    const concurrency = parseInt(String(value));
+    if (isNaN(concurrency)) throw new Error('Worker concurrency must be a number');
+    return { worker_concurrency: concurrency };
+  }
+  if (name === 'default_max_cost_usd') return costCapToSave(String(value));
+  if (name === 'default_max_plan_cost_usd') return planCostCeilingToSave(String(value));
+  if (name === 'plan_unattended_max_issues') return planIssueLimitToSave(String(value));
+  return { [name]: value };
 }
 
 /** Shared defaults for the initial form and for settings omitted by older servers. */
@@ -196,6 +196,8 @@ function buildSettings(settingsData: SettingsApiData, enabledAgents: AgentConfig
     planner_peer_review_max_cycles: settingsData.planner_peer_review_max_cycles ?? 1,
     planner_generation_model: settingsData.planner_generation_model || '',
     default_agent_alias: resolveDefaultAgentAlias(settingsData.default_agent_alias, enabledAgents),
+    plugin_outbound_endpoint_limit: settingsData.plugin_outbound_endpoint_limit,
+    plugin_chat_destination_limit: settingsData.plugin_chat_destination_limit,
     clean_branch_update_mode: settingsData.clean_branch_update_mode ?? 'off',
     auto_resolve_merge_conflicts: settingsData.auto_resolve_merge_conflicts ?? false,
     followup_requires_assignment: settingsData.followup_requires_assignment === true,
@@ -236,7 +238,12 @@ export function parseLoadedData(results: any[]) {
     ignoreKeywords: (ignoreData as { followup_ignore_keywords?: string[] }).followup_ignore_keywords || [],
     prLabel: (pLabelData as { pr_label?: string }).pr_label || 'propr',
     primaryLabels: (pLabelsData as { primary_processing_labels?: string[] }).primary_processing_labels || ['AI'],
-    agents: agentsList,
+    agents: agentsList.map(agent => {
+      const state = (aData.cliVersionStates as AgentCliVersionState[] | undefined)?.find(
+        row => row.agentId === agent.id && row.type === agent.type && row.alias === agent.alias,
+      );
+      return { ...agent, verifiedCliVersion: state?.reviewCliVersion };
+    }),
     summarizationSettings: {
       enabled: summarizationData.enabled || false,
       agent_alias: summarizationData.agent_alias || '',

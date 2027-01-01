@@ -9,6 +9,98 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Earlier auto-merge branch updates (opt-in).** With `auto_merge.require_up_to_date`,
+  `update_before_ci` lets the next eligible ordinary PR update before waiting for
+  its old-head CI. The same turn and update limits apply; the updated head must
+  pass all merge gates including its own CI.
+- **Official plugins.** Administrators can install, configure and enable 12
+  built-in plugins from the **Plugins** page: Slack, Discord, Microsoft Teams,
+  outbound webhooks, Linear, Jira Cloud, Sentry, Notion, Cloudflare and Vercel
+  preview deployments, and Hetzner Cloud and Fly Machines runner providers.
+  The plugins support notifications, signed events, ticket hand-off and sync,
+  linked Notion context, preview deployments and on-demand runner provisioning.
+  Connections, repository mappings and permissions are configured per plugin;
+  see the [official plugin catalog](docs/docs/plugins/catalog.md).
+- **Start and follow up on work from Slack, Discord, Linear and Jira.** Slack
+  app mentions and Discord thread commands can start work, and linked threads
+  can request status or add instructions without a task ID. Linear and Jira
+  tickets use the trigger label to start work and signed ticket comments to
+  request status or follow up on linked work. Independent repository-scoped
+  actor grants control each action; notification-only webhooks cannot receive
+  commands, and ordinary chat does not authorize work. New tracker installs
+  require listed actors for label-triggered intake; existing installs retain
+  their previous project-editor policy until explicitly changed. See the
+  [Slack](docs/docs/plugins/slack.md), [Discord](docs/docs/plugins/discord.md),
+  [Linear](docs/docs/plugins/linear.md) and [Jira](docs/docs/plugins/jira.md)
+  setup guides.
+- **Dot agent (experimental).** Connect Dots as external coding agents through
+  the separate, scoped MCP worker endpoint while ProPR retains Git and task
+  orchestration. Name each separately authorized connection, optionally pin
+  repositories to one or more Dots, or let eligible Dots take round-robin turns.
+  An optional authenticated SMTP email wake nudges a compatible Dot to check
+  the queue, without sending task details. Polling remains the fallback. See
+  [Dot agent setup](docs/docs/features/dot-agent.md).
+- **`/preview` on pull requests.** Request capture-only visual evidence for the
+  accepted PR head without committing, pushing or deploying. Bare `/preview`
+  uses the repository's configured formats; `/preview image` and `/preview video`
+  select PNG or MP4 with optional guidance. Standalone capture requires visual
+  previews enabled, a provisioned local Docker capture image and a repository
+  recipe. See [visual previews](docs/docs/features/visual-previews.md#capture-an-existing-pr-without-changing-it).
+- **Model catalog updates without a ProPR upgrade.** **Coding agents** reports
+  whether the official model feed has a newer revision and when it last changed.
+  Administrators can apply the update explicitly, then select new models per
+  agent. Existing selections, credentials and images do not change; models that
+  need a newer CLI still require an appropriate image or runner CLI update. See
+  [updating the model list](docs/docs/features/agents-and-models.md#update-the-model-list).
+
+- **Automatic provider account selection**: opt in per physical coding-agent provider to rotate new tasks across eligible accounts with the selected model. Verified applicable subscription quota informs rotation for Codex, Claude, Antigravity and Grok; missing quota, OpenCode, Vibe and Pi use round robin. Existing account pins and cross-agent synthetic pools are unchanged.
+
+- **Claude Opus 5.6 and Claude Sonnet 5.6**: added to the Claude model catalog
+  (`llm-claude-opus56`, `llm-claude-sonnet56`, 1M context). Opus 5.6 is now the
+  default Claude model and the target of the plain `opus` alias; Sonnet 5.6 is
+  the target of `sonnet`. Both keep the 5.5 prices ($4 / $20 and $2 / $10 per
+  MTok). Claude Opus 5.5 and Claude Sonnet 5.5 move to legacy and stay
+  selectable through `llm-claude-opus55`, `llm-claude-sonnet55` and their
+  explicit aliases. Claude agents still defaulting to Opus 5.5 (or Opus 5) are
+  migrated once when first offered 5.6. To stay on Opus 5.5, select it as the
+  agent default; later restarts preserve that choice. With Claude or Pi's
+  Anthropic provider, Opus 5.6 requires 30-day data retention unless Anthropic
+  confirms your organization qualifies for zero data retention (ZDR).
+  Both models require Claude Code 2.1.354 or later. ProPR bundles 2.1.357
+  as a one-time exception to its stable-only policy (npm `latest`, not `stable`,
+  at the time of the bump). Accounts with an older CLI pin keep their
+  existing default until they upgrade; 5.5 remains selectable afterwards.
+  Antigravity and OpenCode keep their 5.5 entries.
+- **Pi Claude Opus 5.6 and Claude Sonnet 5.6**: added to the Pi catalog as
+  `pi-anthropic/claude-opus-5-6` (`llm-pi-opus56`, `pi-opus56`) and
+  `pi-anthropic/claude-sonnet-5-6` (`llm-pi-sonnet56`, `pi-sonnet56`), 1M
+  context, for Pi 1.11.0 or later. Pi Claude Opus 5.5 and Sonnet 5.5 move to
+  legacy and stay selectable through `llm-pi-opus55` and `llm-pi-sonnet55`.
+- **Runners: agent runs on other machines.** A machine with Docker joins an
+  instance with `propr runner join <url> --token <token> --no-connect && propr runner install`
+  (a systemd unit on Linux, a launchd user agent on macOS). It dials out, so it
+  works behind NAT with no inbound ports. Agents list runners in order of
+  preference, and a run spills to the next runner after
+  `PROPR_AGENT_RUNNER_SPILL_SECONDS` (default 60).
+  - Runner output is spooled on disk and replayed in order after a dropped
+    connection. A run that loses its runner past the grace window (3 minutes)
+    is removed by the runner itself before its slot is reused.
+  - Provider plugins (Hetzner Cloud servers, one-off Fly Machines) start
+    machines on demand and destroy them when idle.
+  - Each run's compute cost is priced at its runner's operator rate, the
+    provider's price or `PROPR_COMPUTE_RATES`, and shows its source.
+  - Runners are managed in **Settings > Runners**, with `propr runner` and with
+    the MCP runner tools.
+  - Supported runner hosts: Linux `amd64` native and recommended; Apple
+    Silicon macOS through Docker Desktop emulation (the runner is shown as
+    emulated). Native `arm64` images are not available yet.
+  - See the new [Runner architecture](docs/docs/architecture/runners.md),
+    [Operate runners](docs/docs/operations/runner-operations.md) and
+    [Runner acceptance](docs/docs/operations/runner-acceptance.md) pages. A
+    `Runner End-to-End` CI job drives a runner against a second Docker
+    daemon, and `test/remoteRunner.live.test.ts` drives a real runner on a
+    second host over SSH. (#4076, #4092)
+
 - **Visual previews on Fly and local Docker.** The agent image now includes
   headless Chromium's system libraries and fonts (the list Sprite setup
   installs) and a static `ffmpeg` with libx264, so screenshots and H.264
@@ -54,8 +146,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   it as completed when the plan lands. Labels and comments on it start no
   task. (#4073)
 
+- **Gemini Helium (Antigravity)**: Google's successor to Gemini 4 Hydrogen,
+  released 2026-12-18, is in the Antigravity catalog as
+  `antigravity-gemini-helium` (label `llm-antigravity-helium`, alias `helium`,
+  512K context). It requires Antigravity CLI 1.6.1 or later and passes the
+  selected Low, Medium, High (default), or Extra High effort to `agy`. Token
+  costs are estimates based on Google's standard global API rates, not
+  Antigravity plan charges. Gemini 4 Hydrogen stays the ProPR default. (#4374)
+
 ### Changed
 
+- The agent image now bundles Antigravity CLI 1.6.7 and Mistral Vibe 3.2.10.
+  Vibe fixes headless JSON and text output for large conversation histories.
+  ProPR keeps `VIBE_HEADLESS_KEEP_PROCESSES=false` so background processes
+  stop when a headless run finishes successfully.
+
+- **Bundled agent versions (December 22 update).** Pi 1.11.0, with ProPR's own
+  `@earendil-works/pi-ai` moved to 1.11.0 to match Pi. Pi 1.11.0 adds Claude
+  Opus 5.6 and Sonnet 5.6 to its `anthropic` provider. The CLI flags ProPR
+  passes and Pi's built-in login providers are unchanged.
+- **Bundled Antigravity CLI 1.6.2 (December 22 update).** The agent image
+  pins Antigravity CLI 1.6.2 (release `5702762789470208`, SHA-512 checked
+  against the official release manifest). Model labels, aliases and other
+  agent versions are unchanged. For ProPR's headless runs, print mode (`-p`)
+  no longer hangs, `--print-timeout` also bounds slash commands such as the
+  goal launch, `--model` is no longer overridden by a model in `--settings`,
+  an edit with no replacement text is rejected, and up to 16 tool calls run
+  in parallel. Gemini Helium is now built into the binary's model catalog.
+  From 1.6.2 a saved `allow` rule no longer overrides an `ask` rule for the
+  same target; the permissions ProPR writes for repository inspection have
+  no `ask` rules, so its runs cannot wait for an approval.
+- **Bundled agent versions (December 19 update).** Claude Code 2.1.352 (npm
+  `stable`), Codex 0.179.0, Antigravity CLI 1.6.1, OpenCode 2.6.6, Mistral
+  Vibe 3.2.7 and Grok CLI 2.0.25 (pinned to the SHA-256 published in xAI's
+  feed). Model labels, aliases and legacy models are unchanged. Antigravity
+  1.6 no longer puts line numbers in front of `read_file` output, so task logs
+  show file contents without them. The 1.6.1 account model list drops the
+  "4" from Gemini element model names ("Gemini Neon (High)"), so runs that
+  report either spelling are matched to Hydrogen, Neon, Carbon or Helium.
+  From Claude Code 2.1.348, `claude -p` stops instead of resuming a goal
+  session started on a Claude subscription if the agent has since been
+  switched to a Console API key. (#4373)
 - **Bundled agent versions (December 15 update).** Claude Code 2.1.345 (npm
   `stable`) and Antigravity CLI 1.5.31. Model labels, aliases and legacy
   models are unchanged. Antigravity 1.5.31 runs a non-default model family at
@@ -101,6 +232,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A suspended GitHub App installation is no longer reported as a bad relay
+  token.** With relay auth (`PROPR_GH_RELAY_TOKEN`), every refused token
+  request said "Check PROPR_GH_RELAY_TOKEN". ProPR Connect pauses a shared-App
+  installation whose events no instance consumes, which can happen after you
+  switch from Connect to polling. The error now says Connect is lifting the
+  pause and when to retry. Your next token request lifts it, so a polling
+  instance recovers by itself. A suspension Connect will not lift points to the
+  installation's GitHub settings, and GitHub permission refusals are reported
+  as GitHub's.
+
 - **Antigravity no longer defaults to the discontinued Gemini 3.8 Flash.**
   agy rejects `gemini-3.8-flash-*`, so every Antigravity run without an
   explicit model failed. Gemini 3.8 Flash is gone from the catalog and new
@@ -109,6 +250,65 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   saved selections, the `flash38` alias and `llm-antigravity-flash38` labels
   run on Hydrogen at the saved effort. Old reports still show Gemini 3.8
   Flash. (#4151)
+
+### Upgrade notes
+
+- **Required for every 0.9.4 → 0.9.5 upgrade: BullMQ 5 to 6.** This is a
+  coordinated stop/start, **not a rolling upgrade**, even when agent-run
+  admission is disabled. Fence new intake and scheduled work, drain active
+  jobs (including remote agent runs), and stop every API, daemon, worker,
+  indexing worker, all-in-one instance and external producer or consumer that
+  touches the queues. With all writers stopped, take and verify restorable,
+  consistent **Redis and SQLite snapshots** before any queue or database
+  migration. Check each Redis endpoint/database and custom queue, preserve
+  intentionally paused work and inspect any external repeat schedules as
+  described in the [BullMQ queue upgrade guide](docs/docs/operations/bullmq-upgrade.md).
+  Start only matching v6 binaries, verify queue health and a controlled task,
+  then restore intake. Never mix v5 and v6, flush Redis, or point v5 at Redis
+  data written by v6. To roll back after v6 writes, quiesce all processes,
+  restore both matched pre-upgrade snapshots and old binaries together, and
+  reconcile any later work before reopening intake.
+- **Coordinated drain for the admission protocol change.** Agent-run
+  admission moves from `nested-v1` (0.9.4) to `runners-v2`, one ledger with
+  per-runner limits for every runner. Old and new processes refuse each
+  other's configuration, so **do not roll** across this upgrade. On an
+  instance with admission on (`PROPR_AGENT_RUN_LIMIT` and `PROPR_INSTANCE_ID`,
+  or Hosted):
+  1. Stop new intake and every source of new executions: scheduled work, API
+     analysis and indexing.
+  2. Let running work finish, or cancel it. Wait until `propr admission` shows
+     no holders, nested executions, waiting launches or deferred jobs.
+  3. Stop **every** API, worker and indexing worker process. Confirm no
+     execution survives on any runner: Docker containers labelled
+     `propr.agent-admission.instance`, Sprites sessions, Fly Machines.
+  4. After the matched Redis and SQLite snapshots above are verified, delete
+     only the instance's admission configuration key,
+     `propr:agent-admission:{sha256(PROPR_INSTANCE_ID)}:config`, in the
+     instance's Redis database.
+  5. Deploy the new version to every process with the same limits and
+     generation. Complete the BullMQ pre-start checks, start matching binaries,
+     verify queue health and capacity, and only then reopen intake.
+
+  For rollback, first drain the admission ledger and resolve all surviving
+  runner resources with the existing version. The BullMQ rollback requirements
+  above take precedence over an in-place admission key reset: do not put old
+  binaries on v6-written Redis data.
+  Instances without admission skip this additional admission-ledger procedure,
+  but must still complete the coordinated BullMQ upgrade. The full
+  admission procedure is in
+  [Agent-run capacity: rolling restarts with mixed versions](docs/docs/operations/agent-run-capacity.md#rolling-restarts-with-mixed-versions).
+- **Runner protocol v2.** Runners that joined a pre-release build of this
+  version must be upgraded together with the instance. Disable them, upgrade
+  the instance, run `npm install -g propr-cli@<version>` on each runner,
+  restart its service, then run **Test connection**. An instance refuses a
+  runner whose protocol version it does not support, and the message names
+  both versions.
+- **Runner settings.** To place runs on joined machines, set `API_PUBLIC_URL`
+  (or `PROPR_RUNNER_INSTANCE_URL`) to a URL runners can reach, which must
+  forward WebSocket upgrades on `/api/runners/connect`. Also set
+  `PROPR_REMOTE_RUNNER_IMAGE` to the agent image by digest. Existing agents
+  keep their single runtime: nothing is placed on a runner until an agent
+  lists it.
 
 ## [0.9.4] - 2026-12-01
 

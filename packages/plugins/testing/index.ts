@@ -1,7 +1,7 @@
 import { createHmac } from 'node:crypto';
 import {
   defaultPluginSettings, pluginCommandTaskInstruction, type PluginManifest,
-  PLUGIN_CONNECTION_URL, PLUGIN_PERMISSIONS, PLUGIN_PROPR_OPERATIONS, PLUGIN_STATE_LIMITS, PluginSdkError, pluginOutboundHosts, pluginSecretUrlProblem,
+  PLUGIN_CONNECTION_URL, PLUGIN_PERMISSIONS, PLUGIN_PROPR_OPERATIONS, PLUGIN_STATE_LIMITS, checkedPluginStatePairChanges, PluginSdkError, pluginOutboundHosts, pluginSecretUrlProblem,
   type PluginConnection, type PluginContext, type PluginHttpRequestInit, type PluginHttpResponse, type PluginJsonValue, type PluginLogLevel, type PluginLogLine,
   type PluginPermission, type PluginProprClient, type PluginProprOperation, type PluginSettings, type PluginSettingValues,
 } from '@propr/shared';
@@ -53,6 +53,12 @@ export interface TestPluginContextOptions {
   propr?: Answers;
   /** Initial state. */
   state?: Record<string, PluginJsonValue>;
+  /**
+   * Secret inputs of the call (a runner provider's enrolment token and instance
+   * URL): as in the real context, `ctx.state` refuses a value containing one
+   * and log lines show them redacted.
+   */
+  secretInputs?: readonly string[];
 }
 
 export interface TestPluginContext {
@@ -71,6 +77,8 @@ const placeholders: { [K in PluginProprOperation]: (...args: never[]) => unknown
   getPullRequest: (repository: string, number: number) => ({ repository, number, title: '', state: 'open', url: '', labels: [], author: null, createdAt: '', updatedAt: '', draft: false, merged: false, headRef: '', baseRef: '', headSha: '' }),
   getIssue: (repository: string, number: number) => ({ repository, number, title: '', state: 'open', url: '', labels: [], author: null, createdAt: '', updatedAt: '' }),
   getTask: (taskId: string) => ({ taskId, repository: 'owner/repo', kind: 'implementation', issueNumber: null, prNumber: null, state: null, model: null, createdAt: '' }),
+  getLinkedWork: () => ({ state: 'none' }),
+  followUpLinkedWork: () => ({ state: 'unavailable' }),
   listEvents: () => [],
   createIssue: (repository: string) => ({ repository, number: 1, url: '' }),
   createTask: (repository: string, issueNumber: number) => ({ repository, issueNumber, jobId: `issue-${repository.replace('/', '-')}-${issueNumber}` }),
@@ -112,7 +120,7 @@ function signed(init: PluginHttpRequestInit, connection: string | undefined, sec
   return { ...init, headers: { ...headers, [header.toLowerCase()]: `${prefix}${hmac.digest('hex')}` } };
 }
 
-function stateStore(state: Map<string, PluginJsonValue>): PluginContext['state'] {
+function stateStore(state: Map<string, PluginJsonValue>, secrets: readonly string[] = []): PluginContext['state'] {
   const size = (skip?: string) => [...state].reduce((sum, [key, value]) => (key === skip ? sum : sum + Buffer.byteLength(JSON.stringify(value))), 0);
   const check = (key: unknown) => {
     if (typeof key !== 'string' || !key.length || key.length > PLUGIN_STATE_LIMITS.keyLength || !/^[\x21-\x7e]+$/.test(key)) throw new PluginSdkError('invalid_input', 'Invalid state key');
@@ -120,6 +128,10 @@ function stateStore(state: Map<string, PluginJsonValue>): PluginContext['state']
   };
   const put = (key: string, value: PluginJsonValue) => {
     check(key);
+    const text = `${key}\u0000${JSON.stringify(value) ?? ''}`;
+    if (secrets.some(secret => secret && (text.includes(secret) || text.includes(encodeURIComponent(secret)) || text.includes(Buffer.from(secret).toString('base64'))))) {
+      throw new PluginSdkError('invalid_input', 'ctx.state cannot store the enrolment token or the instance URL of a runner provider call');
+    }
     const bytes = Buffer.byteLength(JSON.stringify(value) ?? '');
     if (bytes > PLUGIN_STATE_LIMITS.valueBytes) throw new PluginSdkError('state_limit', 'State value too large');
     if (!state.has(key) && state.size + 1 > PLUGIN_STATE_LIMITS.keys) throw new PluginSdkError('state_limit', 'Too many state keys');
@@ -134,6 +146,18 @@ function stateStore(state: Map<string, PluginJsonValue>): PluginContext['state']
       const next = change(structuredClone(state.get(check(key))));
       if (next !== undefined) put(key, next);
       return structuredClone(state.get(key));
+    },
+    async updatePair(keys,change) {
+      if(!Array.isArray(keys)||keys.length!==2||keys[0]===keys[1]||typeof change!=='function')throw new PluginSdkError('invalid_input','updatePair needs two distinct keys and a synchronous callback');
+      const [first,second]=keys.map(check);
+      const changes=checkedPluginStatePairChanges(change([structuredClone(state.get(first)),structuredClone(state.get(second))]));
+      if(!changes)return;
+      const before=new Map(state);
+      const actions=[{key:first,change:changes[0]},{key:second,change:changes[1]}];
+      try{
+        for(const item of actions)if(item.change!==undefined)state.delete(item.key);
+        for(const item of actions)if(item.change?.kind==='set')put(item.key,item.change.value);
+      }catch(error){state.clear();for(const [key,value] of before)state.set(key,value);throw error;}
     },
     delete: async key => state.delete(check(key)),
     keys: async (prefix = '') => [...state.keys()].filter(key => key.startsWith(prefix)).sort(),
@@ -208,15 +232,17 @@ export function createTestPluginContext(options: TestPluginContextOptions = {}):
     };
   };
 
+  const secrets = (options.secretInputs ?? []).filter(Boolean);
+  const redact = (text: string) => secrets.reduce((value, secret) => value.split(secret).join('[REDACTED]'), text);
   const write = (level: PluginLogLevel) => (message: string, fields?: Record<string, unknown>) => {
-    logs.push({ level, message: String(message), ...(fields ? { fields: JSON.parse(JSON.stringify(fields)) as Record<string, PluginJsonValue> } : {}), at: Date.now() });
+    logs.push({ level, message: redact(String(message)), ...(fields ? { fields: JSON.parse(redact(JSON.stringify(fields))) as Record<string, PluginJsonValue> } : {}), at: Date.now() });
   };
 
   const ctx: PluginContext = {
     pluginId: options.pluginId ?? 'test-plugin',
     settings: structuredClone(options.settings ?? {}),
     repositories: options.repositories ? [...options.repositories] : null,
-    propr, http, state: stateStore(state),
+    propr, http, state: stateStore(state, options.secretInputs),
     log: { debug: write('debug'), info: write('info'), warn: write('warn'), error: write('error') },
     signal: new AbortController().signal,
   };
@@ -247,3 +273,5 @@ export function testCommandInstruction(manifest: PluginManifest, command: string
     settings: options.settings ?? defaultPluginSettings(manifest.settings), repository: options.repository ?? 'owner/repo',
   });
 }
+
+export * from './runnerProvider.js';

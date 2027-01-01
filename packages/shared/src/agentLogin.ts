@@ -1,6 +1,7 @@
 import type { AgentType } from './modelDefinitions.js';
 import { ANTIGRAVITY_TOKEN_FILE } from './antigravityKeyringLogin.js';
 import { isPiKeyOnlyProvider } from './piProviders.js';
+import { claudeCodeConnectorEnvironment, CLAUDE_CODE_CONNECTOR_SETTINGS_ARGS } from './claudeCodeConnectors.js';
 
 /**
  * Portable prefix used for credential directories created by ProPR.
@@ -84,25 +85,39 @@ fi
 // which need not be writable by the login user. A private server keeps the
 // selected XDG data store for credentials without needing that service file.
 // Probe inside the image (1.x has no --standalone), never reading the PTY.
+//
+// OpenCode 2 keeps the login as a row of opencode.db, whose fresh schema is
+// over the 1 MiB a returned login file may be. A remote login (a disposable
+// home, never a user's own store) sets OPENCODE_LOGIN_COMPACT_ENV, and the
+// database is then cut down to the credential store the runs read.
 const OPENCODE_LOGIN_COMMAND = `
 version="$(opencode --version </dev/null)" || exit $?
 case "$version" in
   1.*|"opencode v1."*) exec opencode auth login ;;
-  *) exec opencode auth login --standalone ;;
 esac
+opencode auth login --standalone || exit $?
+if [ "\${PROPR_OPENCODE_LOGIN_COMPACT:-}" = 1 ]; then
+  python3 -I -B /opt/propr/opencode-credentials.py compact "$HOME/.local/share/opencode/opencode.db" || exit $?
+fi
 `;
+
+/** Set in a remote login's environment: the OpenCode 2 login database is compacted (see OPENCODE_LOGIN_COMMAND). */
+export const OPENCODE_LOGIN_COMPACT_ENV = 'PROPR_OPENCODE_LOGIN_COMPACT';
 
 export const AGENT_LOGIN_DESCRIPTORS = {
   claude: {
     type: 'claude',
     containerConfigPath: '/home/node/.claude',
-    command: ['claude', 'auth', 'login'],
+    // Use the root option before the auth subcommand. The pinned CLI loads
+    // inline settings before auth dispatch; an env-only denial is insufficient.
+    command: ['claude', ...CLAUDE_CODE_CONNECTOR_SETTINGS_ARGS, 'auth', 'login'],
     // Claude Code 2.1+ prints a compacted `oauth/authorize?<scopes><challenge>`
     // sign-in link by default; ask for the full URL (client_id, redirect_uri,
     // code_challenge and state) so the link in the session output is the one
     // the CLI's own OAuth flow is waiting on, on every runtime.
     environment: {
       CLAUDE_CODE_FULL_SIGN_IN_LINK: '1',
+      ...claudeCodeConnectorEnvironment('claude'),
     },
   },
   codex: {

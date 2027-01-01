@@ -31,21 +31,21 @@ cd "$REPO_ROOT"
 
 # --- Config -------------------------------------------------------------------
 DOCKERHUB_NS="${DOCKERHUB_NS:-propr}"
-CLAUDE_CLI_VERSION="${CLAUDE_CLI_VERSION:-2.1.345}"
-CODEX_CLI_VERSION="${CODEX_CLI_VERSION:-0.178.0}"
-ANTIGRAVITY_CLI_VERSION="${ANTIGRAVITY_CLI_VERSION:-1.5.32}"
-ANTIGRAVITY_CLI_RELEASE_ID="${ANTIGRAVITY_CLI_RELEASE_ID:-6473668667244544}"
-ANTIGRAVITY_CLI_SHA512="${ANTIGRAVITY_CLI_SHA512:-f6ad9a71eaedf44327e9923336b5997566d2c42a960871b7dc900b38fd6a8087b37f5d2a69d155ef885292c76de655cd70d0c4c29c9e0f5592bb7f6895125545}"
-OPENCODE_CLI_VERSION="${OPENCODE_CLI_VERSION:-2.5.1}"
-VIBE_CLI_VERSION="${VIBE_CLI_VERSION:-3.2.4}"
-GROK_CLI_VERSION="${GROK_CLI_VERSION:-2.0.21}"
-PI_CLI_VERSION="${PI_CLI_VERSION:-1.10.0}"
+CLAUDE_CLI_VERSION="${CLAUDE_CLI_VERSION:-2.1.357}"
+CODEX_CLI_VERSION="${CODEX_CLI_VERSION:-0.180.0}"
+ANTIGRAVITY_CLI_VERSION="${ANTIGRAVITY_CLI_VERSION:-1.6.7}"
+ANTIGRAVITY_CLI_RELEASE_ID="${ANTIGRAVITY_CLI_RELEASE_ID:-6098544143237120}"
+ANTIGRAVITY_CLI_SHA512="${ANTIGRAVITY_CLI_SHA512:-2de21550d8eebf98b21e7c5bbb430dadece3dc66a1ae021cab3feeab2fe42b76fc5729f446f4d7158f645225034b78465dcbdbcda4b7cab20500744de58fba6b}"
+OPENCODE_CLI_VERSION="${OPENCODE_CLI_VERSION:-2.7.0}"
+VIBE_CLI_VERSION="${VIBE_CLI_VERSION:-3.2.10}"
+GROK_CLI_VERSION="${GROK_CLI_VERSION:-2.0.31}"
+PI_CLI_VERSION="${PI_CLI_VERSION:-1.12.0}"
 # Keep this default identical to the ARG default in Dockerfile.agent: only the
 # Dockerfile literal participates in the agent bundle content hash, so a
 # mismatch here would ship a different Agent Tank build under an existing tag.
 # `assert_agent_tank_version_matches_pin` enforces that, including for an
 # environment override, rather than trusting the convention.
-AGENT_TANK_CLI_VERSION="${AGENT_TANK_CLI_VERSION:-0.10.0}"
+AGENT_TANK_CLI_VERSION="${AGENT_TANK_CLI_VERSION:-0.11.0}"
 PUSH_LATEST="${PUSH_LATEST:-true}"
 
 VERSION="$(node -p "require('./package.json').version")"
@@ -65,9 +65,43 @@ IMAGE_LICENSES="${IMAGE_LICENSES:-$PACKAGE_LICENSE}"
 
 AGENT_BUNDLE_CONTENT_FILES=(
   Dockerfile.agent
+  packages/cli/src/commands/runnerCommands.ts
+  packages/cli/src/commands/runnerDialOutCommands.ts
+  packages/cli/src/runner/attach.ts
+  packages/cli/src/runner/backend.ts
+  packages/cli/src/runner/dialOut.ts
+  packages/cli/src/runner/dockerBackend.ts
+  packages/cli/src/runner/egress.ts
+  packages/cli/src/runner/forwardSidecar.ts
+  packages/cli/src/runner/joinConfig.ts
+  packages/cli/src/runner/processBackend.ts
+  packages/cli/src/runner/runner.ts
+  packages/cli/src/runner/runtimeImages.ts
+  packages/cli/src/runner/serviceInstall.ts
+  packages/cli/src/runner/spool.ts
+  packages/cli/src/runner/stdioChannel.ts
+  packages/cli/src/runner/transientSpool.ts
+  packages/cli/src/utils/positiveInteger.ts
+  packages/shared/src/agentRunDocker.ts
+  packages/shared/src/agentRunners.ts
+  packages/shared/src/claudeCodeConnectors.ts
+  packages/shared/src/computeUsageParsers.ts
+  packages/shared/src/egressAllowlist.ts
+  packages/shared/src/egressBridge.ts
+  packages/shared/src/egressConnect.ts
+  packages/shared/src/egressProxy.ts
+  packages/shared/src/egressStats.ts
+  packages/shared/src/pluginRunnerProviders.ts
+  packages/shared/src/remoteRunners.ts
+  packages/shared/src/runnerEgress.ts
+  packages/shared/src/runnerExports.ts
+  packages/shared/src/runnerProtocol.ts
+  packages/shared/src/runnerTransport.ts
+  packages/shared/src/tarArchive.ts
+  packages/cli/src/agentRunner.ts
   scripts/agent-entrypoint.sh
   scripts/agent-tank-runtime.mjs
-  patches/agent-tank-0.10.0.patch
+  patches/agent-tank-0.11.0.patch
   scripts/claude-entrypoint.sh
   scripts/codex-entrypoint.sh
   scripts/antigravity-entrypoint.sh
@@ -76,6 +110,7 @@ AGENT_BUNDLE_CONTENT_FILES=(
   scripts/privileged-post-task.sh
   scripts/task-file-transfer.py
   scripts/oauth_refresh_policy.py
+  scripts/propr-pnpm-seed-consumer.cjs
   scripts/opencode-run.sh
   scripts/vibe-entrypoint.sh
   scripts/vibe-prompt-file-runner.py

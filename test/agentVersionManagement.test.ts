@@ -66,6 +66,20 @@ function runBuildImagesGuard(
 }
 
 describe('agent version management', () => {
+    test('bundled CLI versions agree across the installer, image labels and runtime defaults', () => {
+        const dockerfile = fs.readFileSync(new URL('../Dockerfile.agent', import.meta.url), 'utf8');
+        const build = fs.readFileSync(new URL('../scripts/build-images.sh', import.meta.url), 'utf8');
+        for (const agent of ['antigravity', 'opencode', 'grok'] as const) {
+            const key = `${agent.toUpperCase()}_CLI_VERSION`;
+            const version = AGENT_DEFAULTS[agent].defaultCliVersion;
+            assert.strictEqual(AGENT_DEFAULT_VERSIONS[agent], version);
+            const pins = [...dockerfile.matchAll(new RegExp(`^ARG ${key}=(.+)$`, 'gm'))];
+            assert.deepStrictEqual(pins.map(match => match[1]), [version, version]);
+            assert.ok(build.includes(`${key}="\${${key}:-${version}}"`));
+        }
+        assert.ok(dockerfile.includes(`ARG GROK_CLI_PINNED_VERSION=${AGENT_DEFAULT_VERSIONS.grok}\n`));
+    });
+
     test('includes OpenCode in core agent configuration constants', () => {
         assert.ok(AGENT_TYPES.includes('opencode'));
         assert.strictEqual(CONTAINER_CONFIG_PATHS.opencode, '/home/node/.config/opencode');
@@ -73,8 +87,8 @@ describe('agent version management', () => {
         assert.strictEqual(AGENT_DEFAULTS.opencode.npmPackage, '@opencode/cli');
         assert.strictEqual(AGENT_CLI_PACKAGES.opencode, '@opencode/cli');
         assert.deepStrictEqual(AGENT_CLI_TAGS.opencode, ['latest', 'beta', 'dev']);
-        assert.strictEqual(AGENT_DEFAULTS.opencode.defaultCliVersion, '2.5.1');
-        assert.strictEqual(AGENT_DEFAULT_VERSIONS.opencode, '2.5.1');
+        assert.strictEqual(AGENT_DEFAULTS.opencode.defaultCliVersion, '2.7.0');
+        assert.strictEqual(AGENT_DEFAULT_VERSIONS.opencode, '2.7.0');
         assert.strictEqual(AGENT_IMAGE_NAME, 'propr/agent');
         assert.strictEqual(DEFAULT_AGENT_DOCKER_IMAGES.opencode, 'propr/agent:latest');
     });
@@ -104,8 +118,8 @@ describe('agent version management', () => {
         assert.ok((AGENT_TYPES as readonly string[]).includes('pi'));
         assert.strictEqual(AGENT_CLI_PACKAGES.pi, '@earendil-works/pi-coding-agent');
         assert.deepStrictEqual(AGENT_CLI_TAGS.pi, ['latest']);
-        assert.strictEqual(AGENT_DEFAULT_VERSIONS.pi, '1.10.0');
-        assert.strictEqual(getDefaultAgentCliVersionMatrix().pi, '1.10.0');
+        assert.strictEqual(AGENT_DEFAULT_VERSIONS.pi, '1.12.0');
+        assert.strictEqual(getDefaultAgentCliVersionMatrix().pi, '1.12.0');
     });
 
     test('resolves Pi versions against the scoped npm package', async () => {
@@ -114,25 +128,25 @@ describe('agent version management', () => {
             fetchedUrls.push(input.toString());
             return new Response(JSON.stringify({
                 name: '@earendil-works/pi-coding-agent',
-                'dist-tags': { latest: '1.10.1' },
+                'dist-tags': { latest: '1.12.0' },
                 versions: {
-                    '1.10.0': { name: '@earendil-works/pi-coding-agent', version: '1.10.0' },
-                    '1.10.1': { name: '@earendil-works/pi-coding-agent', version: '1.10.1' }
+                    '1.11.0': { name: '@earendil-works/pi-coding-agent', version: '1.11.0' },
+                    '1.12.0': { name: '@earendil-works/pi-coding-agent', version: '1.12.0' }
                 },
-                time: { '1.10.0': '2026-12-11T00:00:00.000Z', '1.10.1': '2026-12-14T00:00:00.000Z' }
+                time: { '1.11.0': '2026-12-21T00:00:00.000Z', '1.12.0': '2026-12-25T00:00:00.000Z' }
             }), { status: 200, headers: { 'content-type': 'application/json' } });
         }) as typeof fetch;
 
-        assert.strictEqual(await resolveVersion('pi', 'default'), '1.10.0');
-        assert.strictEqual(await resolveVersion('pi', 'tag', 'latest'), '1.10.1');
-        assert.strictEqual(await resolveVersion('pi', 'specific', '1.10.0'), '1.10.0');
+        assert.strictEqual(await resolveVersion('pi', 'default'), '1.12.0');
+        assert.strictEqual(await resolveVersion('pi', 'tag', 'latest'), '1.12.0');
+        assert.strictEqual(await resolveVersion('pi', 'specific', '1.11.0'), '1.11.0');
         assert.ok(fetchedUrls.length > 0);
         for (const url of fetchedUrls) assert.match(url, /\/@earendil-works%2Fpi-coding-agent$/);
 
         const available = await getAvailableVersions('pi');
         assert.strictEqual(available.packageName, '@earendil-works/pi-coding-agent');
-        assert.strictEqual(available.defaultVersion, '1.10.0');
-        assert.deepStrictEqual(available.availableTags, [{ tag: 'latest', version: '1.10.1' }]);
+        assert.strictEqual(available.defaultVersion, '1.12.0');
+        assert.deepStrictEqual(available.availableTags, [{ tag: 'latest', version: '1.12.0' }]);
     });
 
     test('the Pi CLI version is part of the unified bundle image tag', () => {
@@ -175,6 +189,10 @@ describe('agent version management', () => {
 
         assert.match(agentDockerfile, new RegExp(`^ARG OPENCODE_CLI_VERSION=${AGENT_DEFAULT_VERSIONS.opencode}$`, 'm'));
         assert.match(agentDockerfile, new RegExp(`^ARG VIBE_CLI_VERSION=${AGENT_DEFAULT_VERSIONS.vibe}$`, 'm'));
+        const rootPackage = JSON.parse(fs.readFileSync('package.json', 'utf8'));
+        const lock = JSON.parse(fs.readFileSync('package-lock.json', 'utf8'));
+        assert.strictEqual(rootPackage.dependencies['@anthropic-ai/claude-code'], AGENT_DEFAULT_VERSIONS.claude);
+        assert.strictEqual(lock.packages['node_modules/@anthropic-ai/claude-code'].version, AGENT_DEFAULT_VERSIONS.claude);
         const piPins = [...agentDockerfile.matchAll(/^ARG PI_CLI_VERSION=(.+)$/gm)].map(match => match[1]);
         assert.strictEqual(piPins.length, 2, 'the pi-cli stage and the final stage both pin PI_CLI_VERSION');
         assert.deepStrictEqual(new Set(piPins), new Set([AGENT_DEFAULT_VERSIONS.pi]));
@@ -282,8 +300,8 @@ describe('agent version management', () => {
         const agentDockerfile = fs.readFileSync('Dockerfile.agent', 'utf8');
 
         assert.match(agentDockerfile, /^ARG AGENT_PLATFORM=linux\/amd64$/m);
-        assert.match(agentDockerfile, /^ARG AGENT_NODE_VERSION=22\.\d+\.\d+$/m);
-        assert.match(agentDockerfile, /^FROM --platform=\$\{AGENT_PLATFORM\} node:\$\{AGENT_NODE_VERSION\}-bookworm-slim AS agent-base$/m);
+        assert.match(agentDockerfile, /^ARG AGENT_NODE_DEFAULT_VERSION=22\.\d+\.\d+$/m);
+        assert.match(agentDockerfile, /^FROM --platform=\$\{AGENT_PLATFORM\} node:22\.\d+\.\d+-bookworm-slim@sha256:[a-f0-9]{64} AS node-pinned$/m);
         assert.match(agentDockerfile, /^FROM --platform=\$\{AGENT_PLATFORM\} scratch AS final$/m);
         assert.match(agentDockerfile, /https:\/\/cli\.github\.com\/packages stable main/);
         assert.match(agentDockerfile, /^ARG GITHUBCLI_KEYRING_SHA256=[0-9a-f]{64}$/m);
@@ -342,14 +360,14 @@ describe('agent version management', () => {
     test('returns OpenCode package tags and default version metadata', async () => {
         globalThis.fetch = (async () => new Response(JSON.stringify({
             name: '@opencode/cli',
-            'dist-tags': { latest: '2.5.1', beta: '0.0.0-beta-19507', dev: '0.0.0-dev-1359' },
+            'dist-tags': { latest: '2.7.0', beta: '0.0.0-beta-19507', dev: '0.0.0-dev-1359' },
             versions: {
-                '2.5.1': { name: '@opencode/cli', version: '2.5.1' },
-                '2.5.0': { name: '@opencode/cli', version: '2.5.0' }
+                '2.7.0': { name: '@opencode/cli', version: '2.7.0' },
+                '2.5.1': { name: '@opencode/cli', version: '2.5.1' }
             },
             time: {
-                '2.5.1': '2026-06-25T00:00:00.000Z',
-                '2.5.0': '2026-06-24T00:00:00.000Z'
+                '2.7.0': '2026-12-29T08:43:09.858Z',
+                '2.5.1': '2026-06-25T00:00:00.000Z'
             }
         }), {
             status: 200,
@@ -360,9 +378,9 @@ describe('agent version management', () => {
 
         assert.strictEqual(metadata.agentType, 'opencode');
         assert.strictEqual(metadata.packageName, '@opencode/cli');
-        assert.strictEqual(metadata.defaultVersion, '2.5.1');
+        assert.strictEqual(metadata.defaultVersion, '2.7.0');
         assert.deepStrictEqual(metadata.availableTags, [
-            { tag: 'latest', version: '2.5.1' },
+            { tag: 'latest', version: '2.7.0' },
             { tag: 'beta', version: '0.0.0-beta-19507' },
             { tag: 'dev', version: '0.0.0-dev-1359' }
         ]);

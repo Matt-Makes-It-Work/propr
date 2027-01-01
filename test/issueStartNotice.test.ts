@@ -8,16 +8,22 @@ const pushBranch = mock.fn(noOp);
 const recordPushedBranch = mock.fn(noOp);
 const log = { debug() {}, info() {}, warn() {}, error() {} };
 let branchName = 'propr/42-fix';
+const legacyCreator = mock.fn(async () => ({ worktreePath: `/worktrees/${branchName}`, branchName }));
+const reservedCreator = mock.fn(async (..._args: unknown[]) => ({ worktreePath: `/worktrees/${branchName}`, branchName }));
+const assertAuthority = mock.fn(async (..._args: unknown[]) => undefined);
+// No staged local-stop scope is installed in this fixture: the real wrapper
+// executes and awaits the operation directly in that case.
+const withStagedLocalHostOperation = mock.fn(async (_authority: unknown, operation: () => Promise<unknown>) => operation());
 
 await mock.module('../src/jobs/issueJob/config.js', { namedExports: { redisClient: {} } });
 await mock.module('@propr/core', { namedExports: {
     db: noOp,
-    readAgentIntakeSkipBlocker: async () => null, readIssueUpdates: async () => [], retainIssueUpdateDrain: noOp, releaseIssueUpdateDrain: noOp,
+    readAgentIntakeSkipBlocker: async () => null, readIssueUpdates: async () => [], retainIssueUpdateDrain: noOp, promoteIssueUpdatePublication: noOp, releaseIssueUpdateDrain: noOp,
     drainIssueUpdatesToPullRequest: async () => [], directIssueUpdateToPullRequest: noOp,
     isAuthorizedIssueUpdateComment: async () => false, resolveIssueUpdateOrder: noOp, pollIssueUpdates: noOp,
-    materializeSubmissionAttachments: noOp,
-    createWorktreeForIssue: async () => ({ worktreePath: `/worktrees/${branchName}`, branchName }),
-    pushBranch,
+    materializeSubmissionAttachments: noOp, redactSecrets: noOp, resolveAgentTerminationReason: noOp, sanitizeAgentReport: noOp,
+    createWorktreeForIssue: legacyCreator, createReservedWorktreeForIssue: reservedCreator, assertDurableIssueWorktreeAuthority: assertAuthority,
+    withStagedLocalHostOperation, pushBranch,
     TaskStates: { CANCELLED: 'cancelled', COMPLETED: 'completed' },
     updateFileChangesFromWorktree: async () => [],
     loadRepositoryVisualPreviewSettings: async () => ({ enabled: false, types: [] }),
@@ -52,12 +58,12 @@ function thread() {
     return { comments, octokit: { request } };
 }
 
-function startRun(octokit: unknown, taskId: string, replacementBranch?: string) {
+function startRun(octokit: unknown, taskId: string, replacementBranch?: string, lifecycle?: unknown) {
     return assert.rejects(executeWorktreeOperations({
         job: { updateProgress: noOp },
         context: {
             issueRef: { repoOwner: 'owner', repoName: 'repo', number: 42, replacementBranch }, agentAlias: 'claude', modelName: 'opus',
-            taskId, jobId: `job-${taskId}`, correlatedLogger: log, stateManager: { getTaskState: async () => null },
+            lifecycle, taskId, jobId: `job-${taskId}`, correlatedLogger: log, stateManager: { getTaskState: async () => null },
             AI_PROCESSING_TAG: 'AI-processing', AI_DONE_TAG: 'AI-done', PR_LABEL: 'propr',
         },
         octokit,
@@ -78,7 +84,8 @@ test('a retry of the same task updates its start notice instead of announcing a 
     await startRun(octokit, 'task-42');
     await startRun(octokit, 'task-42');
     assert.equal(comments.length, 1);
-    assert.match(comments[0].body, /🤖 AI processing has started for this issue/);
+    assert.match(comments[0].body.split('\n')[0], /🤖 AI processing has started for this issue.*href="[^"]+task=task-42"/);
+    assert.equal(comments[0].body.split('task=task-42"').length - 1, 1);
     assert.match(comments[0].body, /Branch: `propr\/42-fix-retry`/, 'the notice shows the latest attempt');
     assert.match(comments[0].body, /Reported 3 times/);
     assert.equal(pushBranch.mock.callCount(), 0, 'a retry with no commit does not create remote branches');
@@ -102,4 +109,25 @@ test('a replacement records an existing published branch only when the worktree 
     assert.equal(recordPushedBranch.mock.callCount(), 1);
     assert.deepEqual(recordPushedBranch.mock.calls[0].arguments.slice(1), ['reused', 'propr/42-existing']);
     assert.equal(pushBranch.mock.callCount(), 0);
+});
+
+
+test('actual issue worktree operations select the reserved creator only for an in-memory admitted lifecycle', async () => {
+    const { octokit } = thread();
+    const legacyCount = legacyCreator.mock.callCount();
+    reservedCreator.mock.resetCalls(); assertAuthority.mock.resetCalls();
+    withStagedLocalHostOperation.mock.resetCalls();
+    const authority = { owner: { generation: 'fixture-generation', runtimeIdentity: 'fixture-runtime', kind: 'attempt' }, admission: Object.freeze({}) };
+    await startRun(octokit, 'staged-fixture', undefined, { worktreeAuthority: authority });
+    assert.equal(legacyCreator.mock.callCount(), legacyCount);
+    assert.equal(reservedCreator.mock.callCount(), 1);
+    assert.equal(reservedCreator.mock.calls[0].arguments[3], authority);
+    assert.ok(assertAuthority.mock.callCount() >= 3, 'host boundaries revalidate the admitted owner');
+    assert.ok(assertAuthority.mock.calls.every(call => call.arguments[0] === authority));
+    assert.ok(withStagedLocalHostOperation.mock.callCount() >= 4, 'creation and subsequent host boundaries are tracked');
+    assert.ok(withStagedLocalHostOperation.mock.calls.every(call => call.arguments[0] === authority));
+    const stagedCount = withStagedLocalHostOperation.mock.callCount();
+    await startRun(octokit, 'unstaged-fixture');
+    assert.equal(legacyCreator.mock.callCount(), legacyCount + 1);
+    assert.equal(withStagedLocalHostOperation.mock.callCount(), stagedCount, 'ordinary runs do not enter staged host tracking');
 });

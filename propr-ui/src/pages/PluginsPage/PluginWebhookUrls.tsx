@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Check, Copy, RefreshCw } from 'lucide-react';
 import type { PluginWebhooksView } from '../../api/pluginsApi';
 import { usePluginWebhooks } from './usePluginWebhooks';
@@ -8,28 +8,57 @@ type Endpoint = PluginWebhooksView['webhooks'][number];
 const SCHEME_LABELS: Record<Endpoint['scheme'], string> = {
   'hmac-sha256': 'HMAC-SHA256 signature',
   'slack-v0': 'Slack signing secret',
+  'discord-ed25519': 'Discord Ed25519 public key',
   'token-header': 'Secret token header',
 };
 const REASONS: Record<string, string> = {
-  missing_signature: 'no signature', bad_signature: 'wrong signature', stale_timestamp: 'stale timestamp', no_secret: 'signing secret not set',
+  missing_signature: 'no signature', bad_signature: 'wrong signature', stale_timestamp: 'stale timestamp', no_secret: 'verification credential not set',
 };
 
 function CopyUrl({ endpoint }: { endpoint: Endpoint }) {
-  const [copied, setCopied] = useState(false);
+  const [status, setStatus] = useState<'copied' | 'manual'>();
+  const field = useRef<HTMLInputElement>(null);
+  const reset = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const value = endpoint.url ?? endpoint.path;
-  const copy = () => {
-    void navigator.clipboard?.writeText(value).then(() => { setCopied(true); setTimeout(() => setCopied(false), 2000); }, () => setCopied(false));
+  const currentValue = useRef(value);
+  currentValue.current = value;
+  // Clear the status only when the URL changes (during render, not in a mount effect): a deferred
+  // mount effect could otherwise run after a synchronous Copy failure and wipe its message.
+  const [statusFor, setStatusFor] = useState(value);
+  if (statusFor !== value) {
+    setStatusFor(value);
+    setStatus(undefined);
+  }
+  useEffect(() => () => clearTimeout(reset.current), [value]);
+  const copy = async () => {
+    clearTimeout(reset.current);
+    try {
+      if (!navigator.clipboard) throw new Error('Clipboard unavailable');
+      await navigator.clipboard.writeText(value);
+      if (currentValue.current !== value || !field.current) return;
+      setStatus('copied');
+      reset.current = setTimeout(() => setStatus(undefined), 2000);
+    } catch {
+      if (currentValue.current !== value || !field.current) return;
+      field.current.focus();
+      field.current.select();
+      setStatus('manual');
+    }
   };
+  const copied = status === 'copied';
   const fieldId = `plugin-webhook-${endpoint.name}`;
   return (
-    <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
-      <label htmlFor={fieldId} className="sr-only">{`URL of webhook ${endpoint.name}`}</label>
-      <input id={fieldId} readOnly value={value} spellCheck={false} onFocus={event => event.currentTarget.select()}
-        className="min-w-0 flex-1 rounded-md border border-slate-300 bg-slate-50 px-2 py-1.5 font-mono text-xs text-slate-800" />
-      <button type="button" className={buttonClass} onClick={copy} aria-label={`Copy URL of webhook ${endpoint.name}`}>
-        {copied ? <Check aria-hidden="true" className="mr-1 inline h-4 w-4" /> : <Copy aria-hidden="true" className="mr-1 inline h-4 w-4" />}
-        {copied ? 'Copied' : 'Copy'}
-      </button>
+    <div className="space-y-1">
+      <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+        <label htmlFor={fieldId} className="sr-only">{`URL of webhook ${endpoint.name}`}</label>
+        <input ref={field} id={fieldId} readOnly value={value} spellCheck={false} onFocus={event => event.currentTarget.select()}
+          className="min-w-0 flex-1 rounded-md border border-slate-300 bg-slate-50 px-2 py-1.5 font-mono text-xs text-slate-800" />
+        <button type="button" className={buttonClass} onClick={() => void copy()} aria-label={`Copy URL of webhook ${endpoint.name}`}>
+          {copied ? <Check aria-hidden="true" className="mr-1 inline h-4 w-4" /> : <Copy aria-hidden="true" className="mr-1 inline h-4 w-4" />}
+          {copied ? 'Copied' : 'Copy'}
+        </button>
+      </div>
+      {status && <p role="status" className={copied ? 'sr-only' : 'text-xs text-slate-700'}>{copied ? 'Webhook URL copied.' : 'Could not copy automatically. Select and copy the URL manually.'}</p>}
     </div>
   );
 }
@@ -48,7 +77,7 @@ export function PluginWebhookUrls({ pluginId, installed }: { pluginId: string; i
     <section aria-labelledby="plugin-webhooks" data-testid="plugin-webhooks" className="space-y-3 rounded-md border border-slate-200 p-3">
       <div className="space-y-1">
         <h3 id="plugin-webhooks" className="font-medium text-slate-900">Webhook URLs</h3>
-        <p className="text-xs text-slate-600">Give each service its URL. ProPR checks every request against the signing secret before the plugin sees it. Keep the URLs private.</p>
+        <p className="text-xs text-slate-600">Give each service its URL. ProPR verifies each request’s signature or token before the plugin sees it. Keep the URLs private.</p>
       </div>
       {error && <p role="alert" className="rounded-md bg-red-50 p-2 text-sm text-red-800 [overflow-wrap:anywhere]">{error}</p>}
       {!webhooks && !error && <p className="text-sm text-slate-500">Loading webhook URLs…</p>}

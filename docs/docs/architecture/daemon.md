@@ -48,7 +48,7 @@ The daemon supports three intake modes, selected by `GITHUB_EVENT_INTAKE_MODE`, 
 
 - **Routing WebSocket** (`routing_websocket`, default): the daemon opens an outbound WebSocket to the hosted ProPR App's routing service and receives events as they happen. No inbound endpoint, no GitHub App of your own, and no webhook secret are required, and latency is near-immediate. The daemon declares which deliveries it can act on (its monitored repositories and the CI/push states its handlers read), so the relay can drop the rest before forwarding them; see [Delivery Interest](../operations/propr-connect.md#delivery-interest).
 - **Polling** (`polling`): the daemon queries the GitHub API on an interval (`POLLING_INTERVAL_MS`, default `60000`) for open issues with processing labels and for PR events.
-- **Direct webhook** (`direct_webhook`): GitHub delivers events to your own App's public `POST /webhook` endpoint on the dashboard API service (port 4000), verified against `GH_WEBHOOK_SECRET`, and forwarded into the same intake path. This removes polling pressure and latency, but there is no polling backstop — missed deliveries rely on GitHub's webhook redelivery.
+- **Direct webhook** (`direct_webhook`): GitHub delivers events to your own App's public `POST /webhook` endpoint on the dashboard API service (port 4000), verified against `GH_WEBHOOK_SECRET`, and forwarded into the same intake path. This removes polling pressure and latency, but it does not poll for unseen deliveries. If an authorized processing-label delivery reaches the receiver during a known GitHub installation API pause, ProPR keeps a reference and rechecks the current issue after the pause. It does not replay the old payload. Each recovery pass checks at most five due issues by number, without searching repository issue lists. Recovery requires a still-eligible, unambiguous original label application; same-second relabels are not guessed. Inconclusive checks go behind other due work, and unresolved references expire 30 days after the pause.
 
 The intake mode is independent of how the backend authenticates to GitHub (`GH_AUTH_MODE`); see [GitHub Authentication](../operations/github-auth.md). `GH_WEBHOOK_SECRET` is required only for `direct_webhook` and is not used by `routing_websocket` or `polling`.
 
@@ -65,6 +65,14 @@ The daemon checks:
 - Open issues with primary processing labels
 - PR comments that should trigger follow-up work
 - State labels that show whether work is already running or complete
+
+### PR comment polling
+
+In polling mode, the daemon normally checks two repository-wide GitHub comment feeds: [conversation comments](https://docs.github.com/en/rest/issues/comments#list-issue-comments-for-a-repository) and [inline review comments](https://docs.github.com/en/rest/pulls/comments#list-review-comments-in-a-repository). Both use a time cursor with a two-minute overlap. An item in either feed is only a signal to check its currently open PR. For that PR, the daemon still revalidates both complete histories with ETags and applies its existing author, receipt, edit, assignment, and queue rules. It never uses the feed to execute comments or follows a URL in a comment entry.
+
+Redis retains the per-repository cursor, open-PR change fingerprints, and PR numbers deferred for retry across restarts. It does not store GitHub comment bodies as part of this polling state. A new, reopened, or changed PR and a PR with deferred intake are checked even if the feeds show nothing. A failed or interrupted scan cannot advance the cursor. A first scan, expired or missing state, and routine reconciliation every 15 minutes check all open PRs; this also covers deletions and changes that the feeds do not represent. An unsupported or unrecognized feed falls back to authenticated conditional history polling. Transient errors, permission denials, and rate limits do not trigger a sudden full scan. An aggregate-only failure defers comment discovery without interrupting issue-handoff and Ultrafix recovery, unless the active GitHub cooldown also pauses that work.
+
+On a steady-state repository with no comment or PR changes, comment retrieval now needs one page per feed rather than two history requests per PR. A burst can require more pages and history checks for the PRs it touches. Debug logs report the poll mode, feed pages, and reconciled and deferred PR counts; the GitHub request budget monitor records REST route usage. Webhook and Routing WebSocket intake and non-comment polling are unchanged.
 
 ## Label Detection
 
@@ -93,7 +101,7 @@ llm-antigravity-hydrogen
 llm-antigravity-opus55
 ```
 
-Antigravity uses one catalog entry and base label per model. Configure reasoning effort separately through a per-model override in AI Agents, a `level-low` / `level-medium` / `level-high` issue label, or the system reasoning preference. Explicit run / label selections take precedence over per-model overrides; without either, the closest supported effort to the system preference is used. Gemini 4 Carbon and Claude support low / medium / high, Hydrogen and Neon also support extra high, and GPT-OSS uses medium.
+Antigravity uses one catalog entry and base label per model. Configure reasoning effort separately through a per-model override in AI Agents, a `level-low` / `level-medium` / `level-high` issue label, or the system reasoning preference. Explicit run / label selections take precedence over per-model overrides; without either, the closest supported effort to the system preference is used. Gemini 4 Carbon and Claude support low / medium / high, and Hydrogen, Neon and Helium also support extra high, and GPT-OSS uses medium.
 
 If an issue carries a trigger label but no model label, ProPR uses the default configured agent and its model. The exact model labels available in a deployment come from AI Agents in the Web UI.
 

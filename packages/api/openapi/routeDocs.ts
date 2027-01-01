@@ -1,3 +1,7 @@
+import { IMAGE_BUILD_ROUTE_DOCS } from './routeDocsImageBuild.js';
+import { IMAGE_ARTIFACT_ROUTE_DOCS } from './routeDocsImageArtifact.js';
+import { IMAGE_SOURCE_ROUTE_DOCS } from './routeDocsImageSource.js';
+import { AGENT_RUNTIME_ROUTE_DOCS } from './routeDocsAgentRuntime.js';
 import { ADMIN_ROUTE_DOCS } from './routeDocsAdmin.js';
 import { GOAL_ROUTE_DOCS } from './routeDocsGoals.js';
 import { PLAN_QUEUE_ROUTE_DOCS } from './routeDocsPlanQueue.js';
@@ -11,6 +15,10 @@ import { IDLE_SHUTDOWN_ROUTE_DOCS } from './routeDocsIdleShutdown.js';
 import { PROPR_UPDATE_ROUTE_DOCS } from './routeDocsProprUpdate.js';
 import { INSTANCE_SPRITES_ROUTE_DOCS } from './routeDocsInstanceSprites.js';
 import { MCP_SETUP_ROUTE_DOCS } from './routeDocsMcpSetup.js';
+import { MODEL_CATALOG_ROUTE_DOCS } from './routeDocsModelCatalog.js';
+import { DOT_WAKE_EMAIL_ROUTE_DOCS } from './routeDocsDotWakeEmail.js';
+import { DOT_WORKER_ROUTE_DOCS } from './routeDocsDotWorker.js';
+import { RUNNER_ROUTE_DOCS } from './routeDocsRunners.js';
 import type { RouteDoc } from './types.js';
 
 /**
@@ -20,6 +28,10 @@ import type { RouteDoc } from './types.js';
  */
 export const ROUTE_DOCS: Readonly<Record<string, RouteDoc>> = {
   ...ADMIN_ROUTE_DOCS,
+  ...AGENT_RUNTIME_ROUTE_DOCS,
+  ...IMAGE_SOURCE_ROUTE_DOCS,
+  ...IMAGE_ARTIFACT_ROUTE_DOCS,
+  ...IMAGE_BUILD_ROUTE_DOCS,
   ...GOAL_ROUTE_DOCS,
   ...STATS_ROUTE_DOCS,
   ...SYSTEM_ROUTE_DOCS,
@@ -32,4 +44,8 @@ export const ROUTE_DOCS: Readonly<Record<string, RouteDoc>> = {
   ...PROPR_UPDATE_ROUTE_DOCS,
   ...INSTANCE_SPRITES_ROUTE_DOCS,
   ...MCP_SETUP_ROUTE_DOCS,
+  ...RUNNER_ROUTE_DOCS,
+  ...DOT_WORKER_ROUTE_DOCS,
+  ...DOT_WAKE_EMAIL_ROUTE_DOCS,
+  ...MODEL_CATALOG_ROUTE_DOCS,
 };

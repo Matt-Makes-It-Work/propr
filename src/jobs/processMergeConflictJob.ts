@@ -1,3 +1,4 @@
+import { usageLimitRetry } from '@propr/core/usage-limits';
 import { stripStatusSlot } from '@propr/shared';
 import { startPRProcessingLockHeartbeat, releasePRProcessingLock } from './prProcessingLock.js';
 import { Job } from 'bullmq';
@@ -10,21 +11,19 @@ import { getRepoUrl } from '@propr/core';
 import type { MergeBaseIntoBranchOptions, MergeResult } from '@propr/core';
 import type { WorktreeInfo } from '@propr/core';
 import { ensureGitRepository } from '@propr/core';
-import { UsageLimitError, AgentRegistry } from '@propr/core';
+import { AgentRegistry } from '@propr/core';
 import type { MergeConflictJobData, JobResult } from '@propr/core';
 import { Redis } from 'ioredis';
 import { getDefaultModel, NoDefaultModelConfiguredError } from '@propr/core';
 import { cleanupWorktree, formatPushFailureMarkdown, getPushFailure } from '@propr/core';
 import {
     fetchMergeTaskPRInfo,
-    updateMergeTaskWithKnownPRInfo,
+    updateMergeTaskWithKnownPRInfo, verifiedTargetBaseSha,
 } from './mergeConflictHelpers.js';
 import { handleMergeWithAgent } from './mergeConflictAgentRunner.js';
-import { resolvePullRequestGitTarget } from './prGitOperations.js';
 import type { PullRequestGitTarget } from './prGitOperations.js';
 import { PullRequestPublication } from './prPublication.js';
 import { releaseFollowupCiSuspensionsForTask, suspendObsoleteValidationForImplementation } from './followupCiSuspension.js';
-import type { Contribution } from './prContinuation.js';
 import { generateSummaryTitle, resolveDefaultAgentAndModel } from './prCommentAgentUtils.js';
 import { fetchAllComments } from './prCommentJobUtils.js';
 import {
@@ -38,12 +37,10 @@ import type { GitHubToken } from './githubTypes.js';
 import { deferOnCapacityRefusal as deferCapacityJob } from './capacityDeferral.js';
 import { runWithJobAgentCapacity } from './agentCapacityDeferral.js';
 import { checkMergeConflictAgentCapacity } from './mergeConflictCapacity.js';
+import { prepareManualDotMergeJob, refuseUnpinnedManualDotMerge, resolveMergeJobHead, type LivePullRequest } from './mergeConflictJobHead.js';
 import { publishRepeatedNotice } from './repeatedNoticeComment.js';
 
 type MergeTaskPrInfo = { prTitle: string; linkedIssueNumber: number | null };
-type LivePullRequest = Contribution & {
-    head: Contribution['head'] & { sha: string };
-};
 
 const redisClient = new Redis({
     host: process.env.REDIS_HOST || '127.0.0.1',
@@ -71,11 +68,12 @@ async function acquireMergeJobLock(
     return { acquired: true };
 }
 
-async function resolveModelForTask(correlatedLogger: Logger): Promise<string> {
+async function resolveModelForTask(correlatedLogger: Logger): Promise<{ modelName: string; dotDefault: boolean }> {
     try {
         const registry = AgentRegistry.getInstance();
         await registry.ensureInitialized();
-        return (await resolveDefaultAgentAndModel(registry, correlatedLogger)).resolvedModel;
+        const { resolvedAlias, resolvedModel } = await resolveDefaultAgentAndModel(registry, correlatedLogger);
+        return { modelName: resolvedModel, dotDefault: registry.getAgentByAlias(resolvedAlias)?.config.type === 'dot' };
     } catch (error) {
         if (error instanceof NoDefaultModelConfiguredError) throw error;
         correlatedLogger.debug({ error: (error as Error).message }, 'Failed to resolve default agent model for merge task state');
@@ -84,7 +82,7 @@ async function resolveModelForTask(correlatedLogger: Logger): Promise<string> {
     if (!defaultModel) {
         throw new NoDefaultModelConfiguredError();
     }
-    return defaultModel;
+    return { modelName: defaultModel, dotDefault: false };
 }
 
 
@@ -119,7 +117,7 @@ async function handleMergeJobError(error: Error, options: {
         }
     }
 
-    if (!(error instanceof UsageLimitError)) throw error;
+    if (!usageLimitRetry(error)) throw error;
     return { status: 'failed', reason: 'merge_conflict_resolution_failed' };
 }
 
@@ -146,47 +144,6 @@ async function updateMergeTaskBeforeLocalMerge(options: {
     } catch (titleError) {
         correlatedLogger.warn({ taskId, error: (titleError as Error).message }, 'Failed to update merge task title before local merge');
     }
-}
-
-/**
- * Resolves the repository that actually owns the PR head. Merge work must run in, and
- * push to, that repository: a fork's branch is not the base repository's same-named
- * branch. The live head SHA is returned so the prepared worktree can be verified
- * against the branch GitHub reports for this PR.
- */
-async function resolveMergeJobHead(options: {
-    octokit: Awaited<ReturnType<typeof getAuthenticatedOctokit>>;
-    pullRequestNumber: number;
-    repoOwner: string;
-    repoName: string;
-    headBranch: string;
-    headSha: string;
-    correlationId: string;
-    correlatedLogger: Logger;
-}): Promise<{ target: PullRequestGitTarget; headSha: string; prData: LivePullRequest }> {
-    const { octokit, pullRequestNumber, repoOwner, repoName, headBranch, headSha, correlationId, correlatedLogger } = options;
-    const prResponse = await withRetry(
-        () => octokit.request('GET /repos/{owner}/{repo}/pulls/{pull_number}', {
-            owner: repoOwner, repo: repoName, pull_number: pullRequestNumber,
-        }),
-        { ...retryConfigs.githubApi, correlationId },
-        'get_pull_request_for_merge',
-    ) as { data: LivePullRequest };
-    const prData = prResponse.data;
-    const target = resolvePullRequestGitTarget(prData.head, { repoOwner, repoName });
-    if (target.branchName !== headBranch || prData.head.sha !== headSha) {
-        // The queued snapshot may be stale; the live head decides what gets merged.
-        correlatedLogger.info({
-            pullRequestNumber, queuedHeadBranch: headBranch, queuedHeadSha: headSha,
-            headBranch: target.branchName, headSha: prData.head.sha,
-        }, 'Merge job head moved since the job was queued; using the live pull request head');
-    }
-    if (target.isFork) {
-        correlatedLogger.info({
-            pullRequestNumber, headRepository: `${target.repoOwner}/${target.repoName}`, headBranch: target.branchName,
-        }, 'Merge job head lives in a fork; operating on the fork repository');
-    }
-    return { target, headSha: prData.head.sha, prData };
 }
 
 async function fetchMergeTitleContextInfo(options: {
@@ -219,6 +176,7 @@ async function fetchMergeTitleContextInfo(options: {
 
 async function updateMergeTaskAfterLocalMerge(options: {
     mergeResult: MergeResult;
+    useDeterministicTitle?: boolean;
     mergeTitleInfo: MergeTaskPrInfo;
     prDescription: string | null | undefined;
     recentComments: Awaited<ReturnType<typeof fetchAllComments>>;
@@ -241,7 +199,7 @@ async function updateMergeTaskAfterLocalMerge(options: {
     const fallbackSubtitle = buildDeterministicPrTaskSubtitle('merge', { baseBranch, headBranch });
     let subtitle = fallbackSubtitle;
     let titleContextMetadata: Record<string, unknown> | undefined;
-    if (hasConflictedFiles) {
+    if (hasConflictedFiles && !options.useDeterministicTitle) {
         try {
             const conflictDiff = await getConflictDiffForTitle(worktreeInfo.worktreePath, mergeResult.conflictedFiles);
             const titleContext = buildPrTaskTitleContext({
@@ -343,7 +301,10 @@ async function processAdmittedMergeConflictJob(job: Job<MergeConflictJobData>): 
         onLockLost: () => correlatedLogger.warn({ lockKey }, 'Merge job PR lock was lost'),
     });
     try {
-        const modelName = await resolveModelForTask(correlatedLogger);
+        const manualDotRoute = job.data.manualDotRoute;
+        const { modelName, dotDefault } = manualDotRoute
+            ? { modelName: manualDotRoute.model, dotDefault: true }
+            : await resolveModelForTask(correlatedLogger);
 
         try {
             await stateManager.createTaskStateIfAbsent(taskId, {
@@ -356,8 +317,21 @@ async function processAdmittedMergeConflictJob(job: Job<MergeConflictJobData>): 
             correlatedLogger.warn({ taskId, error: (stateError as Error).message }, 'Failed to create initial task state');
         }
 
+        let manualDot: Awaited<ReturnType<typeof prepareManualDotMergeJob>>;
+        try {
+            manualDot = await prepareManualDotMergeJob(job.data, correlatedLogger);
+        } catch (error) {
+            return handleMergeJobError(error as Error, {
+                octokit: null, startingCommentId: undefined, stateManager, taskId,
+                repoOwner, repoName, baseBranch, headBranch, pullRequestNumber, headSha, correlatedLogger,
+            });
+        }
+
         // Before the starting comment: a saturated agent defers and the lock is released below.
-        const agentCapacity = await checkMergeConflictAgentCapacity(job, { taskId, stateManager, correlatedLogger });
+        const agentCapacity = await checkMergeConflictAgentCapacity(job, {
+            taskId, stateManager, correlatedLogger,
+            ...(manualDot && { manualDotRequest: { agentAlias: manualDot.selection.route.agentAlias, model: manualDot.selection.route.model } }),
+        });
         let localRepoPath: string | undefined;
         let worktreeInfo: WorktreeInfo | undefined;
         let octokit: Awaited<ReturnType<typeof getAuthenticatedOctokit>> | null = null;
@@ -371,7 +345,7 @@ async function processAdmittedMergeConflictJob(job: Job<MergeConflictJobData>): 
         let processedHeadSha = headSha; // The resolved live head once known; failures are grouped by it.
 
         try {
-            octokit = await withRetry(() => getAuthenticatedOctokit(), { ...retryConfigs.githubApi, correlationId }, 'get_authenticated_octokit');
+            octokit = manualDot?.octokit ?? await withRetry(() => getAuthenticatedOctokit(), { ...retryConfigs.githubApi, correlationId }, 'get_authenticated_octokit');
             const githubToken = await octokit.auth({ type: "installation" }) as GitHubToken;
 
             const startingComment = await octokit.request('POST /repos/{owner}/{repo}/issues/{issue_number}/comments', {
@@ -384,6 +358,8 @@ async function processAdmittedMergeConflictJob(job: Job<MergeConflictJobData>): 
                 octokit, pullRequestNumber, repoOwner, repoName, headBranch, headSha, correlationId, correlatedLogger,
             });
             ({ target, headSha: processedHeadSha } = head);
+            if (manualDot) await manualDot.verify(head);
+            else if (triggerSource === 'comment') await refuseUnpinnedManualDotMerge(head.prData.labels);
             publication = new PullRequestPublication(octokit, { repoOwner, repoName, pullRequestNumber }, head.prData);
 
             ({ prInfo, prDescription, recentComments } = await fetchMergeTitleContextInfo({
@@ -398,7 +374,7 @@ async function processAdmittedMergeConflictJob(job: Job<MergeConflictJobData>): 
             await ensureGitRepository(correlatedLogger);
 
             const timestamp = new Date().toISOString().replace(/[:.]/g, '-').substring(0, 19);
-            ({ localRepoPath, worktreeInfo } = await publication.prepare(`pr-${pullRequestNumber}-merge-${timestamp}`));
+            ({ localRepoPath, worktreeInfo } = await publication.prepare(`pr-${pullRequestNumber}-merge-${timestamp}`, dotDefault ? { originalDirectOnly: true } : undefined));
             target = publication.target;
 
             // The merge commit replaces the current head, so its validation is obsolete.
@@ -412,14 +388,18 @@ async function processAdmittedMergeConflictJob(job: Job<MergeConflictJobData>): 
                 headRepository: `${target.repoOwner}/${target.repoName}`,
             }, 'Created worktree for merge conflict resolution');
 
-            const mergeTarget = target;
-            const preparedWorktree = worktreeInfo;
-            const [mergePublication, mergeOctokit, mergeCommentId] = [publication, octokit, startingCommentId];
+            const [mergeTarget, preparedWorktree, mergePublication, mergeOctokit, mergeCommentId] = [target, worktreeInfo, publication, octokit, startingCommentId];
             const result = await runWithJobAgentCapacity(agentCapacity, () => handleMergeWithAgent({
                 mergeOptions: buildBaseMergeOptions({ target: mergeTarget, repoOwner, repoName, githubToken }),
-                onMerged: async ({ conflictedFiles, baseCommit }) => {
+                expectedTargetBaseSha: verifiedTargetBaseSha(head.prData.base, baseBranch, `${repoOwner}/${repoName}`),
+                ...(manualDot && { manualDot: {
+                    selection: manualDot.selection,
+                    verifyRoute: async () => { await manualDot.verify(); },
+                } }),
+                onMerged: async ({ conflictedFiles, baseCommit }, dot) => {
                     if (conflictedFiles.length === 0 && !prInfo) return;
                     await updateMergeTaskAfterLocalMerge({
+                        useDeterministicTitle: dot,
                         mergeResult: { outcome: conflictedFiles.length > 0 ? 'conflicts' : 'clean', baseCommit, conflictedFiles },
                         mergeTitleInfo: prInfo ?? { prTitle: 'Untitled pull request', linkedIssueNumber: null },
                         prDescription,

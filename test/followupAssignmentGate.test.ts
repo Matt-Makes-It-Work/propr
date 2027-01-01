@@ -1,13 +1,16 @@
 import assert from 'node:assert/strict';
 import { after, before, beforeEach, describe, mock, test } from 'node:test';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { generateKeyPairSync, sign } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createWebhookIssueCommentCreatedEvent, createWebhookPRReviewCommentCreatedEvent } from './testHelpers.js';
 import { parentExecutionMarker, parentScopeFromCommentJob, parentScopeFromIssueBody } from '../packages/core/src/agents/agentRunNesting.js';
+import { readPrOriginRegistry } from '../packages/core/src/intake/prOriginRegistry.js';
 
 const root = await mkdtemp(path.join(tmpdir(), 'followup-gate-'));
 process.env.DATA_DIR = root;
+process.env.GIT_CLONES_BASE_PATH = path.join(root, 'clones');
 process.env.DB_FILENAME = path.join(root, 'core.sqlite');
 process.env.NODE_ENV = 'test';
 
@@ -18,6 +21,7 @@ const ALICE: GitHubUser = { id: 101, login: 'alice' };
 const BOB: GitHubUser = { id: 202, login: 'bob' };
 const BOT_LOGIN = 'propr-dev[bot]';
 
+let ownershipLabels = ['AI', 'propr'];
 const github = {
     assignees: new Map<number, GitHubUser[]>(),
     failRead: false,
@@ -37,7 +41,7 @@ const mockRequest = mock.fn(async (route: string, parameters: Record<string, unk
         return { data: { id: 1 } };
     }
     if (route.includes('/comments')) return { data: [] };
-    return { data: { head: { ref: 'feature-branch' }, labels: [{ name: 'AI' }] } };
+    return { data: { head: { ref: 'feature-branch' }, labels: ownershipLabels.map(name => ({ name })) } };
 });
 const mockOctokit = {
     request: mockRequest,
@@ -181,7 +185,7 @@ const { loadSettingsFromConfig } = await import('../packages/core/src/daemon/con
 const { shutdownQueue, getIssueQueue } = await import('../packages/core/src/queue/taskQueue.js');
 const gate = await import('../packages/core/src/webhook/followupAssignmentGate.js');
 const { loadTaskAssignees } = await import('../packages/core/src/services/taskAssignmentService.js');
-const { processCommentEvent, setUltrafixDeps } = await import('../packages/core/src/webhook/commentEventHandler.js');
+const { processCommentEvent, dispatchPostedFollowup, setUltrafixDeps } = await import('../packages/core/src/webhook/commentEventHandler.js');
 // Enough of the ultrafix wiring for an accepted manual /fix or /review to dispatch.
 setUltrafixDeps({
     loadUltrafixRatingGoal: async () => 7,
@@ -195,16 +199,24 @@ setUltrafixDeps({
     invalidateAutomaticWork: async () => ({ workEpoch: 1, hadAutomaticWork: false }),
     getPendingReviewState: async () => ({ hasPendingReview: false }),
 });
-const { buildCiFailureFollowupMarker } = await import('../packages/core/src/webhook/ciFailureFollowup.js');
+const { buildCiFailureFollowupComment, isAutomaticCiRequest, isCiFailureFollowupComment, hasAutoCiPrLabel, stripCiFailureFollowupMarker } = await import('../packages/core/src/webhook/ciFailureFollowup.js');
+
+function failureReport(excerpt?: string) {
+    return buildCiFailureFollowupComment({ owner: 'o', repo: 'r', prNumber: 42, evidence: {
+        kind: 'status', state: 'failure', name: 'lint', sha: 'a'.repeat(40), source: 'status:lint', url: '',
+    } }, excerpt);
+}
 
 // The polling module sees @propr/core through this mock, wired to the same
 // gate source so both intake paths are exercised against one fake GitHub.
 await mock.module('../src/jobs/ultrafixResumeClaim.js', { namedExports: { hasUltrafixResumeCandidate: async () => false } });
-const { skipAgentIntake } = await import('../packages/core/src/intake/agentIntakeReadiness.js');
+const { isCodingAgentCapabilityBlocker, skipAgentIntake } = await import('../packages/core/src/intake/agentIntakeReadiness.js');
 await mock.module('@propr/core', {
     namedExports: {
-        skipAgentIntake,
+        isAutomaticCiRequest, isCiFailureFollowupComment, hasAutoCiPrLabel, stripCiFailureFollowupMarker,
+        isCodingAgentCapabilityBlocker, skipAgentIntake,
         pollPublishedIssueUpdates: async () => undefined,
+        reevaluatePRAutoMerge: async () => 'inconclusive',
         processCommentEvent,
         parentScopeFromCommentJob,
         parentScopeFromIssueBody,
@@ -291,6 +303,8 @@ function prCommentEvent(body: string, author: GitHubUser | { id: number; login: 
         comment: { id: nextCommentId++, body, user: author },
         issue: { number: PR, labels: [{ name: 'AI' }] },
     });
+    // Polling skips edited commands, so a new comment must have identical timestamps.
+    event.comment.updated_at = event.comment.created_at;
     (event.issue as Record<string, unknown>).pull_request = { url: `https://api.github.com/repos/${OWNER}/${REPO}/pulls/${PR}` };
     return event;
 }
@@ -306,6 +320,7 @@ function refusedKey(commentId: number): string {
 const pullRequest = { repoOwner: OWNER, repoName: REPO, pullRequestNumber: PR };
 
 beforeEach(() => {
+    ownershipLabels = ['AI', 'propr'];
     useRealAuthorFilter = false;
     gateEnabled = false;
     ignoreKeywords = [];
@@ -519,11 +534,28 @@ describe('processCommentEvent with the assignment gate', () => {
     test('the CI-failure follow-up comment is processed regardless of assignment', async () => {
         gateEnabled = true;
         github.assignees.set(PR, [ALICE]);
-        const body = `${buildCiFailureFollowupMarker('a'.repeat(64))}\nCI failed, please fix.`;
+        const body = failureReport();
         const disposition = await processCommentEvent(prCommentEvent(body, { id: 999, login: BOT_LOGIN, type: 'Bot' }), 'issue_comment', 'c7', createConfig());
         assert.equal(disposition.status, 'accepted');
         assert.equal(mockQueueAdd.mock.callCount(), 1);
         assert.equal(assigneeReads(), 0);
+    });
+
+    test('an app CI report cannot use the AI label or a keyword when the PR label was removed after posting', async () => {
+        ownershipLabels = ['AI'];
+        const body = failureReport('@propr fix CI');
+        const disposition = await processCommentEvent(prCommentEvent(body, { id: 999, login: BOT_LOGIN, type: 'Bot' }), 'issue_comment', 'ci-removed', createConfig());
+        assert.deepEqual(disposition, { status: 'ignored', reason: 'missing_ci_pr_label' });
+        assert.equal(mockQueueAdd.mock.callCount(), 0);
+    });
+
+    test('an authorized explicit API request with an actual CI report retains independent provenance on its queued comment', async () => {
+        ownershipLabels = [];
+        const event = prCommentEvent(failureReport(), { id: 999, login: BOT_LOGIN, type: 'Bot' });
+        const outcome = await dispatchPostedFollowup({ owner: OWNER, repo: REPO, prNumber: PR, comment: event.comment, userId: '101' }, 'api', createConfig());
+        assert.equal(outcome.state, 'queued');
+        const queued = mockQueueAdd.mock.calls[0].arguments[1] as unknown as { comments: Array<{ id: number; ciRequestOrigin?: string }> };
+        assert.deepEqual(queued.comments.map(c => [c.id, c.ciRequestOrigin]), [[event.comment.id, 'explicit_api']]);
     });
 
     test('a failed live read fails the delivery so it can be redelivered, and logs it', async () => {
@@ -663,8 +695,10 @@ describe('processCommentEvent with the assignment gate', () => {
 
 // ========== Polling intake ==========
 
+const originRepository = { id: 377, html_url: `https://github.com/${OWNER}/${REPO}` };
+
 describe('pollForPullRequestComments with the assignment gate', () => {
-    const openPr = { number: PR, title: 'PR', labels: [{ name: 'AI' }], head: { ref: 'feature-branch' } };
+    const openPr = { number: PR, title: 'PR', get labels() { return ownershipLabels.map(name => ({ name })); }, head: { ref: 'feature-branch' }, base: { repo: originRepository } };
     const comments = [
         { id: 1, body: 'from alice', user: ALICE, created_at: '2026-10-09T10:00:00Z' },
         { id: 2, body: 'from bob', user: BOB, created_at: '2026-10-09T10:01:00Z' },
@@ -686,16 +720,70 @@ describe('pollForPullRequestComments with the assignment gate', () => {
             resolveReceiptAuthor,
             PR_FOLLOWUP_TRIGGER_KEYWORDS: [],
             MODEL_LABEL_PATTERN: '^llm-(.+)$',
+            readPrOrigins: readPrOriginRegistry,
         });
         const jobs = mockQueueAdd.mock.calls.map(call => (call.arguments as unknown[])[1] as { comments: Array<{ id: number }> });
         return jobs.flatMap(job => job.comments.map(comment => comment.id));
     }
 
+    test('only the verified owner admits actionable comments across independent webhook and polling instances', async t => {
+        const owner = 'staging';
+        const keys = generateKeyPairSync('ed25519');
+        const registryPath = path.join(root, 'test-pr-origins.json');
+        const receipt = { host: 'github.com', repositoryId: String(originRepository.id), pullRequestNumber: PR, issuer: owner };
+        const message = Buffer.from(JSON.stringify(['propr-pr-origin-v1', receipt.host, receipt.repositoryId, receipt.pullRequestNumber, receipt.issuer]));
+        await writeFile(registryPath, JSON.stringify({
+            version: 1,
+            issuers: [{ id: owner, publicKey: keys.publicKey.export({ format: 'der', type: 'spki' }).toString('base64url'), repositories: [receipt.repositoryId] }],
+            origins: [{ ...receipt, signature: sign(null, message, keys.privateKey).toString('base64url') }],
+        }), { mode: 0o644 });
+        const previousPath = process.env.PROPR_PR_ORIGIN_REGISTRY_FILE;
+        const previousIdentity = process.env.PROPR_INSTANCE_ID;
+        t.after(() => {
+            if (previousPath === undefined) delete process.env.PROPR_PR_ORIGIN_REGISTRY_FILE;
+            else process.env.PROPR_PR_ORIGIN_REGISTRY_FILE = previousPath;
+            if (previousIdentity === undefined) delete process.env.PROPR_INSTANCE_ID;
+            else process.env.PROPR_INSTANCE_ID = previousIdentity;
+        });
+        process.env.PROPR_PR_ORIGIN_REGISTRY_FILE = registryPath;
+        process.env.PROPR_INSTANCE_ID = 'production';
+        gateEnabled = true;
+        github.assignees.set(PR, [ALICE]);
+
+        const other = createMockRedis();
+        const prose = prCommentEvent('please fix', ALICE);
+        const command = prCommentEvent('/review', ALICE);
+        const manual = prCommentEvent('please fix this manual PR', ALICE);
+        const inline = createWebhookPRReviewCommentCreatedEvent({
+            comment: { id: 900, body: 'please fix', user: ALICE }, pullRequest: { number: PR },
+        });
+        for (const event of [prose, command, inline]) Object.assign(event.repository, originRepository);
+        Object.assign(manual.repository, originRepository, { id: 378 });
+        command.comment.updated_at = command.comment.created_at;
+
+        for (const event of [prose, command]) {
+            assert.deepEqual(await processCommentEvent(event, 'issue_comment', 'other', createConfig(other)), { status: 'ignored', reason: 'foreign_pr_origin' });
+        }
+        assert.deepEqual(await processCommentEvent(inline, 'pull_request_review_comment', 'other', createConfig(other)), { status: 'ignored', reason: 'foreign_pr_origin' });
+        assert.deepEqual(await poll(other, [{ ...prose.comment, user: ALICE }, { ...command.comment, user: ALICE }]), []);
+        assert.equal(assigneeReads(), 0);
+        assert.equal(github.posted.length, 0);
+        assert.equal(other._store.size, 1); // only general polling watermark, no claims or receipts
+
+        assert.equal((await processCommentEvent(manual, 'issue_comment', 'manual', createConfig(other))).status, 'accepted');
+        process.env.PROPR_INSTANCE_ID = owner;
+        const owningRedis = createMockRedis();
+        assert.equal((await processCommentEvent(prose, 'issue_comment', 'owner', createConfig(owningRedis))).status, 'accepted');
+        assert.equal((await processCommentEvent(command, 'issue_comment', 'owner', createConfig(owningRedis))).status, 'accepted');
+        const polledOnly = prCommentEvent('please fix this from the poll', ALICE);
+        await poll(owningRedis, [{ ...polledOnly.comment, user: ALICE }]);
+        assert.equal(mockQueueAdd.mock.callCount(), 4); // one manual PR plus three jobs on the owning instance
+    });
+
     for (const repoSpelling of [`${OWNER}/${REPO}`, `${OWNER}/${REPO}`.toUpperCase()]) {
         test(`one /review when a poll of ${repoSpelling} races its webhook`, async () => {
             const redis = createMockRedis();
             const event = prCommentEvent('/review', ALICE);
-            event.comment.updated_at = event.comment.created_at;
             // Deliver both copies before either can write the completed receipt.
             let release!: () => void;
             const bothRead = new Promise<void>(resolve => { release = resolve; });
@@ -746,10 +834,74 @@ describe('pollForPullRequestComments with the assignment gate', () => {
         assert.equal(mockQueueAdd.mock.callCount(), 1);
     });
 
+    test('repository hints keep an unreadable assignment eligible after the overlap and recheck authenticated receipts', async t => {
+        gateEnabled = true;
+        github.assignees.set(PR, [ALICE]);
+        github.failRead = true;
+        let now = Date.parse('2026-12-10T12:00:00Z');
+        t.mock.method(Date, 'now', () => now);
+        const redis = createMockRedis();
+        const rawEval = async (script: string, key: string, token: string) => {
+            if (redis._store.get(key) !== token) return 0;
+            if (script.includes("redis.call('DEL'")) redis._store.delete(key);
+            return 1;
+        };
+        redis.eval.mock.mockImplementation(async (script: string, _keyCount: number, key: string, previous: string, next?: string) => {
+            if (!key.startsWith('pr-comment-incremental:')) return rawEval(script, key, previous);
+            if ((redis._store.get(key) ?? '') !== previous) return 0;
+            redis._store.set(key, next!);
+            return 1;
+        });
+        const paths: string[] = [];
+        const recorded = [{ id: 8, body: 'already delivered', user: ALICE, created_at: '2026-12-10T11:59:01Z' },
+            { id: 9, body: '8✓', user: { login: BOT_LOGIN, id: 999 }, created_at: '2026-12-10T11:59:01Z' }];
+        const candidate = { ...comments[0], created_at: '2026-12-10T11:59:59Z' };
+        const octokit = {
+            ...pollingOctokit([]),
+            request: (async (route: string) => {
+                paths.push(route);
+                return { data: route.includes('issue_number') ? [candidate, ...recorded] : [], headers: {} };
+            }) as unknown as NonNullable<Parameters<typeof pollForPullRequestComments>[0]['request']>,
+        };
+        const config = {
+            redisClient: redis as never, resolveReceiptAuthor: async () => BOT_LOGIN,
+            PR_FOLLOWUP_TRIGGER_KEYWORDS: [], MODEL_LABEL_PATTERN: '^llm-(.+)$',
+        };
+
+        await pollForPullRequestComments(octokit, `${OWNER}/${REPO}`, 'cold', config);
+        assert.equal(mockQueueAdd.mock.callCount(), 0);
+        const key = [...redis._store.keys()].find(k => k.startsWith('pr-comment-incremental:'))!;
+        assert.deepEqual(JSON.parse(redis._store.get(key)!).retry, [PR]);
+        paths.length = 0;
+        github.failRead = false;
+        now += 3 * 60_000;
+        await pollForPullRequestComments({ ...octokit }, `${OWNER}/${REPO}`, 'restart', config);
+        assert.deepEqual(paths, [
+            'GET /repos/{owner}/{repo}/issues/comments', 'GET /repos/{owner}/{repo}/pulls/comments',
+            'GET /repos/{owner}/{repo}/issues/{issue_number}/comments', 'GET /repos/{owner}/{repo}/pulls/{pull_number}/comments',
+        ]);
+        assert.equal(mockQueueAdd.mock.callCount(), 1);
+        assert.deepEqual((mockQueueAdd.mock.calls[0].arguments[1] as unknown as { comments: Array<{ id: number }> }).comments.map(x => x.id), [candidate.id]);
+        assert.deepEqual(JSON.parse(redis._store.get(key)!).retry, []);
+        paths.length = 0;
+        now += 60_000;
+        await pollForPullRequestComments(octokit, `${OWNER}/${REPO}`, 'quiet', config);
+        assert.deepEqual(paths, ['GET /repos/{owner}/{repo}/issues/comments', 'GET /repos/{owner}/{repo}/pulls/comments']);
+        assert.equal(mockQueueAdd.mock.callCount(), 1);
+
+        const prior = redis._store.get(key);
+        paths.length = 0;
+        now += 60_000;
+        await assert.rejects(pollForPullRequestComments({
+            ...octokit, paginate: async () => { throw new Error('incomplete open PR listing'); },
+        }, `${OWNER}/${REPO}`, 'listing-failed', config), /incomplete open PR listing/);
+        assert.equal(redis._store.get(key), prior);
+        assert.deepEqual(paths, []);
+    });
+
     test('an inline command, conversation command and distinct edits own separate claims and queue IDs', async () => {
         const redis = createMockRedis();
         const event = prCommentEvent('/review', ALICE);
-        event.comment.updated_at = event.comment.created_at;
         const inline = createWebhookPRReviewCommentCreatedEvent({
             comment: { id: event.comment.id, body: event.comment.body, user: ALICE }, pullRequest: { number: PR },
         });
@@ -768,7 +920,6 @@ describe('pollForPullRequestComments with the assignment gate', () => {
 
     test('a poll keeps the configured repository spelling in the job, not the dedup ID', async () => {
         const event = prCommentEvent('/review', ALICE);
-        event.comment.updated_at = event.comment.created_at;
         const owner = OWNER.toUpperCase();
         const repo = REPO.toUpperCase();
         await poll(createMockRedis(), [{ ...event.comment, user: ALICE }], `${owner}/${repo}`);
@@ -788,7 +939,6 @@ describe('pollForPullRequestComments with the assignment gate', () => {
                 const redis = createMockRedis();
                 const event = prCommentEvent(body, ALICE);
                 Object.assign(event.sender, ALICE);
-                event.comment.updated_at = event.comment.created_at;
                 const polled = [{ ...event.comment, user: ALICE }];
                 const webhook = () => processCommentEvent(event, 'issue_comment', 'command-parity', createConfig(redis));
                 const polling = () => poll(redis, polled);
@@ -859,7 +1009,6 @@ describe('pollForPullRequestComments with the assignment gate', () => {
         test(`${first} explains a mixed-case command once instead of merging or starting a prose job`, async () => {
             const redis = createMockRedis();
             const event = prCommentEvent('/Merge', ALICE);
-            event.comment.updated_at = event.comment.created_at;
             const polling = () => poll(redis, [{ ...event.comment, user: ALICE }]);
             const webhook = () => processCommentEvent(event, 'issue_comment', 'case-check', createConfig(redis));
             await (first === 'polling' ? polling() : webhook());
@@ -1159,7 +1308,7 @@ describe('pollForPullRequestComments with the assignment gate', () => {
     });
     describe('with ProPR\'s bot whitelisted and the real author filter', () => {
         const BOT: GitHubUser = { id: 999, login: BOT_LOGIN };
-        const ciFollowup = `${buildCiFailureFollowupMarker('b'.repeat(64))}\nCI failed, please fix.`;
+        const ciFollowup = failureReport();
         before(async () => {
             await actualConfigManager.saveSettings({ github_user_whitelist: ['alice', 'bob', BOT_LOGIN] });
             await loadSettingsFromConfig();
@@ -1187,6 +1336,11 @@ describe('pollForPullRequestComments with the assignment gate', () => {
                 assert.equal(mockLoggerInstance.info.mock.calls.some(call => call.arguments[1] === 'Follow-up comment refused by the assignment gate'), false);
             });
         }
+
+        test('a whitelisted app CI report cannot be picked up by polling without the configured PR label', async () => {
+            ownershipLabels = ['AI'];
+            assert.deepEqual(await poll(createMockRedis(), [{ id: 15, body: ciFollowup, user: BOT, created_at: '2026-10-09T10:00:00Z' }]), []);
+        });
 
         test('a plain comment from ProPR\'s whitelisted bot is refused without a notice addressed to itself', async () => {
             const queued = await poll(createMockRedis(), [{ id: 12, body: 'ProPR status update', user: BOT, created_at: '2026-10-09T10:00:00Z' }]);

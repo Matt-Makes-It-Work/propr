@@ -105,7 +105,6 @@ const getMoreGroups = (user: CurrentUser | null) => ({
     ...(userHasPermission(user, 'instance.manage_agents')
       ? [{ label: 'Coding agents', to: '/ai-agents', icon: Bot }]
       : []),
-    { label: 'Connect an agent', to: '/connect-agent', icon: Plug },
     { label: 'Settings', to: '/settings', icon: Settings },
     ...(canManagePlugins(user)
       ? [{ label: 'Plugins', to: '/plugins', icon: Puzzle }]
@@ -301,9 +300,7 @@ const MobileBottomNavigation: React.FC<MobileBottomNavigationProps> = ({
 
   const unread = unreadCount ?? 0;
   const unreadBadge = unread > 0 ? (
-    <span className="absolute -right-0.5 -top-0.5 inline-flex min-w-4 items-center justify-center rounded-full bg-teal-600 px-1 text-[10px] font-semibold leading-4 tabular-nums text-white ring-1 ring-white">
-      {unread > 99 ? '99+' : unread}
-    </span>
+    <span data-testid="feed-unread-dot" aria-hidden="true" className="absolute right-0 top-0 h-2.5 w-2.5 rounded-full bg-teal-600 ring-2 ring-white" />
   ) : undefined;
 
   return (
@@ -365,6 +362,9 @@ const MobileBottomNavigation: React.FC<MobileBottomNavigationProps> = ({
             <ListSection title="Configuration">
               {groups.configuration.map(item => <MoreLink key={item.to} item={item} currentPath={morePath} onNavigate={closeForNavigation} />)}
             </ListSection>
+            <ul className="border-t border-slate-100">
+              <MoreLink item={{ label: 'Connect via MCP', to: '/connect-agent', icon: Plug }} currentPath={morePath} onNavigate={closeForNavigation} />
+            </ul>
           </nav>
         </BottomSheet>
       )}
@@ -419,11 +419,11 @@ const MobileBottomNavigation: React.FC<MobileBottomNavigationProps> = ({
         </button>
         <MobileNavLink
           to="/inbox"
-          label="Inbox"
+          label="Feed"
           active={active.inbox}
           accessibleLabel={unread > 0
-            ? `Inbox, ${unread} unread notifications`
-            : 'Inbox'}
+            ? `Feed, ${unread} unread notifications`
+            : 'Feed'}
           icon={<Inbox className="h-5 w-5" aria-hidden="true" />}
           badge={unreadBadge}
         />

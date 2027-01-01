@@ -10,6 +10,13 @@ import { capture, installSettingsFixture } from './settings-layout.fixture';
  * one screenshot per tab.
  */
 
+// The fixture grants instance.manage_settings only. Runners also requires instance.manage_members.
+const settingsCategories = [
+  'AI models & reasoning', 'Workflow & PR rules', 'Ultrafix & escalation',
+  'Sandbox & network', 'Agent extensions & packages', 'Integrations & MCP', 'Notifications',
+  'Maintenance', 'Experimental', 'About & updates',
+];
+
 test('shows Connect Plus managed storage without a GitHub token', async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
   await installSettingsFixture(page);
@@ -42,11 +49,7 @@ test('lays settings out as a vertical rail beside one contained, single-column f
 
   // A vertical rail lists the settings domains, with no arbitrary counts.
   const rail = page.getByRole('tablist', { name: 'Settings categories' });
-  await expect(rail.getByRole('tab')).toHaveText([
-    'AI models & reasoning', 'Workflow & PR rules', 'Ultrafix & escalation',
-    'Sandbox & network', 'Agent extensions & packages', 'Integrations & MCP', 'Notifications',
-    'Maintenance', 'Experimental', 'About & updates',
-  ]);
+  await expect(rail.getByRole('tab')).toHaveText(settingsCategories);
   // AI models & reasoning opens by default.
   await expect(rail.getByRole('tab', { name: 'AI models & reasoning' })).toHaveAttribute('aria-selected', 'true');
   const tabBoxes = await Promise.all((await rail.getByRole('tab').all()).map(tab => tab.boundingBox()));
@@ -226,7 +229,7 @@ test('drills into settings on a phone instead of scrolling a tab strip', async (
 
   // Screen 1: every category is listed vertically and fully readable.
   const tabs = page.getByRole('tablist', { name: 'Settings categories' }).getByRole('tab');
-  await expect(tabs).toHaveCount(10);
+  await expect(tabs).toHaveText(settingsCategories);
   for (const tab of await tabs.all()) {
     await expect(tab).toBeInViewport({ ratio: 1 });
     expect(await tab.evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true);
@@ -343,12 +346,7 @@ test('ultrafix escalation controls retain ordered models and support direct hand
   await section.getByLabel('Max reasoning levels per model').blur();
   const response = await saved;
   expect(response.ok()).toBe(true);
-  expect(response.request().postDataJSON().settings).toMatchObject({
-    ultrafix_escalation_enabled: true,
-    ultrafix_escalation_models: ['codex:gpt-6-astra', 'claude:claude-opus-5-5'],
-    ultrafix_escalation_patience: 4,
-    ultrafix_escalation_max_reasoning_levels: 0,
-  });
+  expect(response.request().postDataJSON().settings).toEqual({ ultrafix_escalation_max_reasoning_levels: 0 });
   await expect(page.getByRole('status').filter({ hasText: 'All changes saved' })).toBeVisible();
   await page.reload();
   await expect(section.getByLabel('Automatic escalation')).toBeChecked();
@@ -406,9 +404,7 @@ test('agent watchdog thresholds save as overrides of the environment defaults', 
   const saved = page.waitForRequest(request => request.url().endsWith('/api/config/settings') && request.method() === 'POST');
   await stall.fill('15');
   await stall.blur();
-  expect((await saved).postDataJSON().settings).toMatchObject({
-    agent_stall_timeout_ms: 900_000, agent_tool_stall_timeout_ms: null, agent_degenerate_output_limit: null,
-  });
+  expect((await saved).postDataJSON().settings).toEqual({ agent_stall_timeout_ms: 900_000 });
   if (process.env.PROPR_CAPTURE_PREVIEWS) {
     const directory = path.resolve('../.propr/previews');
     await mkdir(directory, { recursive: true });

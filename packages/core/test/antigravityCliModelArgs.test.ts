@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { after, test } from 'node:test';
 import { ANTIGRAVITY_COMPATIBILITY_ALIASES, ANTIGRAVITY_COMPATIBILITY_ROUTES, ANTIGRAVITY_MODELS, REASONING_LEVELS, type ModelInfo, type ModelReasoningLevel } from '@propr/shared';
 import { antigravityCliModelArgs, antigravityRequestedCliModel, toAntigravityCliModelId } from '../src/agents/impl/antigravityModelIds.js';
@@ -15,7 +18,7 @@ after(async () => {
 });
 
 // `agy --help` of the pinned CLI, recorded offline.
-const PINNED_VERSION = '1.5.32';
+const PINNED_VERSION = '1.6.7';
 const fixture = (name: string) => fs.readFileSync(new URL(`../../../test/fixtures/antigravity/agy-${PINNED_VERSION}-${name}`, import.meta.url), 'utf8');
 const help = fixture('help.txt');
 // The model IDs built into the pinned agy binary, recorded offline with
@@ -23,13 +26,14 @@ const help = fixture('help.txt');
 // is the CLI's own catalog, independent of ProPR's model-ID conversion.
 const modelIdsFixture = fixture('model-ids.txt');
 const cliModelIds = new Set(modelIdsFixture.split('\n').map(line => line.trim()).filter(line => line && !line.startsWith('#')));
-test('pinned Antigravity catalog contains 58 distinct built-in model IDs', () => {
-    assert.equal(cliModelIds.size, 58);
+test('pinned Antigravity catalog contains 62 distinct built-in model IDs', () => {
+    assert.equal(cliModelIds.size, 62);
 });
 
 // Catalog models whose CLI ID the pinned binary does not list. The CLI has a
 // GPT-OSS 120B model (MODEL_OPENAI_GPT_OSS_120B_MEDIUM) but no built-in ID for
-// it, so only a signed-in `agy models` can confirm `gpt-oss-120b`.
+// it, so only a signed-in `agy models` can confirm `gpt-oss-120b`. Since 1.6.2
+// the binary also lists Gemini Helium (`gemini-helium-<low|medium|high|xhigh>`).
 const NOT_IN_BUILT_IN_CATALOG = new Set(['gpt-oss-120b']);
 const helpFlags = new Set([...help.matchAll(/^\s+(--[a-z-]+)\s/gm)].map(match => match[1]));
 const effortLine = help.split('\n').find(line => /^\s+--effort\s/.test(line));
@@ -87,15 +91,12 @@ test('the recorded model catalog is from the pinned agy binary and lists its eff
 });
 
 // A catalog in which Claude Opus 5.5 declares `--effort` support, to check
-// the effort-capable launch form. No pinned catalog entry is confirmed yet.
+// the effort-capable launch form without changing the shipped catalog.
 const OPUS = 'antigravity-claude-opus-5.5';
 const withEffortModel = (id: string): ModelInfo[] => ANTIGRAVITY_MODELS.map(model => model.id === id ? { ...model, cliEffort: true } : model);
 
-test('no catalog model passes --effort until a signed-in agy run confirms it', () => {
-    // agy 1.5.15 rejects `--model gemini-3.8-flash --effort medium`:
-    // "--effort is not supported for model". Support depends on the signed-in
-    // account's model list, so nothing in the catalog is confirmed offline.
-    assert.deepEqual(ANTIGRAVITY_MODELS.filter(model => model.cliEffort).map(model => model.id), []);
+test('only Helium opts into documented --effort; existing catalog launches are unchanged', () => {
+    assert.deepEqual(ANTIGRAVITY_MODELS.filter(model => model.cliEffort).map(model => model.id), ['antigravity-gemini-helium']);
 });
 
 test('every catalog model launches as its base model, with --effort only when the catalog declares it', () => {
@@ -225,4 +226,39 @@ test('every Antigravity launch path passes --effort for a model that declares it
             assert.equal(effort, 'high', name);
         }
     } finally { delete opus.cliEffort; }
+});
+
+test('all launch paths forward Helium XHigh and guard the actual CLI version before passing a prompt', t => {
+    const dir = fs.mkdtempSync(join(tmpdir(), 'propr-helium-args-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const fixtureCli = join(dir, 'fixture-agy.sh');
+    fs.writeFileSync(fixtureCli, '#!/bin/sh\nif [ "$1" = --version ]; then printf "%s\\n" "$FIXTURE_AGY_VERSION"; exit "${FIXTURE_AGY_VERSION_EXIT:-0}"; else printf "%s\\n" "$@"; /bin/cat; fi\n', { mode: 0o700 });
+    const agent = createAgent() as unknown as RunSpecBuilder;
+    for (const [name, params] of Object.entries(launchPaths('antigravity-gemini-helium', 'xhigh'))) {
+        const rendered = renderDockerRunArgs(agent.buildRunSpec(params));
+        assert.deepEqual(assertCliContract(rendered, name), { model: 'gemini-helium', effort: 'xhigh' });
+        const shell = rendered.find(arg => arg.includes('exec agy'));
+        assert.ok(shell?.includes('$(agy --version'), name);
+        // Substitute both executable sites explicitly; never resolve a real CLI on the test host.
+        const fixture = `/bin/sh ${JSON.stringify(fixtureCli)}`;
+        const syntheticShell = shell.replace('$(agy --version', `$(${fixture} --version`).replace('exec agy ', `exec ${fixture} `);
+        assert.doesNotMatch(syntheticShell, /(?:exec |\$\()agy /, name);
+        const run = (version: string, versionExit = '0') => spawnSync('/bin/bash', ['-c', syntheticShell, 'propr-antigravity', '--model', 'gemini-helium', '--effort', 'xhigh'], {
+            encoding: 'utf8', env: { PATH: dir, FIXTURE_AGY_VERSION: version, FIXTURE_AGY_VERSION_EXIT: versionExit }, input: 'fixture prompt.\n',
+        });
+        for (const version of ['1.5.32', '1.6.0', '1.6.1-beta', 'unknown', '']) {
+            const rejected = run(version);
+            assert.equal(rejected.status, 2, `${name}: ${version}: ${rejected.stderr} | ${rejected.stdout}`);
+            assert.equal(rejected.stdout, '', name);
+            assert.match(rejected.stderr, /requires Antigravity CLI 1\.6\.1 or later/);
+        }
+        const couldNotCheck = run('1.6.1', '1');
+        assert.equal(couldNotCheck.status, 2, name);
+        assert.equal(couldNotCheck.stdout, '', name);
+        for (const version of ['1.6.1', 'v1.6.1+build.1', '1.7.0', '2.0.0']) {
+            const launched = run(version);
+            assert.equal(launched.status, 0, `${name}: ${launched.stderr}`);
+            assert.match(launched.stdout, /--model\ngemini-helium\n--effort\nxhigh\nfixture prompt\./, name);
+        }
+    }
 });

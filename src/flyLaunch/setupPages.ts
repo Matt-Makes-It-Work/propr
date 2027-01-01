@@ -9,6 +9,7 @@
  *
  * Pages never contain stored secrets; token fields are always rendered empty.
  */
+import type { HostedConsent } from './hostedEnrollment.js';
 import type { RelayInstallation } from './connectSetup.js';
 import { GITHUB_TOKEN_SETTINGS_URL, PROPR_APP_INSTALL_URL } from './connectSetup.js';
 import { escapeHtml, externalLink, renderPage, secretField, why, type GithubPath, type InstanceInfo } from './setupLayout.js';
@@ -18,6 +19,18 @@ export { CONNECT_SETUP_STEPS, escapeHtml, SETUP_STEPS } from './setupLayout.js';
 export { runtimePage, type RuntimeFormValues, type RuntimePageContext } from './setupRuntimePage.js';
 
 export function claimPage(instance: InstanceInfo, error?: string): string {
+    if (instance.issuedSetupCode) {
+        return renderPage(instance, {
+            title: 'Enter the setup code',
+            step: 'claim',
+            error,
+            body: `<p>Enter the setup code shown in your ProPR account.</p>
+<form method="post" action="/setup/claim">
+${secretField('code', 'Setup code', { required: true, placeholder: 'XXXX-XXXX-XXXX', className: 'code' })}
+${why('The first browser to enter the code claims the instance, and no other browser can set it up. Only the account that ordered this instance is shown the code.')}
+<button type="submit" data-busy="Checking…">Claim this instance</button></form>`,
+        });
+    }
     return renderPage(instance, {
         title: 'Enter the setup code',
         step: 'claim',
@@ -31,7 +44,33 @@ ${why('The first browser to enter the code claims the instance, and no other bro
     });
 }
 
+/** No forms on a no-referrer callback document: Chromium sends Origin: null for those POSTs. */
+export function hostedCallbackErrorPage(instance: InstanceInfo, message: string): string {
+    return renderPage(instance, {
+        title: 'Return to this instance to continue',
+        error: message,
+        body: '<a class="button" href="/setup">Back to setup</a>',
+    });
+}
+
+/** The read-only view for another tab while an exclusive hosted callback runs. */
+export function hostedCallbackWaitingPage(instance: InstanceInfo): string {
+    return renderPage(instance, {
+        title: 'Finishing setup',
+        refreshSeconds: 3,
+        refreshUrl: '/setup',
+        body: '<p role="status">ProPR Connect is finishing the current step. This page will continue when the instance receives the result.</p><p class="hint">Keep the confirmation tab open until it returns to setup.</p>',
+    });
+}
+
 export function claimedElsewherePage(instance: InstanceInfo): string {
+    if (instance.issuedSetupCode) {
+        return renderPage(instance, {
+            title: 'Setup is in progress',
+            body: `<p>This instance was claimed in another browser.</p>
+${why('<p>Continue in the browser where you entered the setup code. If you lost that session, contact ProPR support from your account.</p>', 'How do I recover access?')}`,
+        });
+    }
     return renderPage(instance, {
         title: 'Setup is in progress',
         body: `<p>This instance was claimed in another browser.</p>
@@ -67,6 +106,7 @@ export type DeviceSignIn = 'available' | 'disabled' | 'off';
 export interface GithubPageOptions {
     /** An error from the ProPR App form. */
     connectError?: string;
+    hostedEnrollment?: boolean;
     /** An error from the own-App form; opens that section. */
     ownAppError?: string;
     /** Installations to pick from, after a token that can use more than one. */
@@ -116,6 +156,7 @@ ${why('ProPR Connect only reads who you are, to check that you can use the App\'
 ${why('The shared ProPR App delivers events over Connect, so this instance needs no public webhook and no GitHub App of your own.')}
 ${connectError ? `<p class="error" role="alert">${escapeHtml(connectError)}</p>` : ''}<ol class="todo">
 ${install}
+${options.hostedEnrollment ? '<li><form method="post" action="/setup/connect/hosted"><button type="submit">Enroll this instance with ProPR Connect</button></form><p class="hint">Confirm the exact Fly address as the installation owner. No GitHub token to paste.</p></li>' : ''}
 ${flow}</section>`;
 }
 
@@ -128,6 +169,26 @@ export function githubPage(instance: InstanceInfo, publicUrl: string, options: G
         body: `${connectSection(options)}
 <details class="path"${ownAppError ? ' open' : ''}><summary>Advanced: Create your own GitHub App</summary>
 ${ownAppError ? `<p class="error" role="alert">${escapeHtml(ownAppError)}</p>` : ''}${manifestForm(publicUrl)}</details>`,
+    });
+}
+
+/** Keep the trusted, claimed instance page open while the owner compares codes at Connect. */
+export function hostedPairingPage(instance: InstanceInfo, consent: HostedConsent): string {
+    return renderPage(instance, {
+        title: 'Compare the pairing code',
+        step: 'github',
+        // No JavaScript or cross-origin polling is needed. A consumed, cancelled or
+        // expired attempt redirects back to setup; a refresh never replaces a code.
+        refreshSeconds: Math.min(10, consent.expiresInSeconds),
+        refreshUrl: '/setup/connect/hosted',
+        body: `<p>You started enrollment from <strong class="pairing-host">${escapeHtml(instance.host)}</strong>. Keep this page open while you confirm in ProPR Connect.</p>
+<code id="hosted-pairing-code" class="pairing-code" aria-label="Pairing code">${escapeHtml(consent.pairingCode)}</code>
+<p><strong>Only approve if both pages show the same six-digit code and exact Fly address, and you started setup here yourself.</strong> If you received the enrollment link from someone else, or the codes differ, do not approve.</p>
+<p class="hint">Enrollment grants the instance full relay access to your installation. This comparison code expires in five minutes; each new attempt replaces the previous one.</p>
+${externalLink(consent.url, 'Open ProPR Connect', 'button')}
+<p class="hint" role="status">This page checks for completion automatically. After approval, continue setup in the Connect tab or here.</p>
+<form method="post" action="/setup/connect/hosted/cancel"><button type="submit" class="link" data-busy="Cancelling…">Cancel and go back</button></form>
+<form method="post" action="/setup/connect/hosted"><button type="submit" class="link" data-busy="Starting…">Start again with a new code</button></form>`,
     });
 }
 
@@ -176,7 +237,7 @@ export function installPage(instance: InstanceInfo, slug: string, error?: string
     });
 }
 
-export function adminPage(instance: InstanceInfo, repositories: string[], error?: string, options: { path?: GithubPath; verifiedLogin?: string } = {}): string {
+export function adminPage(instance: InstanceInfo, repositories: string[], error?: string, options: { path?: GithubPath; verifiedLogin?: string; hostedSignIn?: boolean } = {}): string {
     const { path = 'own-app', verifiedLogin } = options;
     const app = path === 'connect' ? 'ProPR App' : 'App';
     const repositoryList = repositories.length
@@ -190,6 +251,7 @@ export function adminPage(instance: InstanceInfo, repositories: string[], error?
         body: `${error ? '' : `<div class="notice" role="status"><strong>✓ ${app} installed</strong>${repositoryList}</div>`}
 <p>${verifiedLogin ? `You are <strong>@${escapeHtml(verifiedLogin)}</strong>. You will be the first administrator.` : 'Sign in with GitHub to become the first administrator.'}</p>
 <p class="hint">You can add others later in Settings → Access.</p>
+${options.hostedSignIn && !verifiedLogin ? '<form method="post" action="/setup/admin/hosted"><button type="submit">Sign in with ProPR Connect</button></form>' : ''}
 ${verifiedLogin
         ? `<form method="post" action="/setup/admin/confirm"><button type="submit" data-busy="Confirming…">Continue as administrator</button></form>
 <form method="post" action="/setup/admin/device"><button class="secondary" type="submit" data-busy="Starting sign-in…">Use a different GitHub account</button></form>`
@@ -270,7 +332,7 @@ setTimeout(waitForDashboard, 2000);`,
 <ul>
 <li>${signIn ? 'Add' : 'Sign in with GitHub and add'} a model provider in <strong>Settings → Agents</strong>.</li>
 <li>Label an issue <code>AI</code> to get a pull request.</li>
-<li><a href="/connect-agent">Connect a coding agent</a> to drive ProPR from your CLI or editor.</li>
+<li><a href="/connect-agent">Connect via MCP</a> to use ProPR from a compatible chat app, CLI, or editor.</li>
 </ul>`,
     });
 }

@@ -1,4 +1,4 @@
-import { inheritsCleanBranchReview } from './cleanBranchReview.js';
+import { matchCleanBranchReview, type CleanBranchDispatchLookup } from './cleanBranchReview.js';
 /**
  * Read-only pull request readiness: one verdict, with a coded reason per gate,
  * from the same signals the auto-merge path evaluates (`processPRAutoMerge`).
@@ -43,6 +43,7 @@ export interface PullRequestReadinessDeps {
     octokit?: ReadinessOctokit;
     /** Read-only view of the head-observation store; defaults to the shared Ultrafix state Redis. */
     observations?: Pick<Redis, 'get'>;
+    loadCleanBranchDispatch?: CleanBranchDispatchLookup;
     loadNonBlockingChecks?: (owner: string, repo: string) => Promise<string[]>;
     loadUltrafixState?: typeof getUltrafixLoopState;
     /** Must throw when the work cannot be read; an error is reported as `active_work_unavailable`. */
@@ -231,6 +232,27 @@ async function readPolicy(
     return { gate: policyGate(decision), reason: decision.reason };
 }
 
+interface ReadReviewProvenance {
+    pr: PullRequestFacts;
+    review: ReviewSummary | null;
+    scores: readonly ReviewScoreFact[] | null;
+    ultrafixState: Awaited<ReturnType<typeof getUltrafixLoopState>>;
+    prInfo: PRAutoMergeInfo;
+    octokit: ReadinessOctokit;
+    observations: PullRequestReadinessDeps['observations'];
+    loadCleanBranchDispatch: PullRequestReadinessDeps['loadCleanBranchDispatch'];
+    repository: string;
+    prNumber: number;
+}
+
+async function inheritedReviewMatch({ pr, review, scores, ultrafixState, prInfo, octokit, observations, loadCleanBranchDispatch, repository, prNumber }: ReadReviewProvenance) {
+    if (!review || review.matchesCurrentHead || !pr.baseSha || scores?.some(row => row.head_sha === pr.head)
+        || ultrafixState?.active || ultrafixState?.unavailable || prInfo.ultrafixCompletionStatus === 'failed') return 'unrelated';
+    return matchCleanBranchReview(octokit, observations ?? getUltrafixStateRedis(), {
+        repository, prNumber, reviewed: review.reviewedHead, head: pr.head, base: pr.baseSha,
+    }, loadCleanBranchDispatch);
+}
+
 const isUnsettled = (item: ReadinessGate) => item.status === 'waiting' || item.status === 'unknown';
 
 /**
@@ -271,14 +293,13 @@ export async function evaluatePullRequestReadiness(
     ]);
 
     const { review, scoresUnavailable } = reviewFacts(scores, ratingGoal, pr.head);
-    if (review && !review.matchesCurrentHead && pr.baseSha && !ultrafixState?.active && !ultrafixState?.unavailable) {
-        review.matchesCurrentHead = await inheritsCleanBranchReview(octokit, deps.observations ?? getUltrafixStateRedis(),
-            repository, prNumber, review.reviewedHead, pr.head, pr.baseSha);
-    }
     const prInfo = autoMergeInfo(pr, ultrafixState);
+    const match = await inheritedReviewMatch({ pr, review, scores, ultrafixState, prInfo, octokit,
+        observations: deps.observations, loadCleanBranchDispatch: deps.loadCleanBranchDispatch, repository, prNumber });
+    if (review && match === 'inherited') review.matchesCurrentHead = true;
     // The review of the head comes from the scores already read, judged as the auto-merge path judges it.
     const readHeadReview = async () => {
-        if (scores === null || ratingGoal === null) throw new Error('review scores are unavailable');
+        if (scores === null || ratingGoal === null || match === 'unavailable') throw new Error('review scores are unavailable');
         return headReviewVerdict(scores, review?.matchesCurrentHead && review.reviewedHead ? review.reviewedHead : pr.head, ratingGoal);
     };
     const eligibility = await evaluateAutoMergeEligibilityWithReason({
@@ -294,7 +315,7 @@ export async function evaluatePullRequestReadiness(
         checks,
         mergeableGate({ mergeable: pr.mergeable, mergeableState: pr.mergeableState, othersWaiting: [checks, human].some(isUnsettled) }),
         human,
-        aiReviewGate({ review, scoresUnavailable, ultrafixLabel }),
+        aiReviewGate({ review, scoresUnavailable: scoresUnavailable || match === 'unavailable', ultrafixLabel }),
         ultrafixGate({
             labelPresent: ultrafixLabel, state: ultrafixState,
             // A failed loop the eligibility no longer refuses for was lifted by a manual review that reached the goal.

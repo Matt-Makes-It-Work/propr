@@ -38,6 +38,8 @@ async function post(handler: (req: Request, res: Response) => Promise<void>, bod
     const response = {
         statusCode: 200,
         body: {} as Record<string, unknown>,
+        headers: {} as Record<string, string>,
+        setHeader(name: string, value: string) { this.headers[name.toLowerCase()] = value; },
         status(code: number) { this.statusCode = code; return this; },
         json(value: Record<string, unknown>) { this.body = value; },
     };
@@ -216,6 +218,30 @@ function piAgent(overrides: Partial<AgentConfig> = {}): AgentConfig {
     agent.dockerImage = core.generateAgentBundleImageTag(core.getAgentCliVersionMatrix([agent]), core.computeContentHash());
     return agent;
 }
+
+test('saving an explicit Opus 5.5 default survives the next startup migration', async t => {
+    const previous = 'claude-opus-5-5';
+    const successor = 'claude-opus-5-6';
+    const agent: AgentConfig = {
+        id: 'claude-1', alias: 'claude', type: 'claude', enabled: false,
+        dockerImage: 'propr/agent:latest', configPath: '~/.claude',
+        supportedModels: [previous], defaultModel: previous, offeredCatalogModels: [previous],
+    };
+    await core.saveAgents([agent]);
+    assert.equal(await core.migrateAgentConfigs(), true);
+    const [offered] = await core.loadAgents({ fresh: true });
+    assert.equal(offered.defaultModel, successor);
+    assert.ok(offered.offeredCatalogModels?.includes(successor));
+    t.mock.method(core.AgentRegistry.getInstance() as unknown as { ensureUnifiedAgentImage(): Promise<string> },
+        'ensureUnifiedAgentImage', async () => offered.dockerImage);
+    const saved = await post(routes.postAgents, { agents: [{ ...offered, defaultModel: previous }] });
+    assert.equal(saved.statusCode, 200, JSON.stringify(saved.body));
+    await core.migrateAgentConfigs();
+    const [reloaded] = await core.loadAgents({ fresh: true });
+    assert.equal(reloaded.defaultModel, previous);
+    assert.ok(reloaded.supportedModels.includes(successor));
+    assert.ok(reloaded.offeredCatalogModels?.includes(successor));
+});
 
 test('saving agents refreshes the live registry immediately with the read cache primed', async t => {
     const original = piAgent();

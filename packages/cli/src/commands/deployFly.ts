@@ -16,6 +16,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { createApiClientWithConfig } from "../api/client.js";
 import { addRepo } from "../api/repos.js";
 import { Command } from "commander";
+import { parseIdentifier } from "../utils/identifierArguments.js";
 import { AGENT_EXECUTION_RUNTIME_LABELS, FLY_BETA_FEEDBACK, FLY_BETA_MESSAGE, FLY_SETUP_DOCS, RUNTIME_CAPABILITY_DOCS, isBetaAgentRuntime } from "@propr/shared";
 import { existsSync, readFileSync } from "node:fs";
 import { hostname } from "node:os";
@@ -26,6 +27,7 @@ import { loadLauncherManifest, resolveStackRoot } from "../orchestrator/index.js
 import { buildTunnelSetupEnv } from "./tunnelCommand.js";
 import { createFlyctlRunner, detectFlyctl, FlyctlBackend } from "./deploy/flyctlBackend.js";
 import { FlyMachinesApi } from "./deploy/flyMachinesApi.js";
+import { resolveFlyRuntimeTokenFiles } from "./deploy/flyRuntimeTokenFiles.js";
 import { runFlyUpdateCommand } from "./deploy/flyUpdateCommand.js";
 import { hasFlyRelay, planFlyRelay, plannedFlyRelaySecrets, resolveFlyRelaySecrets, type FlyRelayDeps } from "./deploy/flyRelay.js";
 import { selectFlyIntakeMode } from "./deploy/flyIntake.js";
@@ -81,7 +83,9 @@ export interface DeployFlyOptions {
   image?: string;
   agentRuntime?: string;
   spritesToken?: string;
+  spritesTokenFile?: string;
   agentFlyToken?: string;
+  agentFlyTokenFile?: string;
   envFile?: string | false;
   root?: string;
   githubAppKey?: string;
@@ -228,7 +232,7 @@ export function collectFlySecrets(
   }
 
   const spritesToken = options.spritesToken ?? process.env.SPRITES_TOKEN;
-  if (spritesToken) secrets.SPRITES_TOKEN = spritesToken;
+  if (spritesToken && options.spritesTokenFile === undefined) secrets.SPRITES_TOKEN = spritesToken;
   if (options.machineStopToken) {
     if (!plan.idleShutdownAfter) throw new Error("--machine-stop-token cannot be used with --no-idle-shutdown");
     secrets[FLY_MACHINE_STOP_TOKEN_SECRET] = options.machineStopToken.trim();
@@ -379,6 +383,8 @@ async function readFlyDryRunSecretNames(options: DeployFlyOptions, outDir: strin
 }
 
 export async function runDeployFly(options: DeployFlyOptions): Promise<void> {
+  // Refuse ambiguous or unsafe inputs before a backend sees any deployment request.
+  const runtimeTokens = await resolveFlyRuntimeTokenFiles(options);
   const configManager = await createConfigManager();
   const rootDir = resolveStackRoot(configManager, options.root);
   const manifest = loadLauncherManifest();
@@ -395,6 +401,7 @@ export async function runDeployFly(options: DeployFlyOptions): Promise<void> {
     // Uploaded instead of a generated one; the stack .env still wins.
     SYSTEM_TASK_SECRET: process.env.SYSTEM_TASK_SECRET ?? "",
     ...envFile.values,
+    ...runtimeTokens,
   }, githubToken, undefined, existingSecretNames);
   const { plan, notes, relayPlan, browserAuth } = prepared;
   console.log(`${FLY_BETA_MESSAGE}
@@ -511,7 +518,9 @@ export function createDeployCommand(): Command {
     .option("--image <ref>", "App image (default: the launcher manifest's propr/app tag)")
     .option("--agent-runtime <runtime>", "Agent runtime: sprites (default, beta), fly-machines (beta), or docker with --legacy-docker")
     .option("--sprites-token <token>", "Sprites token for agent runs (or SPRITES_TOKEN)")
+    .option("--sprites-token-file <path>", "Read the Sprites token from a private file, or - for stdin")
     .option("--agent-fly-token <token>", "Fly token the fly-machines agent runtime uses")
+    .option("--agent-fly-token-file <path>", "Read the Fly Machines agent token from a private file, or - for stdin")
     .option("--root <dir>", "Stack root whose .env supplies secrets")
     .option("--env-file <path>", "Upload secrets from this .env (default: <stack root>/.env when present)")
     .option("--no-env-file", "Do not upload a stack .env")
@@ -521,11 +530,11 @@ export function createDeployCommand(): Command {
     .option("--out <dir>", "Where to write fly.toml and the machine config (default: ./propr-fly)")
     .option("--tunnel-token <token>", "Connector token from ProPR Connect (enables the hosted UI tunnel)")
     .option("--tunnel-url <url>", "Public proxy URL from ProPR Connect, e.g. https://t-<id>.propr.dev")
-    .option("--instance-id <id>", "Instance id from ProPR Connect (derives the proxy URL)")
+    .option("--instance-id <id>", "Instance id from ProPR Connect (derives the proxy URL)", parseIdentifier)
     .option("--relay", "Enroll a GitHub relay token for the Machine (default: when no relay token is configured and either Connect is on or there is no GitHub App)")
     .option("--no-relay", "Do not enroll a GitHub relay token")
     .option("--relay-url <url>", "Relay base URL (default: the hosted relay)")
-    .option("--installation <id>", "GitHub App installation id for relay enrollment")
+    .option("--installation <id>", "GitHub App installation id for relay enrollment", parseIdentifier)
     .option("--idle-shutdown [after]", `Sleep when idle to save Fly compute (1m to 24h, default: ${FLY_DEFAULTS.idleShutdownAfter})`)
     .option("--no-idle-shutdown", "Keep the Machine running when idle")
     .option("--machine-stop-token <token>", "App-scoped Fly token for idle shutdown (created by flyctl by default, required for --backend api)")
@@ -536,7 +545,7 @@ export function createDeployCommand(): Command {
     .option("--version <x.y.z>", "With --update: the stable release to install (default: the latest)")
     .option("--rollback", "With --update: switch back to the image recorded before the last update")
     .option("--yes", "With --update: accepted for compatibility; the update warns about running work and does not wait for it")
-    .option("--machine <id>", "With --update: the Machine to update when the app has several")
+    .option("--machine <id>", "With --update: the Machine to update when the app has several", parseIdentifier)
     .addHelpText("after", `
 The control plane and Redis run in one Machine; SQLite and Redis persist on a
 volume. Default size: shared-cpu-1x, 1 GB (about $6.70/month always on in
@@ -570,6 +579,9 @@ a rollback to the image it ran before:
     .action(async (options: DeployFlyOptions) => {
       try {
         if (options.update) {
+          if (options.spritesTokenFile !== undefined || options.agentFlyTokenFile !== undefined) {
+            throw new Error("Runtime token files require a full deploy; they do not apply with --update.");
+          }
           await runFlyUpdateCommand(options);
           return;
         }

@@ -5,6 +5,15 @@ import AgentCard from './AgentCard';
 import { getAgentTankUsage } from '../../api/revertApi';
 
 vi.mock('../../api/revertApi', () => ({ getAgentTankUsage: vi.fn() }));
+// The quota panel subscribes to live usage updates; the card is always mounted under a socket.
+vi.mock('../../contexts/useSocket', () => ({
+  useOptionalSocket: () => null,
+  useSocket: () => ({
+    isConnected: true,
+    onActivityUpdate: () => () => undefined,
+    onUsageUpdate: () => () => undefined,
+  }),
+}));
 
 const agent: AgentConfig = {
   id: 'claude-1',
@@ -13,8 +22,8 @@ const agent: AgentConfig = {
   enabled: true,
   dockerImage: 'propr/agent:test',
   configPath: '~/.claude',
-  supportedModels: ['claude-opus-5-5', 'claude-sonnet-5-5', 'claude-opus-4-6'],
-  defaultModel: 'claude-opus-5-5',
+  supportedModels: ['claude-opus-5-6', 'claude-sonnet-5-6', 'claude-opus-4-6'],
+  defaultModel: 'claude-opus-5-6',
 };
 
 function renderCard(overrides: Partial<React.ComponentProps<typeof AgentCard>> = {}) {
@@ -32,6 +41,38 @@ function renderCard(overrides: Partial<React.ComponentProps<typeof AgentCard>> =
 afterEach(() => vi.unstubAllGlobals());
 
 describe('AgentCard', () => {
+  it('ignores a stale account label from an older health response', () => {
+    const staleResponse = { agentId: 'one', status: 'ready' as const, accountIdentifier: 'private@example.test' };
+    renderCard({
+      agent: { ...agent, id: 'one', type: 'codex', alias: 'work' },
+      health: staleResponse,
+    });
+    expect(screen.getByText('Ready', { exact: true })).toBeVisible();
+    expect(screen.queryByText('private@example.test')).not.toBeInTheDocument();
+  });
+
+  it('does not show local image preparation for Dot even with a stale API status', () => {
+    const dot: AgentConfig = {
+      ...agent, id: 'dot-1', alias: 'my-dot-worker', type: 'dot',
+      supportedModels: ['dot-gpt-6.3-astra'], defaultModel: 'dot-gpt-6.3-astra',
+    };
+    renderCard({
+      agent: dot,
+      health: { agentId: dot.id, status: 'error', errorCode: 'runtime_unavailable', dotSetupStatus: 'worker_not_configured' },
+      cliVersionState: {
+        agentId: dot.id, alias: dot.alias, type: 'dot', status: 'preparing',
+        configuredVersion: null, effectiveVersion: null,
+      },
+    });
+    expect(screen.getByText('Dot worker setup', { exact: true })).not.toBeVisible();
+    expect(screen.getByRole('status')).toHaveTextContent('Needs setup');
+    fireEvent.click(screen.getByRole('button', { name: 'Expand my-dot-worker configuration and models' }));
+    expect(screen.getByText('Dot worker setup', { exact: true })).toBeVisible();
+    fireEvent.click(screen.getByRole('button', { name: 'Collapse my-dot-worker configuration and models' }));
+    expect(screen.getByText('Dot worker setup', { exact: true })).not.toBeVisible();
+    expect(screen.queryByTestId('agent-cli-version-status')).not.toBeInTheDocument();
+  });
+
   it('shows GLM 5.4 first and keeps GLM 5.3 selectable under legacy models', () => {
     renderCard({ agent: {
       ...agent, type: 'vibe', alias: 'vibe', defaultModel: 'mistral-medium-3.5',
@@ -53,6 +94,21 @@ describe('AgentCard', () => {
     expect(screen.queryByRole('button', { name: /^Select Pi GPT-6\.2 Astra from pi/ })).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Show 1 legacy model' }));
     expect(screen.getByRole('button', { name: /^Select Pi GPT-6\.2 Astra from pi/ })).toBeInTheDocument();
+  });
+
+  it('folds the legacy Pi Claude Opus/Sonnet 5.5 presets below the 5.6 models', () => {
+    const opus56 = 'pi-anthropic/claude-opus-5-6';
+    const sonnet56 = 'pi-anthropic/claude-sonnet-5-6';
+    const supportedModels = [opus56, sonnet56, 'pi-anthropic/claude-opus-5-5', 'pi-anthropic/claude-sonnet-5-5'];
+    renderCard({ agent: { ...agent, type: 'pi', alias: 'pi', defaultModel: opus56, supportedModels } });
+    fireEvent.click(screen.getByRole('button', { name: 'Expand pi models' }));
+    expect(screen.getByRole('button', { name: /^Select Pi Claude Opus 5\.6 from pi/ })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /^Select Pi Claude Sonnet 5\.6 from pi/ })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /^Select Pi Claude Opus 5\.5 from pi/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /^Select Pi Claude Sonnet 5\.5 from pi/ })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Show 2 legacy models' }));
+    expect(screen.getByRole('button', { name: /^Select Pi Claude Opus 5\.5 from pi/ })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /^Select Pi Claude Sonnet 5\.5 from pi/ })).toBeInTheDocument();
   });
 
   it.each(['not_ready', 'invalid'] as const)('leaves Pi models selectable when only the store reports %s', status => {
@@ -154,8 +210,13 @@ describe('AgentCard', () => {
   });
 
   it.each([
-    ['Analysis failed: error: Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 93h37m0s.\nAGY_ERROR: {"short_error":"RESOURCE_EXHAUSTED (code 429): Individual quota reached. Resets in 93h37m0s.","error_id":"internal"}', 'Antigravity quota resets in 93h 37m.'],
+    ['Analysis failed: error: Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 93h37m0s.\nAGY_ERROR: {"short_error":"RESOURCE_EXHAUSTED (code 429): Individual quota reached. Resets in 93h37m0s.","error_id":"internal"}', 'Antigravity quota resets in 3 days and 21 hours.'],
     ['AGY_ERROR: {"short_error":"RESOURCE_EXHAUSTED (code 429): Individual quota reached. Resets in 1m5s.","error_id":"internal"}', 'Antigravity quota resets in 1m 5s.'],
+    ['Antigravity quota resets in 70h 19m 9s.', 'Antigravity quota resets in 2 days and 22 hours.'],
+    ['Individual quota reached. Resets in 24h0s.', 'Antigravity quota resets in 1 day.'],
+    ['Individual quota reached. Resets in 25h5m.', 'Antigravity quota resets in 1 day and 1 hour.'],
+    ['Antigravity quota resets in 23h 59m 9s.', 'Antigravity quota resets in 23h 59m 9s.'],
+    ['Try again in 70h 19m 9s.', 'Try again in 70h 19m 9s.'],
     ['Analysis failed: error: Try again after 14:00 UTC. AGY_ERROR: {"error_id":"internal"', 'Try again after 14:00 UTC.'],
     ['AGY_ERROR: {"error_id":"internal"}', 'Antigravity rate limit reached.'],
     ['AGY_ERROR: {"short_error":"HTTP 429. Try again after 14:00 UTC.","error_id":"internal"}', 'HTTP 429. Try again after 14:00 UTC.'],
@@ -226,20 +287,20 @@ describe('AgentCard', () => {
     const writeText = vi.fn().mockResolvedValue(undefined);
     vi.stubGlobal('navigator', { clipboard: { writeText } });
     const callbacks = renderCard();
-    const chip = screen.getByRole('button', { name: 'Copy opus55' });
-    expect(chip).toHaveTextContent('opus55');
-    expect(chip).toHaveAttribute('title', expect.stringContaining('Claude Opus 5.5'));
-    expect(screen.queryByText('claude-opus-5-5')).not.toBeInTheDocument();
+    const chip = screen.getByRole('button', { name: 'Copy opus56' });
+    expect(chip).toHaveTextContent('opus56');
+    expect(chip).toHaveAttribute('title', expect.stringContaining('Claude Opus 5.6'));
+    expect(screen.queryByText('claude-opus-5-6')).not.toBeInTheDocument();
     expect(screen.queryByText('ID / Alias')).not.toBeInTheDocument();
     expect(screen.queryByText('Context')).not.toBeInTheDocument();
     expect(screen.getByText('Default')).toBeInTheDocument();
 
     fireEvent.click(chip);
     await waitFor(() => expect(chip).toHaveTextContent('Copied'));
-    expect(writeText).toHaveBeenCalledWith('opus55');
+    expect(writeText).toHaveBeenCalledWith('opus56');
     expect(callbacks.onSelectModel).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByRole('button', { name: 'Select Claude Opus 5.5 from claude in Playground' }));
-    expect(callbacks.onSelectModel).toHaveBeenCalledWith(agent.id, 'claude-opus-5-5');
+    fireEvent.click(screen.getByRole('button', { name: 'Select Claude Opus 5.6 from claude in Playground' }));
+    expect(callbacks.onSelectModel).toHaveBeenCalledWith(agent.id, 'claude-opus-5-6');
   });
 
   it('humanizes a custom model without exposing its ID as a copy alias', () => {
@@ -254,7 +315,7 @@ describe('AgentCard', () => {
     expect(screen.getByText('(2 models)')).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Show 1 legacy model' }));
     fireEvent.click(screen.getByRole('button', { name: 'Collapse claude models' }));
-    expect(screen.queryByRole('button', { name: 'Copy opus55' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Copy opus56' })).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Expand claude models' })).toHaveAttribute('aria-expanded', 'false');
     fireEvent.click(screen.getByRole('button', { name: 'Expand claude models' }));
     expect(screen.getByRole('button', { name: 'Copy opus46' })).toBeVisible();
@@ -263,12 +324,12 @@ describe('AgentCard', () => {
   it.each(['vibe', 'antigravity', 'opencode'] as const)('starts %s collapsed without disabling its toggle', type => {
     const callbacks = renderCard({ agent: { ...agent, type, alias: type } });
     expect(screen.getByRole('button', { name: `Expand ${type} models` })).toHaveAttribute('aria-expanded', 'false');
-    expect(screen.queryByRole('button', { name: 'Copy opus55' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Copy opus56' })).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole('checkbox', { name: `Enable ${type}` }));
     expect(callbacks.onToggle).toHaveBeenCalledOnce();
     expect(screen.getByRole('button', { name: `Expand ${type} models` })).toHaveAttribute('aria-expanded', 'false');
     fireEvent.click(screen.getByRole('button', { name: `Expand ${type} models` }));
-    expect(screen.getByRole('button', { name: 'Copy opus55' })).toBeVisible();
+    expect(screen.getByRole('button', { name: 'Copy opus56' })).toBeVisible();
   });
 
   it('keeps administrative actions in an overflow menu with keyboard navigation and dismissal', () => {

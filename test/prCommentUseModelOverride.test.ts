@@ -85,7 +85,9 @@ const fakeQueue = {
     getJob: async (id: string) => queued.get(id),
     getJobs: async () => [],
 };
+const queueRedis = FakeRedis();
 await mock.module('../packages/core/src/queue/taskQueue.js', { namedExports: {
+    getIssueQueueRedis: async () => queueRedis,
     GITHUB_ISSUE_QUEUE_NAME: 'test-issues', COMMENT_BATCH_DELAY_MS: 3000, INDEXING_QUEUE_NAME: 'test-indexing',
     getIssueQueue: async () => fakeQueue, getIndexingQueue: async () => fakeQueue,
     issueQueue: fakeQueue, indexingQueue: fakeQueue,
@@ -188,12 +190,19 @@ let reviewLaunches: Array<{ agent: string; model: string }> = [];
  * label resolution (`llm-claude-opus55` → claude-opus-5-5, and so on) and the
  * choice of agent are production code.
  */
+/** A publishable review: the validator rejects output missing any mandatory section. */
+const VALID_REVIEW = [
+    '## Overall Evaluation', 'No blockers found.',
+    '## Actionable Findings', 'No actionable findings.',
+    '## Suggestions and Follow-ups', 'No suggestions.',
+    '## Score', 'Score: 9/10',
+].join('\n');
 function configuredAgent(alias: string, type: string, model: string) {
     return {
         config: { alias, type, enabled: true, defaultModel: model, supportedModels: [model] },
         analyze: async (_prompt: string, options: { model: string }) => {
             reviewLaunches.push({ agent: alias, model: options.model });
-            return { response: '## Overall Evaluation\nNo blockers found.', modelUsed: options.model, executionTimeMs: 1, success: true };
+            return { response: VALID_REVIEW, modelUsed: options.model, executionTimeMs: 1, success: true };
         },
         executeTask: async (options: { model: string; prompt: string }) => {
             launches.push({ agent: alias, model: options.model, prompt: options.prompt });
@@ -204,7 +213,7 @@ function configuredAgent(alias: string, type: string, model: string) {
         },
     };
 }
-const sonnet = 'claude-sonnet-5-5';
+const sonnet = 'claude-sonnet-5-6';
 const claude = configuredAgent('claude', 'claude', 'claude-opus-5-5');
 claude.config.supportedModels.push(sonnet);
 const agents = [

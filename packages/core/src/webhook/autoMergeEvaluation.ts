@@ -4,7 +4,8 @@
  * decide. A deferred candidate may get no further event, so the sweep keeps its
  * retry entry unless the evaluation resolved it.
  */
-import { inheritsCleanBranchReview } from './cleanBranchReview.js';
+import type { PrOriginLookup } from '../intake/prOriginRegistry.js';
+import { matchCleanBranchReview } from './cleanBranchReview.js';
 import { getAuthenticatedOctokit } from '../auth/githubAuth.js';
 import type logger from '../utils/logger.js';
 import { isEpicBranch } from '../services/taskExecutionService.js';
@@ -12,7 +13,7 @@ import { readEpicPlanCompletion, type EpicPlanCompletion } from '../services/epi
 import type { AutoMergeDecision } from '../workflow/autoMergePolicy.js';
 import { db } from '../db/connection.js';
 import { loadPullRequestScoreHistory } from '../services/reviewScoreStore.js';
-import { getUltrafixStateRedis, readLinkedIssueAutoMergeLabel, type PRAutoMergeInfo } from './checkRunHelpers.js';
+import { getPRAutoMergeInfo, getUltrafixStateRedis, readLinkedIssueAutoMergeLabel, type PRAutoMergeInfo } from './checkRunHelpers.js';
 import { headReviewVerdict, type HeadReview, type ReviewScoreFact } from './pullRequestReadinessGates.js';
 
 /**
@@ -34,6 +35,40 @@ export type AutoMergeEvaluationOutcome = 'resolved' | 'inconclusive';
  * or Ultrafix is still working on the PR.
  */
 export type AutoMergeEligibility = 'eligible' | 'ineligible' | 'transient';
+
+export interface PolledAutoMergeLabel {
+    origin?: PrOriginLookup;
+    /** Current monitoring/cooldown state, not the snapshot at listing time. */
+    mayProceed: () => boolean;
+}
+
+/** The polling list is only a discovery hint: recheck its label, native request and ownership on the live PR. */
+export function acceptsPolledCandidate(pr: PRAutoMergeInfo, number: number, poll?: PolledAutoMergeLabel): boolean {
+    return !poll || (poll.mayProceed() && pr.hasLabel && !pr.hasUltrafixLabel && !pr.autoMergeArmed && poll.origin?.(pr.originRepository, number) !== 'foreign');
+}
+
+/** A polling evaluation cannot take over a native request or use policy from a different base. */
+export function acceptsPolledPolicySnapshot(prInfo: PRAutoMergeInfo, snapshot: { baseRef: string; autoMergeArmed: boolean }): boolean {
+    return !snapshot.autoMergeArmed && !!snapshot.baseRef && snapshot.baseRef === prInfo.baseBranch;
+}
+
+/** The shared policy gate reads files from GitHub and may return an earlier PR snapshot.
+ * Check poll-specific admission again immediately before sending a mutation. */
+export async function confirmPolledCandidate(ctx: {
+    owner: string; repoName: string; prNumber: number; headSha: string; prInfo: PRAutoMergeInfo; polledLabel?: PolledAutoMergeLabel;
+}, action: 'merge' | 'update-branch' | 'handle-conflict'): Promise<boolean> {
+    const { owner, repoName, prNumber, headSha, prInfo, polledLabel } = ctx;
+    if (!polledLabel) return true;
+    if (!polledLabel.mayProceed()) return false;
+    const current = await getPRAutoMergeInfo(owner, repoName, prNumber);
+    return !current.unavailable && current.state === 'open' && !current.isDraft
+        && current.headSha === headSha && current.baseBranch === prInfo.baseBranch
+        // A 422 conflict is a reason to run the resolver's own mergeability check, never to merge or update.
+        && (action === 'handle-conflict' || (current.mergeable === true && current.mergeableState === prInfo.mergeableState))
+        && !current.hasActiveUltrafixLoop && !current.ultrafixStateUnavailable
+        && current.ultrafixCompletionStatus === prInfo.ultrafixCompletionStatus
+        && acceptsPolledCandidate(current, prNumber, polledLabel);
+}
 
 export interface AutoMergeEligibilityContext {
     owner: string;
@@ -61,9 +96,12 @@ export interface AutoMergeEligibilityContext {
 export async function readHeadReviewFromScores(repository: string, prNumber: number, headSha: string, baseSha?: string): Promise<HeadReview | null> {
     const scores = await loadPullRequestScoreHistory(db, repository, prNumber) as unknown as ReviewScoreFact[];
     const previous = scores.at(-1)?.head_sha;
-    if (baseSha && previous && !scores.some(row => row.head_sha === headSha)
-        && await inheritsCleanBranchReview(getAuthenticatedOctokit, getUltrafixStateRedis(), repository, prNumber, previous, headSha, baseSha)) {
-        headSha = previous;
+    if (baseSha && previous && !scores.some(row => row.head_sha === headSha)) {
+        const match = await matchCleanBranchReview(getAuthenticatedOctokit, getUltrafixStateRedis(), {
+            repository, prNumber, reviewed: previous, head: headSha, base: baseSha,
+        });
+        if (match === 'unavailable') throw new Error('Clean branch review provenance is unavailable');
+        if (match === 'inherited') headSha = previous;
     }
     if (!scores.some(row => row.head_sha === headSha)) return null;
     // Loaded on demand: the settings module pulls in the queue, which most callers never need here.
@@ -141,7 +179,8 @@ export async function evaluateAutoMergeEligibilityWithReason(ctx: AutoMergeEligi
         if (!prInfo.headSha) return 'unavailable' as const;
         try {
             if (ctx.readHeadReview) return await ctx.readHeadReview(`${owner}/${repoName}`, prNumber, prInfo.headSha);
-            return await readHeadReviewFromScores(`${owner}/${repoName}`, prNumber, prInfo.headSha, prInfo.baseSha);
+            return await readHeadReviewFromScores(`${owner}/${repoName}`, prNumber, prInfo.headSha,
+                prInfo.ultrafixCompletionStatus === 'failed' ? undefined : prInfo.baseSha);
         } catch (error) {
             log.warn({ owner, repoName, prNumber, error: (error as Error).message }, 'Review scores of the PR head are unavailable');
             return 'unavailable' as const;

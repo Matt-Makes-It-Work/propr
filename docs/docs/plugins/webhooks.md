@@ -18,39 +18,62 @@ interface: a manifest, one [handler](../features/plugins.md#handlers) and
 
 1. Open **Plugins**, choose **Outbound webhooks** and install it. It asks for one
    permission, `events.read`.
-2. In **Settings**, enter **Target 1 URL**, for example
-   `https://hooks.example.com/propr`. Targets 2 and 3 are optional.
-3. For each target, choose its **events** (all of them by default) and,
-   optionally, its **repositories** (`owner/repo`; empty means every repository
-   the plugin is enabled for).
-4. Under **Connections**, set **Target 1 signing secret**, and one for each
-   other target you use. Use a random value of at least 32 characters, for
-   example `openssl rand -hex 32`, and configure the same value on the
-   receiving endpoint. A target without a secret receives nothing. Target 1's
-   secret is required to enable the plugin.
-5. Optionally limit the plugin to some repositories, then **Enable** it.
+2. Under **Configure → Webhook endpoints**, select **Add endpoint** and enter
+   its public HTTPS URL, for example `https://hooks.example.com/propr`.
+3. Give this endpoint a signing secret of at least 32 characters and
+   configure the same value on the receiver. ProPR never shows the saved secret.
+4. Choose the endpoint's **Events** and, optionally, **Repositories**. An
+   empty repository list uses the plugin's repository scope. Instance-level
+   runner events do not use the endpoint's repository filter.
+5. Save the endpoint. Add others separately, up to your instance’s admission limit, then **Enable** the
+   plugin. At least one endpoint with a signing secret must be configured.
 
-Deliveries start with the next event. Earlier events are not replayed. Each
-delivery appears in the plugin's **Activity** list with its status, attempts and
-error.
+Edit an endpoint to change its filters, fix its URL or replace its secret.
+A blank replacement field leaves the saved secret unchanged. Queued work
+checks the endpoint's current event and repository filters just before sending.
+Removing an endpoint deletes its signing secret. Re-adding it creates a new
+identity and does not receive past events or retries. Existing numbered targets
+appear as configured endpoints with their original secrets and delivery
+identities intact.
+
+If you update services separately, finish updating the dispatcher before
+creating new endpoints; older dispatchers only know the original slots. Before
+rolling back to a build that predates named destinations, preserve the current
+database and use the deployment's supported snapshot rollback. A manual schema
+rollback refuses to drop saved destinations.
+
+Deliveries start with the next event after enabling the plugin or adding an
+endpoint. Earlier events are not replayed. Each delivery appears in
+**Activity** with its status, attempts and error.
 
 ### Allowed endpoints
 
-Target URLs are entered by an administrator, so the plugin's
-[outbound hosts](../features/plugins.md#outbound-http-and-secrets) are derived
-from them: its manifest declares
-`"outboundHostsFromSettings": ["target1Url", "target2Url", "target3Url"]` and
-`ctx.http` reaches only the hosts of the URLs saved there.
+- **When saving**, an endpoint URL must be `https://`, on the default port,
+  with a host name (not an IP address), no user name, password or `#fragment`,
+  and no local name. New and changed hosts must resolve to public addresses.
+  Store the signing secret separately rather than putting it in the URL.
+- **On every request**, ProPR checks the saved host and its current public
+  addresses. The checked address is the one dialled, and redirects are not
+  followed. A new endpoint's signing connection is limited to that exact URL.
 
-- **When saving**, a target URL must be `https://`, on the default port, with a
-  host name (not an IP address), without a user name, password or `#fragment`,
-  and not a local name (`localhost`, `*.local`, `*.internal` and similar). The
-  host must also resolve to public addresses only. Plain HTTP, private,
-  loopback, link-local and reserved addresses are refused with a message on the
-  field.
-- **On every request**, the host must be one derived from the saved settings and
-  must still resolve to public addresses only. The checked address is the one
-  dialled, and redirects are not followed.
+### Try a single signed delivery
+
+<div className="propr-flow propr-flow--compact" role="img" aria-label="A disposable GitHub pull request opens, ProPR signs an HTTPS delivery, and the receiver verifies its signature before returning 204.">
+  <div className="propr-flow__row">
+    <div className="propr-flow__node"><span className="propr-flow__title">GitHub</span><span className="propr-flow__detail">Open a draft pull request</span></div>
+    <div className="propr-flow__arrow" aria-hidden="true">→</div>
+    <div className="propr-flow__node"><span className="propr-flow__title">ProPR</span><span className="propr-flow__detail">Filter and sign one event</span></div>
+    <div className="propr-flow__arrow" aria-hidden="true">→</div>
+    <div className="propr-flow__node"><span className="propr-flow__title">HTTPS receiver</span><span className="propr-flow__detail">Verify HMAC · return 204</span></div>
+  </div>
+</div>
+
+1. Use a disposable monitored repository with automatic agent work and PR follow-ups disabled. On a receiver you control, implement the [signature check](#verifying-a-delivery) and return `204` only after it succeeds. Keep the receiver's signing secret out of URLs and request logs.
+2. In **Plugins → Outbound webhooks → Configure**, add one endpoint. Set **Events** to only `pull_request.opened` and **Repositories** to the disposable repository. Save the secret, then enable the plugin.
+3. Open one harmless draft PR without a ProPR trigger label. In the receiver, check the event type, signature verification, repository and PR number; in **Activity**, look for a successful delivery. Close the PR without merging and verify that no `pull_request.closed` delivery arrives, because that event is not selected.
+4. Disable the test plugin or remove the test endpoint; remove its receiver and secret when finished. Do not retain request payloads from other repositories.
+
+**Verified pilot:** one draft PR produced one signed HTTPS delivery, the receiver verified it, and returned `204`. Closing that PR produced no delivery with the opening-only filter. This checks the opening event and the closing-event exclusion, not every event type or retry condition; receivers should still deduplicate by `X-ProPR-Delivery`.
 
 ## Events
 
@@ -65,10 +88,21 @@ from them: its manifest declares
 | `task.completed`, `task.failed`, `task.cancelled` | A task finished |
 | `epic_queue.blocked` | An epic queue's head issue is blocked |
 | `epic_queue.completed` | An epic queue finished |
+| `runner.connected`, `runner.disconnected` | An enrolled runner's session opened or ended |
+| `runner.at_limit` | A runner had no free slot, with launches waiting on it, for the alert window (5 minutes unless `PROPR_RUNNER_AT_LIMIT_ALERT_SECONDS` sets another); once per episode |
+| `runner.provision_failed` | A provider plugin could not provision a machine for a provider-backed runner |
 
 Each event is sent once to each target whose events include it and whose
 repository filter, if any, includes the event's repository (compared without
 letter case).
+
+Runner events concern the whole ProPR instance, not a repository: their
+`repository.fullName` is the reserved name `_instance/runners` (never a GitHub
+repository, so `repository.url` is `null`), and a target's repository filter
+does not hold them back. They are sent even when the plugin is limited to some
+repositories. A new installation selects every event but `runner.connected`;
+an installation made before runner events existed keeps its saved selection,
+so select the runner events in each target's **events** to receive them.
 
 ## The request
 
@@ -81,7 +115,7 @@ X-ProPR-Event: pull_request.merged
 X-ProPR-Delivery: evt-4211-deliver.target-1
 X-ProPR-Timestamp: 1763294400
 X-ProPR-Envelope-Version: 1
-X-ProPR-Signature: sha256=0cd0e98a705d1a6619a32f0aac9963a02f059fe3d1b09630b3587b82036003dc
+X-ProPR-Signature: sha256=3c8c4e5489a7f14fc545bd88a026b9ecd7cef55c1d4860621adc0796cf60dc3d
 ```
 
 | Header | Value |
@@ -113,7 +147,8 @@ field gets a new version (and a new `X-ProPR-Envelope-Version`).
   "task": null,
   "review": null,
   "ultrafix": null,
-  "epicQueue": null
+  "epicQueue": null,
+  "runner": null
 }
 ```
 
@@ -124,13 +159,14 @@ field gets a new version (and a new `X-ProPR-Envelope-Version`).
 | `event` | string | The event name. |
 | `occurredAt` | string | When the event happened (ISO 8601, UTC). |
 | `sequence` | number | The event's position in ProPR's event journal. It only grows, so it orders the events of one ProPR instance. |
-| `repository` | object | `fullName` (`owner/repo`) and `url` (the GitHub repository page). |
+| `repository` | object | `fullName` (`owner/repo`) and `url` (the GitHub repository page). On runner events, `fullName` is `_instance/runners` and `url` is `null`. |
 | `pullRequest` | object or null | The pull request, when the event concerns one (below). |
 | `issue` | object or null | The issue, when the event concerns one: `number` and `url`. |
 | `task` | object or null | On `task.*` events (below). |
 | `review` | object or null | On `pull_request.review_scored` (below). |
 | `ultrafix` | object or null | On `pull_request.ultrafix_ended` (below). |
 | `epicQueue` | object or null | On `epic_queue.*` events (below). |
+| `runner` | object or null | On `runner.*` events (below). |
 
 **`pullRequest`**: `number`, `url`, `headSha` (the head commit, when the event
 names one, otherwise `null`) and, on `pull_request.*` events, `state`: `open`
@@ -155,6 +191,15 @@ finished it also has `terminalReason` (a code such as `timed_out`),
 `completed`), `headIssue` (the blocked issue, on `blocked`), `fromIssue` and
 `cursor` (on `completed`).
 
+**`runner`**: `id` (the runner id) and `state` (`connected`, `disconnected`,
+`at_limit` or `provision_failed`). On `connected` and `disconnected` it also
+has `name` (the enrolled runner's display name), `kind` and `usedBy` (the
+aliases of the enabled agents that use the runner). On `at_limit`: `kind`,
+`usedBy`, `limit`, `running`, `waiting`, `since` (when the runner was first
+seen full, ISO 8601) and `sustainedSeconds`. On `provision_failed`: `plugin`
+and `provider` (the provider plugin and its provider), `provisioningId`,
+`attempt`, `retrying` (`false` once the machine was given up) and `error`.
+
 A value that is unknown or does not apply is `null`.
 
 ### What is never sent
@@ -164,6 +209,12 @@ contains identifiers, links, states and scores only. It never contains code,
 diffs, logs, prompt text, comments, tool output, pull request or issue text,
 free-text reasons, settings or credentials. Text fields carry short codes only
 (no spaces). A value that is not a code, such as a sentence, is sent as `null`.
+The exceptions are a runner's display `name` (plain text of letters, digits,
+spaces and simple punctuation) and a failed provision's `error`: the provider
+plugin's message reduced to one line of at most 200 characters, with URLs cut
+to their scheme and host and anything that looks like a credential (bearer
+tokens, `key=value` secrets, known token prefixes, long opaque strings)
+replaced with `[redacted]`.
 
 ## Verifying a delivery
 
@@ -212,8 +263,8 @@ that check when you test with it.)
 ```text test-vector
 Secret: whsec_test_0123456789abcdef0123456789abcdef
 X-ProPR-Timestamp: 1763294400
-Body: {"version":1,"id":"evt-4211-deliver.target-1","event":"pull_request.merged","occurredAt":"2025-11-16T12:00:00.000Z","sequence":4211,"repository":{"fullName":"acme/api","url":"https://github.com/acme/api"},"pullRequest":{"number":12,"url":"https://github.com/acme/api/pull/12","headSha":null,"state":"merged"},"issue":null,"task":null,"review":null,"ultrafix":null,"epicQueue":null}
-X-ProPR-Signature: sha256=0cd0e98a705d1a6619a32f0aac9963a02f059fe3d1b09630b3587b82036003dc
+Body: {"version":1,"id":"evt-4211-deliver.target-1","event":"pull_request.merged","occurredAt":"2025-11-16T12:00:00.000Z","sequence":4211,"repository":{"fullName":"acme/api","url":"https://github.com/acme/api"},"pullRequest":{"number":12,"url":"https://github.com/acme/api/pull/12","headSha":null,"state":"merged"},"issue":null,"task":null,"review":null,"ultrafix":null,"epicQueue":null,"runner":null}
+X-ProPR-Signature: sha256=3c8c4e5489a7f14fc545bd88a026b9ecd7cef55c1d4860621adc0796cf60dc3d
 ```
 
 ProPR computes the signature itself, through `ctx.http` with the target's
@@ -229,10 +280,10 @@ has 10 seconds).
 | --- | --- |
 | `2xx` | Delivered. |
 | `429`, `408`, `425` or `5xx`, or the request fails or times out | Retried. With a `Retry-After` header (seconds or an HTTP date), the next attempt waits that long (at least 1 second, at most 6 hours). Without one, it waits 1 minute, 5 minutes, 30 minutes and 2 hours. After the fifth attempt the delivery is marked failed. |
-| Any other status (`3xx`, `4xx`), or the target is refused (its host is no longer allowed, or the signing secret is not set) | Marked failed at once, with a message such as `Target 1 (hooks.example.com) refused the delivery with HTTP 410; it is not retried`. |
+| Any other status (`3xx`, `4xx`), or the target is refused (its host is no longer allowed, or the signing secret is not set) | Marked failed at once, with a message such as `Endpoint (hooks.example.com) refused the delivery with HTTP 410; it is not retried`. |
 
 When an event goes to several targets and only some fail, a retry sends it only
-to the targets that do not have it yet, with the same delivery id. If one
+to eligible endpoints that do not have it yet, with the same delivery id. If one
 target refused the delivery for good, the delivery is marked failed with that
 target's message once the others have it; automatic retries do not ask that
 target again. **Retry** in Activity (after you fix the target) sends it again
@@ -244,6 +295,6 @@ long as Activity offers **Retry**.
 
 ## Limits
 
-- Three targets.
+- Eight endpoints by default. In **Settings → Integrations & MCP → Plugin destination limits**, set the outbound limit (1–16). Lowering it only prevents new additions; existing endpoints remain editable and keep receiving their selected events. At most eight sends start concurrently per delivery.
 - Each request body is at most 256 KiB. Envelopes are far smaller.
 - The event's repository must be inside the plugin's repository limit.

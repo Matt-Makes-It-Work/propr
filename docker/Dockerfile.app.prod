@@ -5,7 +5,9 @@
 # Build from the monorepo root:
 #   docker build -f docker/Dockerfile.app.prod -t propr/app .
 
-ARG UV_VERSION=0.8.17
+# An explicit version (or full UV_IMAGE reference) overrides the pinned default.
+ARG UV_VERSION
+ARG UV_IMAGE=${UV_VERSION:+ghcr.io/astral-sh/uv:${UV_VERSION}}
 
 # --- Stage 0: Web UI bundle ---------------------------------------------------
 # The all-in-one entry (node dist/src/allInOne.js, the launcher's `minimal`
@@ -14,7 +16,7 @@ ARG UV_VERSION=0.8.17
 # using the propr/ui image. Mirrors propr-ui/Dockerfile's build stage, without
 # a VITE_API_BASE_URL: the served bundle always calls its own origin and the
 # API generates /config.js at runtime.
-FROM node:24-slim AS ui-builder
+FROM node:24-slim@sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202 AS ui-builder
 
 WORKDIR /app
 
@@ -40,10 +42,11 @@ RUN npm run build --workspace=packages/shared \
     && npm run build --workspace=propr-ui
 
 
-FROM ghcr.io/astral-sh/uv:${UV_VERSION} AS uv-bin
+FROM ghcr.io/astral-sh/uv:0.8.17@sha256:e4644cb5bd56fdc2c5ea3ee0525d9d21eed1603bccd6a21f887a938be7e85be1 AS uv-pinned
+FROM ${UV_IMAGE:-uv-pinned} AS uv-bin
 
 # --- Stage 1: builder ---------------------------------------------------------
-FROM node:24-alpine AS builder
+FROM node:24-alpine@sha256:deb5d6677935319519001805859a80efb24b45a7e9e291f574809f3b938eba6f AS builder
 
 WORKDIR /build
 
@@ -131,7 +134,7 @@ RUN mkdir -p /runtime-plugins \
 
 
 # --- Stage 2: runtime ---------------------------------------------------------
-FROM node:24-alpine AS runtime
+FROM node:24-alpine@sha256:deb5d6677935319519001805859a80efb24b45a7e9e291f574809f3b938eba6f AS runtime
 COPY --from=uv-bin /uv /usr/local/bin/uv
 
 WORKDIR /usr/src/app
@@ -200,9 +203,43 @@ COPY --from=builder /build/docs/mcp.md /build/docs/mcp-coverage.md /build/docs/m
 # Every local COPY source of Dockerfile.agent must be listed here; see
 # scripts/smoke-check-app-agent-build-context.sh, which checks the built image.
 COPY Dockerfile.agent ./Dockerfile.agent
+COPY packages/cli/src/commands/runnerCommands.ts ./packages/cli/src/commands/runnerCommands.ts
+COPY packages/cli/src/commands/runnerDialOutCommands.ts ./packages/cli/src/commands/runnerDialOutCommands.ts
+COPY packages/cli/src/runner/attach.ts ./packages/cli/src/runner/attach.ts
+COPY packages/cli/src/runner/backend.ts ./packages/cli/src/runner/backend.ts
+COPY packages/cli/src/runner/dialOut.ts ./packages/cli/src/runner/dialOut.ts
+COPY packages/cli/src/runner/dockerBackend.ts ./packages/cli/src/runner/dockerBackend.ts
+COPY packages/cli/src/runner/egress.ts ./packages/cli/src/runner/egress.ts
+COPY packages/cli/src/runner/forwardSidecar.ts ./packages/cli/src/runner/forwardSidecar.ts
+COPY packages/cli/src/runner/joinConfig.ts ./packages/cli/src/runner/joinConfig.ts
+COPY packages/cli/src/runner/processBackend.ts ./packages/cli/src/runner/processBackend.ts
+COPY packages/cli/src/runner/runner.ts ./packages/cli/src/runner/runner.ts
+COPY packages/cli/src/runner/runtimeImages.ts ./packages/cli/src/runner/runtimeImages.ts
+COPY packages/cli/src/runner/serviceInstall.ts ./packages/cli/src/runner/serviceInstall.ts
+COPY packages/cli/src/runner/spool.ts ./packages/cli/src/runner/spool.ts
+COPY packages/cli/src/runner/stdioChannel.ts ./packages/cli/src/runner/stdioChannel.ts
+COPY packages/cli/src/runner/transientSpool.ts ./packages/cli/src/runner/transientSpool.ts
+COPY packages/cli/src/utils/positiveInteger.ts ./packages/cli/src/utils/positiveInteger.ts
+COPY packages/shared/src/agentRunDocker.ts ./packages/shared/src/agentRunDocker.ts
+COPY packages/shared/src/agentRunners.ts ./packages/shared/src/agentRunners.ts
+COPY packages/shared/src/claudeCodeConnectors.ts ./packages/shared/src/claudeCodeConnectors.ts
+COPY packages/shared/src/computeUsageParsers.ts ./packages/shared/src/computeUsageParsers.ts
+COPY packages/shared/src/egressAllowlist.ts ./packages/shared/src/egressAllowlist.ts
+COPY packages/shared/src/egressBridge.ts ./packages/shared/src/egressBridge.ts
+COPY packages/shared/src/egressConnect.ts ./packages/shared/src/egressConnect.ts
+COPY packages/shared/src/egressProxy.ts ./packages/shared/src/egressProxy.ts
+COPY packages/shared/src/egressStats.ts ./packages/shared/src/egressStats.ts
+COPY packages/shared/src/pluginRunnerProviders.ts ./packages/shared/src/pluginRunnerProviders.ts
+COPY packages/shared/src/remoteRunners.ts ./packages/shared/src/remoteRunners.ts
+COPY packages/shared/src/runnerEgress.ts ./packages/shared/src/runnerEgress.ts
+COPY packages/shared/src/runnerExports.ts ./packages/shared/src/runnerExports.ts
+COPY packages/shared/src/runnerProtocol.ts ./packages/shared/src/runnerProtocol.ts
+COPY packages/shared/src/runnerTransport.ts ./packages/shared/src/runnerTransport.ts
+COPY packages/shared/src/tarArchive.ts ./packages/shared/src/tarArchive.ts
+COPY packages/cli/src/agentRunner.ts ./packages/cli/src/agentRunner.ts
 COPY scripts/agent-entrypoint.sh ./scripts/agent-entrypoint.sh
 COPY scripts/agent-tank-runtime.mjs ./scripts/agent-tank-runtime.mjs
-COPY patches/agent-tank-0.10.0.patch ./patches/agent-tank-0.10.0.patch
+COPY patches/agent-tank-0.11.0.patch ./patches/agent-tank-0.11.0.patch
 COPY scripts/claude-entrypoint.sh ./scripts/claude-entrypoint.sh
 COPY scripts/codex-entrypoint.sh ./scripts/codex-entrypoint.sh
 COPY scripts/antigravity-entrypoint.sh ./scripts/antigravity-entrypoint.sh
@@ -211,6 +248,7 @@ COPY scripts/opencode-credentials.py ./scripts/opencode-credentials.py
 COPY scripts/privileged-post-task.sh ./scripts/privileged-post-task.sh
 COPY scripts/task-file-transfer.py ./scripts/task-file-transfer.py
 COPY scripts/oauth_refresh_policy.py ./scripts/oauth_refresh_policy.py
+COPY scripts/propr-pnpm-seed-consumer.cjs ./scripts/propr-pnpm-seed-consumer.cjs
 COPY scripts/opencode-run.sh ./scripts/opencode-run.sh
 COPY scripts/vibe-entrypoint.sh ./scripts/vibe-entrypoint.sh
 COPY scripts/vibe-prompt-file-runner.py ./scripts/vibe-prompt-file-runner.py

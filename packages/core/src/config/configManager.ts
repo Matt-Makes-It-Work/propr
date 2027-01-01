@@ -11,7 +11,7 @@ import { createManagedPreviewStorageClient } from '../services/previewStorage/ru
 import { loadGitHubAttachmentCapacity } from '../services/visualPreviewCapacityService.js';
 import logger from '../utils/logger.js';
 import { invalidateSettingsCache } from '../services/relevance/keywordExtractor.js';
-import { getConfig, getConfigStrict, saveConfig, type ConfigReadOptions } from './configStore.js';
+import { getConfig, getConfigStrict, getConfigWithClient, saveConfig, type ConfigReadOptions } from './configStore.js';
 import { loadInstanceAutoResolveMergeConflicts } from './mergeConflictSettings.js';
 import type { Knex } from 'knex';
 export {
@@ -210,8 +210,12 @@ export async function loadMonitoredReposStrict(): Promise<RepoToMonitor[]> {
  * Loads all monitored repos including disabled ones.
  * Returns the raw repo objects with enabled flags.
  */
-export async function loadMonitoredReposRaw(options?: ConfigReadOptions): Promise<RepoToMonitor[]> {
-    const rawRepos = await getConfig<RepoToMonitor[]>('repos_to_monitor', [], options);
+export async function loadMonitoredReposRaw(options?: ConfigReadOptions, client?: Knex | Knex.Transaction): Promise<RepoToMonitor[]> {
+    // Transactional callers must read the same persisted snapshot they will
+    // mutate, not a separate connection or the process-local read cache.
+    const rawRepos = client
+        ? await getConfigWithClient<RepoToMonitor[]>('repos_to_monitor', [], client, true)
+        : await getConfig<RepoToMonitor[]>('repos_to_monitor', [], options);
     logger.debug({ total_repos: rawRepos.length }, 'Successfully loaded all monitored repositories');
     return rawRepos;
 }
@@ -273,7 +277,7 @@ export async function loadRepositoryGitHubPrTemplateFallback(repository: string)
 
 async function loadManagedPreviewStorageStatus(): Promise<ManagedPreviewStorageStatus> {
     const queue = await getIssueQueue();
-    const client = createManagedPreviewStorageClient(async () => (await queue.client).get(ROUTING_STATUS_REDIS_KEY));
+    const client = createManagedPreviewStorageClient(async () => (await queue.getBackend().client).get(ROUTING_STATUS_REDIS_KEY));
     return client.getStatus();
 }
 
@@ -327,8 +331,8 @@ export function handleSettingsSaveSideEffects(): void {
     invalidateSettingsCache();
 }
 
-export async function loadPrLabel(): Promise<string> {
-    const label = await getConfig<string>('pr_label', 'propr');
+export async function loadPrLabel(options?: ConfigReadOptions): Promise<string> {
+    const label = await getConfig<string>('pr_label', 'propr', options);
     logger.debug({ pr_label: label }, 'Successfully loaded PR label');
     return label;
 }
@@ -339,8 +343,8 @@ export async function savePrLabel(prLabel: string): Promise<boolean> {
     return true;
 }
 
-export async function loadAiPrimaryTag(): Promise<string> {
-    const tag = await getConfig<string>('ai_primary_tag', 'AI');
+export async function loadAiPrimaryTag(options?: ConfigReadOptions): Promise<string> {
+    const tag = await getConfig<string>('ai_primary_tag', 'AI', options);
     logger.debug({ ai_primary_tag: tag }, 'Successfully loaded AI primary tag');
     return tag;
 }
@@ -351,9 +355,9 @@ export async function saveAiPrimaryTag(aiPrimaryTag: string): Promise<boolean> {
     return true;
 }
 
-export async function loadPrimaryProcessingLabels(): Promise<string[]> {
-    const configuredLabels = await getConfig<string[] | null>('primary_processing_labels', null);
-    const labels = configuredLabels ?? [await loadAiPrimaryTag()];
+export async function loadPrimaryProcessingLabels(options?: ConfigReadOptions): Promise<string[]> {
+    const configuredLabels = await getConfig<string[] | null>('primary_processing_labels', null, options);
+    const labels = configuredLabels ?? [await loadAiPrimaryTag(options)];
     logger.debug({ primary_processing_labels: labels }, 'Successfully loaded primary processing labels');
     return labels;
 }
@@ -370,11 +374,11 @@ export async function savePrimaryProcessingLabels(primaryLabels: string[] | stri
  * Combines the primary processing labels, the PR label, and the AI primary tag
  * into a deduplicated list of non-empty strings.
  */
-export async function loadValidTriggerLabels(): Promise<string[]> {
+export async function loadValidTriggerLabels(options?: ConfigReadOptions): Promise<string[]> {
     const [primaryLabels, prLabel, aiPrimaryTag] = await Promise.all([
-        loadPrimaryProcessingLabels(),
-        loadPrLabel(),
-        loadAiPrimaryTag(),
+        loadPrimaryProcessingLabels(options),
+        loadPrLabel(options),
+        loadAiPrimaryTag(options),
     ]);
 
     const candidates = [...(Array.isArray(primaryLabels) ? primaryLabels : []), prLabel, aiPrimaryTag];
@@ -392,7 +396,7 @@ export async function loadValidTriggerLabels(): Promise<string[]> {
  * Matching is case-sensitive, mirroring how GitHub labels are compared elsewhere.
  * Accepts label objects (`{ name }`) or plain strings; null/undefined yields false.
  */
-export async function hasValidTriggerLabel(labels: Array<{ name: string } | string> | null | undefined): Promise<boolean> {
+export async function hasValidTriggerLabel(labels: Array<{ name: string } | string> | null | undefined, options?: ConfigReadOptions): Promise<boolean> {
     if (!labels || !Array.isArray(labels) || labels.length === 0) return false;
 
     const labelNames = labels
@@ -400,7 +404,7 @@ export async function hasValidTriggerLabel(labels: Array<{ name: string } | stri
         .filter((name): name is string => typeof name === 'string' && name.length > 0);
     if (labelNames.length === 0) return false;
 
-    const triggerLabels = await loadValidTriggerLabels();
+    const triggerLabels = await loadValidTriggerLabels(options);
     return labelNames.some(name => triggerLabels.includes(name));
 }
 
@@ -525,3 +529,5 @@ export {
     loadFollowupRequiresAssignment,
     saveFollowupRequiresAssignment,
 } from './configManagerAssignment.js';
+
+export * from './providerAccountGroups.js';

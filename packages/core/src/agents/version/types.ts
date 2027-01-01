@@ -18,6 +18,7 @@ export const AGENT_CLI_PACKAGES: Record<AgentType, string> = {
     antigravity: 'https://antigravity.google/cli/install.sh',
     opencode: '@opencode/cli',
     vibe: 'mistral-vibe',
+    dot: '',
     grok: 'https://x.ai/cli/unified/install.sh',
     pi: '@earendil-works/pi-coding-agent'
 } as const;
@@ -33,6 +34,7 @@ export const AGENT_CLI_TAGS: Record<AgentType, string[]> = {
     opencode: ['latest', 'beta', 'dev'],
     vibe: ['latest'],
     grok: ['latest'],
+    dot: [],
     pi: ['latest']
 };
 
@@ -41,13 +43,14 @@ export const AGENT_CLI_TAGS: Record<AgentType, string[]> = {
  * These are used when cliVersionType is 'default'.
  */
 export const AGENT_DEFAULT_VERSIONS: Record<AgentType, string> = {
-    claude: '2.1.345',
-    codex: '0.178.0',
-    antigravity: '1.5.32',
-    opencode: '2.5.1',
-    vibe: '3.2.4',
-    grok: '2.0.21',
-    pi: '1.10.0'
+    claude: '2.1.357',
+    codex: '0.180.0',
+    antigravity: '1.6.7',
+    opencode: '2.7.0',
+    vibe: '3.2.10',
+    grok: '2.0.31',
+    dot: '',
+    pi: '1.12.0'
 };
 
 /** The single repository used for every managed agent execution. */
@@ -59,9 +62,43 @@ export { AGENT_IMAGE_NAME };
  */
 export const AGENT_BUNDLE_CONTENT_FILES = [
     'Dockerfile.agent',
+    'packages/cli/src/commands/runnerCommands.ts',
+    'packages/cli/src/commands/runnerDialOutCommands.ts',
+    'packages/cli/src/runner/attach.ts',
+    'packages/cli/src/runner/backend.ts',
+    'packages/cli/src/runner/dialOut.ts',
+    'packages/cli/src/runner/dockerBackend.ts',
+    'packages/cli/src/runner/egress.ts',
+    'packages/cli/src/runner/forwardSidecar.ts',
+    'packages/cli/src/runner/joinConfig.ts',
+    'packages/cli/src/runner/processBackend.ts',
+    'packages/cli/src/runner/runner.ts',
+    'packages/cli/src/runner/runtimeImages.ts',
+    'packages/cli/src/runner/serviceInstall.ts',
+    'packages/cli/src/runner/spool.ts',
+    'packages/cli/src/runner/stdioChannel.ts',
+    'packages/cli/src/runner/transientSpool.ts',
+    'packages/cli/src/utils/positiveInteger.ts',
+    'packages/shared/src/agentRunDocker.ts',
+    'packages/shared/src/agentRunners.ts',
+    'packages/shared/src/claudeCodeConnectors.ts',
+    'packages/shared/src/computeUsageParsers.ts',
+    'packages/shared/src/egressAllowlist.ts',
+    'packages/shared/src/egressBridge.ts',
+    'packages/shared/src/egressConnect.ts',
+    'packages/shared/src/egressProxy.ts',
+    'packages/shared/src/egressStats.ts',
+    'packages/shared/src/pluginRunnerProviders.ts',
+    'packages/shared/src/remoteRunners.ts',
+    'packages/shared/src/runnerEgress.ts',
+    'packages/shared/src/runnerExports.ts',
+    'packages/shared/src/runnerProtocol.ts',
+    'packages/shared/src/runnerTransport.ts',
+    'packages/shared/src/tarArchive.ts',
+    'packages/cli/src/agentRunner.ts',
     'scripts/agent-entrypoint.sh',
     'scripts/agent-tank-runtime.mjs',
-    'patches/agent-tank-0.10.0.patch',
+    'patches/agent-tank-0.11.0.patch',
     'scripts/claude-entrypoint.sh',
     'scripts/codex-entrypoint.sh',
     'scripts/antigravity-entrypoint.sh',
@@ -70,6 +107,7 @@ export const AGENT_BUNDLE_CONTENT_FILES = [
     'scripts/privileged-post-task.sh',
     'scripts/task-file-transfer.py',
     'scripts/oauth_refresh_policy.py',
+    'scripts/propr-pnpm-seed-consumer.cjs',
     'scripts/opencode-run.sh',
     'scripts/vibe-entrypoint.sh',
     'scripts/vibe-prompt-file-runner.py',

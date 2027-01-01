@@ -5,6 +5,9 @@ import {
 } from '@propr/shared';
 import logger from '../utils/logger.js';
 import { officialPluginCatalog, type PluginCatalogSource } from './pluginCatalog.js';
+import { OUTBOUND_WEBHOOK_PLUGIN_ID, isChatWebhookPlugin } from '@propr/shared';
+import { chatWebhookRuntime } from './chatWebhookDestinations.js';
+import { publicWebhookDestination, storedWebhookDestinations } from './pluginWebhookDestinations.js';
 import { buildPluginContext, retainForRedaction, type PluginContextDeps, type PluginInstallationTarget } from './pluginContext.js';
 import { installationRecord, type PluginInstallationRow } from './pluginState.js';
 
@@ -22,6 +25,8 @@ export const officialPluginHandlers: PluginHandlerSource = async pluginId => {
 };
 
 export interface RunPluginHandlerOptions extends PluginContextDeps {
+  /** Core-only: associate the rejected provider response with the actual terminal error. */
+  onErrorCause?: (cause: unknown) => void;
   /** Where handler modules come from; defaults to the official registry. */
   handlers?: PluginHandlerSource;
   /** The manifests, when the installation is given by plugin id; defaults to the official catalog. */
@@ -67,6 +72,14 @@ function resultValue(value: unknown, maxBytes: number): PluginJsonValue | undefi
   if (text === undefined) throw new Error('The handler returned a value that is not JSON');
   if (Buffer.byteLength(text) > maxBytes) throw new Error(`The handler returned more than ${maxBytes} bytes`);
   return JSON.parse(text) as PluginJsonValue;
+}
+
+/** Keep only fixed protocol tags; redact the whole reason before the check parser normalizes or truncates it. */
+function redactCheckResult(result: PluginJsonValue, redact: (text: string) => string): PluginJsonValue {
+  if (!result || typeof result !== 'object' || Array.isArray(result)) return null;
+  const { status, reason } = result;
+  if (status !== 'verified' && status !== 'unverified' && status !== 'refused') return null;
+  return typeof reason === 'string' ? { status, reason: redact(reason) } : { status };
 }
 
 const HANDLER_FAILED = 'The handler failed';
@@ -118,6 +131,17 @@ async function withTimeout<T>(run: () => Promise<T>, timeoutMs: number, controll
   } finally { clearTimeout(timer); }
 }
 
+async function deliveryDestinations(database: Knex, target: PluginInstallationTarget, handler: string, input: PluginHandlerInput) {
+  if (input.kind !== 'event') return {};
+  const { pluginId, record } = target;
+  if (pluginId === OUTBOUND_WEBHOOK_PLUGIN_ID && handler === 'deliver') {
+    const rows = await storedWebhookDestinations(database, pluginId, record.installedAt);
+    return { outboundEndpoints: rows.flatMap(row => publicWebhookDestination(row) ?? []), outboundWebhookEvent: input.event };
+  }
+  if (handler !== 'notify' || !isChatWebhookPlugin(pluginId) || (pluginId === 'slack' && record.settings.mode === 'app')) return {};
+  return { chatDestinations: await chatWebhookRuntime(database, pluginId, record.installedAt), chatRepository: input.event.repository };
+}
+
 /**
  * Run one handler of an installed, enabled plugin: load it from the registry,
  * build its `ctx`, apply the time limit and return the outcome, duration,
@@ -150,12 +174,16 @@ export async function runPluginHandler(installation: PluginInstallationRef, hand
       input.kind === 'webhook' ? input.webhook : input.kind === 'command' ? input.command : input.event.repository,
       input.deliveryId,
     ]) : undefined;
-    const built = buildPluginContext(target, { ...options, deliveryScope }, handlerName, controller.signal);
+    const destinations = await deliveryDestinations(options.database, target, handlerName, input);
+    const built = buildPluginContext(target, { ...options, deliveryScope, ...destinations }, handlerName, controller.signal);
     finalLogs = built.finalLogs; redact = built.redact; clip = built.clip;
     const value = await withTimeout(() => handler(input, built.ctx), options.timeoutMs ?? PLUGIN_HANDLER_TIMEOUT_MS, controller);
     const result = resultValue(value, resultBytes(input));
-    return finish({ outcome: 'succeeded', timedOut: false, error: null, ...(result === undefined ? {} : { result: redact(result) }) });
+    const output = result === undefined ? undefined : input.kind === 'connection_check' ? redactCheckResult(result, redact) : redact(result);
+    return finish({ outcome: 'succeeded', timedOut: false, error: null, ...(output === undefined ? {} : { result: output }) });
   } catch (error) {
+    // A handler can throw any value; even inspecting it or its cause may throw.
+    if (options.onErrorCause) try { options.onErrorCause(error instanceof Error ? error.cause : undefined); } catch { /* no bound response */ }
     return finish({ outcome: 'failed', timedOut: isTimeout(error), error: message(error), ...deliveryHint(error) });
   }
 }

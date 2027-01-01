@@ -2,20 +2,31 @@
  * Job context initialization for GitHub issue processing.
  */
 
-import { Job } from 'bullmq';
+import { Job, UnrecoverableError } from 'bullmq';
 import {
   logger, generateCorrelationId, getStateManager, loadSettings, resolveLlmLabel, AgentRegistry, NoDefaultModelConfiguredError
 } from '@propr/core';
-import { buildIssueTaskId } from '@propr/shared';
+import { buildIssueTaskId, DOT_MODEL_ID } from '@propr/shared';
 import type { IssueJobData, Agent } from '@propr/core';
 import type { JobContext } from './types.js';
 import { getPrimaryProcessingLabels, getPrLabel } from './config.js';
+
+function validateDotIssueRoute(modelName: string | undefined, agent: Agent | undefined): void {
+  if (modelName?.toLowerCase().startsWith('dot-')
+    && (agent?.config.type !== 'dot' || !agent.config.enabled || !agent.config.supportedModels.includes(modelName))) {
+    // A persisted child already has a route/receipt identity. Do not silently
+    // rewrite it or replay a Dot model through an unrelated provider.
+    throw new UnrecoverableError('This issue task does not have an enabled Dot agent for its model. Reapply the trigger label after checking the agent settings.');
+  }
+}
 
 export async function initializeJobContext(job: Job<IssueJobData>): Promise<JobContext> {
   const { id: jobId, name: jobName, data: issueRef } = job;
   const correlationId = issueRef.correlationId || generateCorrelationId();
   const correlatedLogger = logger.withCorrelation(correlationId);
   const stateManager = getStateManager();
+
+  if (issueRef.issuePublication) return initializePublicationContext(job, correlationId, correlatedLogger, stateManager);
 
   const primaryProcessingLabels = await getPrimaryProcessingLabels();
   const triggeringLabel = issueRef.triggeringLabel || primaryProcessingLabels[0] || 'AI';
@@ -31,7 +42,8 @@ export async function initializeJobContext(job: Job<IssueJobData>): Promise<JobC
   if (!agentAlias && modelName) {
     const resolution = await resolveLlmLabel(modelName);
     agentAlias = resolution.agentAlias;
-    // Keep original modelName if it was specific, otherwise use resolved one
+    // Legacy Dot jobs may carry a short trigger token instead of a concrete ID.
+    if (resolution.model === DOT_MODEL_ID) modelName = resolution.model;
     correlatedLogger.debug({ originalModel: modelName, resolvedAgent: agentAlias }, 'Resolved agent from model name');
   }
 
@@ -70,6 +82,7 @@ export async function initializeJobContext(job: Job<IssueJobData>): Promise<JobC
 
   // Get model if still missing (use agent's default model)
   const agent = registry.getAgentByAlias(agentAlias);
+  validateDotIssueRoute(modelName, agent);
   if (!agent) throw new Error(`Configured agent not found: ${agentAlias}`);
   modelName = modelName || agent.config.defaultModel;
   if (!modelName) {
@@ -92,5 +105,23 @@ export async function initializeJobContext(job: Job<IssueJobData>): Promise<JobC
     AI_WAITING_TAG: `${triggeringLabel}-waiting`,
     AI_PRIMARY_TAG: triggeringLabel,
     PR_LABEL: await getPrLabel()
+  };
+}
+
+/** Publication uses the already pinned run even when the agent is no longer configured. */
+function initializePublicationContext(
+  job: Job<IssueJobData>, correlationId: string, correlatedLogger: JobContext['correlatedLogger'], stateManager: JobContext['stateManager'],
+): JobContext {
+  const { id: jobId, name: jobName, data: issueRef } = job;
+  if (!issueRef.issuePublication || !issueRef.correlationId || !issueRef.agentAlias || !issueRef.modelName) throw new Error('Pending publication has no pinned agent selection');
+  const { agentAlias, modelName, issuePublication: { triggeringLabel } } = issueRef;
+  return {
+    jobId, jobName, issueRef, correlationId, correlatedLogger, stateManager, agentAlias, modelName,
+    taskId: buildIssueTaskId({ repoOwner: issueRef.repoOwner, repoName: issueRef.repoName, issueNumber: issueRef.number, agentAlias, modelName, correlationId }),
+    AI_PROCESSING_TAG: `${triggeringLabel}-processing`,
+    AI_DONE_TAG: `${triggeringLabel}-done`,
+    AI_WAITING_TAG: `${triggeringLabel}-waiting`,
+    AI_PRIMARY_TAG: triggeringLabel,
+    PR_LABEL: issueRef.issuePublication.prLabel,
   };
 }

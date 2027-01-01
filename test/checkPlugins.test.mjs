@@ -123,12 +123,30 @@ test('a shared command name may be offered by several plugins when each marks it
 
 test('a command named like a built-in command is refused with the built-in list', async () => {
   const root = await fixtureRoot((_, plugin) => editManifest(plugin, m => { m.contributes.commands[0].name = 'review'; }));
-  expectError(root, /^fixture-pack\/manifest\.json: contributes\.commands\.0\.name: \/review is a built-in ProPR command; built-in commands are \/review, \/fix, \/validate, \/merge, \/switch, \/use, \/ultrafix, \/scope$/);
+  expectError(root, /^fixture-pack\/manifest\.json: contributes\.commands\.0\.name: \/review is a built-in ProPR command; built-in commands are \/review, \/fix, \/validate, \/merge, \/switch, \/use, \/ultrafix, \/scope, \/preview$/);
 });
 
 test('a command must name its own plugin\'s skills and servers', async () => {
   expectError(await fixtureRoot((_, plugin) => editManifest(plugin, m => { m.contributes.commands[0].skills = ['elsewhere']; })), /Command status adds skill elsewhere, which the plugin does not contribute/);
   assert.deepEqual(checkPlugins({ root: await fixtureRoot((_, plugin) => editManifest(plugin, m => { m.contributes.commands[0].skills = ['fixture-skill']; m.contributes.commands[0].servers = ['remote']; })) }).errors, []);
+});
+
+test('a runner provider is validated: mode, handlers, permission and a handlers.ts', async () => {
+  const provider = { id: 'vm', name: 'Fixture VM', mode: 'host', settings: { type: 'object', properties: { size: { type: 'string', label: 'Size' } }, required: [] },
+    handlers: { provision: 'provisionVm', status: 'vmStatus', destroy: 'destroyVm', list: 'listVms' } };
+  const withProvider = (change = () => {}) => fixtureRoot(async (_root, plugin) => editManifest(plugin, manifest => {
+    manifest.permissions = [...(manifest.permissions ?? []), 'runners.provision'];
+    manifest.outboundHosts = manifest.outboundHosts?.length ? manifest.outboundHosts : ['api.fixture.example'];
+    manifest.contributes = { ...manifest.contributes, runnerProviders: [structuredClone(provider)] };
+    change(manifest);
+  }));
+  const valid = await withProvider();
+  await writeFile(join(valid, 'fixture-pack', 'handlers.ts'), 'export {};\n');
+  assert.deepEqual(checkPlugins({ root: valid }).errors, []);
+  expectError(await withProvider(), /runner providers need handlers\.ts/);
+  expectError(await withProvider(manifest => { manifest.contributes.runnerProviders[0].mode = 'cluster'; }), /runnerProviders\.0\.mode/);
+  expectError(await withProvider(manifest => { manifest.permissions = manifest.permissions.filter(p => p !== 'runners.provision'); }), /need the runners\.provision permission/);
+  expectError(await withProvider(manifest => { delete manifest.contributes.runnerProviders[0].handlers.list; }), /runnerProviders\.0\.handlers\.list/);
 });
 
 test('the command line exits 0 on success and 1 with every problem listed', async () => {

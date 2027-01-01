@@ -534,6 +534,8 @@ export async function clearPRHeadObservation(
 export interface CiMergeReadiness {
     ready: boolean;
     reason: 'checks_passing' | 'checks_not_passing' | 'no_ci' | 'waiting_for_ci' | 'unavailable';
+    /** All known blocking checks are pending or passing; none failed. Never means ready to merge. */
+    pendingWithoutFailure?: true;
     /**
      * ProPR's own `ProPR review` status is on the head and not passing. It never
      * affects `ready`; it only explains why GitHub may report the PR `unstable`.
@@ -626,8 +628,8 @@ export async function getCiMergeReadiness(
             // The PR's head now has CI, so any earlier no-CI observation is over:
             // a later return to that earlier head must wait out a fresh grace period.
             await clearPRHeadObservation(options.observations ?? getUltrafixStateRedis(), { owner, repoName, prNumber });
-            const { ready, reason } = classifyCiMergeReadiness(signals, { now, nonBlockingPatterns: await loadNonBlockingChecks(owner, repoName) });
-            return { ready, reason, ...ownReviewStatus };
+            const { ready, reason, summary } = classifyCiMergeReadiness(signals, { now, nonBlockingPatterns: await loadNonBlockingChecks(owner, repoName) });
+            return { ready, reason, ...ownReviewStatus, ...(summary?.anyPending && !summary.anyFailed ? { pendingWithoutFailure: true as const } : {}) };
         }
         const observedAt = await observePRHead(options.observations ?? getUltrafixStateRedis(), { owner, repoName, prNumber, headSha: ref }, now);
         const { ready, reason } = classifyCiMergeReadiness(signals, { now, observedAt });
@@ -674,6 +676,8 @@ export interface PRAutoMergeInfo {
     ultrafixStateUnavailable?: boolean;
     isDraft: boolean;
     baseBranch: string;
+    /** Base repository from the authenticated REST response for this exact PR (not the head fork). */
+    originRepository?: { id: number; html_url: string };
     baseSha?: string;
     headBranch: string;
     mergeable: boolean | null;
@@ -910,6 +914,8 @@ export async function getPRAutoMergeInfo(owner: string, repoName: string, prNumb
             isDraft,
             baseBranch,
             baseSha: prResponse.data.base.sha,
+            ...(prResponse.data.number === prNumber && prResponse.data.base.repo
+                ? { originRepository: { id: prResponse.data.base.repo.id, html_url: prResponse.data.base.repo.html_url } } : {}),
             headBranch,
             ...(headSha ? { headSha } : {}),
             mergeable,
