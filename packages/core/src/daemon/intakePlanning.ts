@@ -444,6 +444,15 @@ function parseReviewedResult(raw: string) {
     return JSON.parse(fenced?.[1] ?? text);
 }
 
+function peerFindings(raw: string): string[] | undefined {
+    try {
+        const { findings } = parseReviewedResult(raw);
+        if (Array.isArray(findings) && findings.every(f => typeof f === 'string' && f.trim())) return findings;
+    } catch {
+        // A malformed response still requires a replacement on explicit retry.
+    }
+}
+
 class InterruptedAnalysis extends Error {}
 
 // A successful draft creation can outlive its response. Look up closed drafts too,
@@ -632,6 +641,17 @@ async function runReviewedDispatch(issue: DetectedIssue, triggers: string[], con
             });
             return writing;
         };
+        const workKey = (slot: string, run = occurrence) => uuidv5(JSON.stringify([
+            repository, issue.number, run, state.stage, state.revision, state.commit ?? state.baseHead, slot,
+        ]), uuidv5.URL);
+        // Recover valid responses before a renewed occurrence changes the key or replaces a reviewer.
+        if (resumed && state.stage === 'peer-review') {
+            for (const slot of ['0', '1']) {
+                const raw = previous.workResults?.[workKey(slot, previous.occurrence)];
+                const findings = raw && peerFindings(raw);
+                if (findings && !state.reviews?.[slot]) state.reviews = { ...state.reviews, [slot]: findings };
+            }
+        }
         const replacePeer = resumed && state.stage === 'peer-review' && (!state.reviews?.['0'] || !state.reviews?.['1']);
         if (removedRequirement) await save({ hold: 'Scope changed: a requirement was removed. Retry explicitly to approve the revised scope.' });
         else if (!replacePeer && (!context.checkpoint || resumed || row?.checkpoint !== JSON.stringify(state))) await save({});
@@ -677,7 +697,7 @@ async function runReviewedDispatch(issue: DetectedIssue, triggers: string[], con
         };
         const analyze = async (model: string, slot: string, instruction: string, material: unknown) => {
             await guard();
-            const key = uuidv5(JSON.stringify([repository, issue.number, occurrence, state.stage, state.revision, state.commit ?? state.baseHead, slot]), uuidv5.URL);
+            const key = workKey(slot);
             if (state.workResults?.[key] !== undefined) return state.workResults[key];
             if (state.startedWork?.includes(key)) {
                 const usage = await db('llm_logs').where({ correlation_id: key }).first('success');
@@ -811,8 +831,8 @@ async function runReviewedDispatch(issue: DetectedIssue, triggers: string[], con
                     const slot = String(index);
                     if (reviews[slot]) return;
                     const raw = await analyze(model, slot, 'Independently review the exact plan against the requirements and code. Return JSON {"findings":["concrete finding"]}. Use an empty array when appropriate.', material);
-                    const { findings } = parseReviewedResult(raw);
-                    if (!Array.isArray(findings) || findings.some((f: unknown) => typeof f !== 'string' || !f.trim())) throw new Error('Invalid peer review');
+                    const findings = peerFindings(raw);
+                    if (!findings) throw new Error('Invalid peer review');
                     reviews[slot] = findings;
                     await verifyPr();
                     await save(() => ({ reviews: { ...state.reviews, [slot]: findings } }));

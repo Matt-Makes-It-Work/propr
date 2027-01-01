@@ -66,7 +66,7 @@ test('repository intake persists the reviewed specification, replays approvals a
             createNotificationEvent: inbox.createNotificationEvent.bind(inbox),
         } as unknown as NonNullable<Parameters<typeof planIssueIntake>[2]>;
         issue.title = 'Edited title';
-        for (const scenario of ['no-planner', 'workflow-absent', 'workflow-incomplete', 'workflow-cap', 'missing-log', 'missing-logs-hold', 'peer-cap', 'peer-timeout', 'draft-timeout', 'synthesis-timeout', 'new-scope', 'cancel-pr', 'lost-creation', 'bad-plan', 'bad-synthesis', 'bad-outline', 'bad-tests', 'ready', 'missing-peer', 'removed', 'blocked', 'needs_input', 'drift', 'cancel', 'interrupted', 'publish-crash', 'publish-crash-revision', 'invalid-review', 'lost-result', 'peer-write-error', 'publish-drift']) {
+        for (const scenario of ['no-planner', 'workflow-absent', 'workflow-incomplete', 'workflow-cap', 'missing-log', 'missing-logs-hold', 'peer-cap', 'peer-timeout', 'draft-timeout', 'synthesis-timeout', 'new-scope', 'cancel-pr', 'lost-creation', 'bad-plan', 'bad-synthesis', 'bad-outline', 'bad-tests', 'ready', 'missing-peer', 'removed', 'blocked', 'needs_input', 'drift', 'cancel', 'interrupted', 'publish-crash', 'publish-crash-revision', 'invalid-review', 'lost-result', 'peer-write-error', 'both-write-error', 'publish-drift']) {
             issue.title = 'Edited title';
             await db('reviewed_plan_dispatches').del();
             let state: import('../src/queue/taskQueue.types.js').ReviewedPlanDispatch | undefined;
@@ -237,7 +237,8 @@ test('repository intake persists the reviewed specification, replays approvals a
                         interrupted = true;
                         throw new Error('lost result');
                     }
-                    if (scenario === 'peer-write-error' && next.reviews?.['1'] && !interrupted) {
+                    if ((scenario === 'peer-write-error' && next.reviews?.['1'] && !interrupted)
+                        || (scenario === 'both-write-error' && next.reviews && !next.hold)) {
                         interrupted = true;
                         throw new Error('checkpoint unavailable');
                     }
@@ -491,19 +492,21 @@ test('repository intake persists the reviewed specification, replays approvals a
                 } else if (scenario === 'lost-result') {
                     assert.match(state.hold ?? '', /completed but its result was lost/);
                     assert.deepEqual(spent, ['draft']);
-                } else if (['invalid-review','peer-write-error'].includes(scenario)) {
-                    assert.deepEqual(state.reviews, { '0': ['one'] });
+                } else if (['invalid-review', 'peer-write-error', 'both-write-error'].includes(scenario)) {
+                    assert.deepEqual(state.reviews, scenario === 'both-write-error' ? undefined : { '0': ['one'] });
                     assert.match(state.hold ?? '', /valid independent review/);
                     assert.ok(!spent.includes('synthesis'));
                     if (scenario === 'invalid-review') {
                         reviewedDeps.reviewedModels = async () => { throw new Error('interrupted selection'); };
                         await assert.rejects(retry, /interrupted selection/);
                         reviewedDeps.reviewedModels = async () => ({ planner: 'planner', peers: ['one', 'replacement'] });
+                    } else {
+                        peerUnavailable = true;
                     }
                     await retry();
-                    if (scenario === 'invalid-review') assert.deepEqual(state.reviews, { '0': ['one'], '1': ['replacement'] });
+                    assert.deepEqual(state.reviews, { '0': ['one'], '1': [scenario === 'invalid-review' ? 'replacement' : 'two'] });
                     assert.equal(state.stage, 'coding');
-                    assert.deepEqual(spent.slice(3), ['peer-review', 'synthesis']);
+                    assert.deepEqual(spent.slice(3), scenario === 'invalid-review' ? ['peer-review', 'synthesis'] : ['synthesis']);
                     assert.equal(opened, 1);
                 } else {
                     assert.equal(opened, 1);
