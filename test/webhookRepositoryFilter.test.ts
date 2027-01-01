@@ -212,6 +212,10 @@ test('a pending reviewed-plan PR returns to draft on head drift without starting
         await ready(drifted, true);
         await ready(drifted, true, checkpoint.commit);
 
+        await save({ ...checkpoint, implementationHead: live.head.sha });
+        await ready(drifted, true, live.head.sha);
+        await ready(live, false, drifted.head.sha);
+
         // A verified implementation or replacement occurrence can win the race with the live lookup.
         const before = graphql.mock.callCount();
         for (const changed of [{ implementationHead: drifted.head.sha }, { stage: 'code-review' }, { occurrence: 'replacement' }]) {
@@ -221,7 +225,7 @@ test('a pending reviewed-plan PR returns to draft on head drift without starting
                 return drifted;
             });
             await deliver('ready_for_review', drifted.head.sha);
-            if (changed.implementationHead) await deliver('ready_for_review', drifted.head.sha);
+            if (changed.implementationHead) await ready(drifted, false);
             assert.equal(graphql.mock.callCount(), before);
         }
         await save({ ...checkpoint, pr: 19, occurrence: 'replacement', superseded: { 12: checkpoint } }, 19);

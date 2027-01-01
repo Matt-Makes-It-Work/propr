@@ -87,12 +87,16 @@ await mock.module('@propr/core', {
         recoverCiFailureFollowups: recoveredCi,
         reviewedIssueAwaitingImplementation: async () => false,
         readTriggerApplicationEvidence: async () => ({ activeApplicationId: application, actor: { login: labelActor }, staleSinceApplied: false }),
-        withUltrafixLabelTransition: async (_redis: unknown, _target: unknown, run: () => Promise<void>) => run(),
+        withUltrafixLabelTransition: async (_redis: unknown, _target: unknown, run: () => Promise<void>) => {
+            if (labelActor === 'stopping') implementationPr.labels = [{ name: 'No-Auto-Ultrafix' }];
+            return run();
+        },
         isAutoUltrafixOnOpenEnabledForRepository: async () => true,
         loadPrReviewModel: reviewModel,
         loadPrReviewUsePanel: usePanel,
         loadUltrafixReviewPanelSettings: async () => ({ panelSize: 2, models: ['codex:a', 'claude:b'], excludeAuthor: true }),
-        getAuthenticatedOctokit: async () => ({ request: async (route: string, args: { labels?: string[], name?: string }) => {
+        getAuthenticatedOctokit: async () => ({ paginate: async () => [{ event: 'unlabeled', label: { name: 'ultrafix' }, created_at: new Date().toISOString() }, { event: 'ready_for_review' }],
+            request: async (route: string, args: { labels?: string[], name?: string }) => {
             if (route.includes('/pulls/')) return { data: readImplementationPr() };
             if (route.startsWith('DELETE') && args.name === 'ultrafix') {
                 implementationPr.labels = implementationPr.labels.filter(label => label.name !== 'ultrafix');
@@ -619,11 +623,12 @@ test('an empty review setting delegates to the default model exactly once on rep
     assert.equal((await loadPlan()).reviewStarted, true);
 });
 
-for (const [accepted, actor] of [[true, 'propr'], [false, 'propr'], [false, 'maintainer']] as const) {
-    test('opt-out after interrupted automatic startup keeps one review, accepted=' + accepted + ', label by ' + actor, async () => {
+for (const [accepted, actor] of [[true, 'propr'], [false, 'propr'], [false, 'maintainer'], [false, 'removed'], [true, 'removed'], [false, 'stopping'], [true, 'stopping']] as const) {
+    test('interrupted automatic startup respects the operator decision, accepted=' + accepted + ', label by ' + actor, async () => {
         const { h, job, head } = await pushedReviewedImplementation();
         labelActor = actor;
-        implementationPr.labels.push({ name: 'ultrafix' });
+        if (actor === 'removed') implementationPr.labels = [];
+        else implementationPr.labels.push({ name: 'ultrafix' });
         const { getUltrafixStepJobId } = await import('../src/jobs/ultrafixLoopContinuationHelpers.js');
         const { autoOpenMarker, getUltrafixAutomaticWorkEpochKey } = await import('../src/jobs/ultrafixAutomaticWorkEpoch.js');
         const { finishReviewedImplementation } = await import('../src/jobs/reviewedImplementation.js');
@@ -632,14 +637,24 @@ for (const [accepted, actor] of [[true, 'propr'], [false, 'propr'], [false, 'mai
         const pending = autoOpenMarker(...args) + ':pending:' + head;
         await reviewRedis.set(pending, '2');
         const stateKey = 'ultrafix:state:acme:widgets:7';
-        await reviewRedis.set(stateKey, JSON.stringify({ active: true, workEpoch: 2, reviewedImplementationHead: head }));
+        if (actor !== 'removed') await reviewRedis.set(stateKey, JSON.stringify({ active: true, workEpoch: 2, reviewedImplementationHead: head }));
         const id = getUltrafixStepJobId(...args, { action: 'review', stepNumber: 1, workEpoch: 2 });
         if (accepted) reviews.set(id, { name: 'processPullRequestComment', data: {
             repoOwner: 'acme', repoName: 'widgets', pullRequestNumber: 7, commandMode: 'review',
             reviewedImplementationHead: head, ultrafixMeta: { workEpoch: 2 },
         } });
-        await finishReviewedImplementation(job, head, async () => {}, h.fx.wt);
-        await finishReviewedImplementation(job, head, async () => {}, h.fx.wt);
+        const retry = () => finishReviewedImplementation(job, head, async () => {}, h.fx.wt);
+        if (actor === 'removed' || actor === 'stopping') {
+            for (const attempt of [1, 2]) {
+                await assert.rejects(retry, { reason: 'reviewed_implementation_withdrawn' }, 'retry ' + attempt);
+                assert.equal((await loadPlan()).reviewStarted, undefined);
+                assert.equal(enqueueReview.mock.callCount(), 0);
+                assert.deepEqual(writes, []);
+            }
+            return;
+        }
+        await retry();
+        await retry();
         assert.equal(reviews.size, 1);
         assert.equal(enqueueReview.mock.callCount(), accepted ? 0 : 1);
         assert.equal(await reviewRedis.get(pending), null);

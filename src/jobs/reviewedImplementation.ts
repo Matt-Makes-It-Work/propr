@@ -4,7 +4,7 @@ import {
     readTriggerApplicationEvidence, recoverCiFailureFollowups, withUltrafixLabelTransition, type CommentJobData,
 } from '@propr/core';
 import { completeIssueLabels } from './issueJobCompletionLabels.js';
-import { autoUltrafixOnOpen, confirmReviewedStartup } from './autoUltrafixOnOpen.js';
+import { autoUltrafixOnOpen, confirmReviewedStartup, reviewedStartupStopped } from './autoUltrafixOnOpen.js';
 import { autoOpenMarker, clearUltrafixStateIfCurrent } from './ultrafixAutomaticWorkEpoch.js';
 import { getUltrafixStepJobId } from './ultrafixLoopContinuationHelpers.js';
 import { redisClient } from './issueJob/config.js';
@@ -124,6 +124,14 @@ async function startImplementationReview(job: CommentJobData, head: string, asse
         return;
     }
     const optedOut = (labels: typeof pr.labels) => labels.some(label => label.name.toLowerCase() === 'no-auto-ultrafix');
+    const pendingKey = markerKey + ':pending:' + head;
+    const pending = await redisClient.get(pendingKey);
+    const checkWithdrawal = async (labels: typeof pr.labels) => {
+        if (pending && !labels.some(label => label.name.toLowerCase() === 'ultrafix')
+            && await reviewedStartupStopped(owner, repo, pullRequestNumber, pending))
+            throw new ReviewedCompletionStopped('reviewed_implementation_withdrawn');
+    };
+    await checkWithdrawal(pr.labels);
     if (enabled && !optedOut(pr.labels)) {
         await assertCurrent();
         await autoUltrafixOnOpen({ owner, repo, pullRequestNumber, redisClient, reviewedImplementationHead: head, correlatedLogger: logger.withCorrelation(correlationId), correlationId }, true, assertCurrent);
@@ -135,17 +143,15 @@ async function startImplementationReview(job: CommentJobData, head: string, asse
             throw new Error('Automatic review startup was not confirmed on the implementation head');
     }
     // Automatic startup may have lost its enqueue acknowledgement before an opt-out.
-    const pendingKey = markerKey + ':pending:' + head;
-    const pending = await redisClient.get(pendingKey);
     if (pending) {
-        const epoch = Number(pending);
+        const epoch = Number(pending.split(':')[0]);
         const queued = await reviewQueued(epoch);
-        await assertCurrent();
-        if (queued) return confirmReviewedStartup(redisClient, owner, repo, pullRequestNumber, head, epoch);
         const identity = { owner, repo, pr: pullRequestNumber };
         await withUltrafixLabelTransition(redisClient, identity, async () => {
             const { pr: live } = await verifyReviewedCoder(job, head);
+            await checkWithdrawal(live.labels);
             await assertCurrent();
+            if (queued) return confirmReviewedStartup(redisClient, owner, repo, pullRequestNumber, head, pending);
             if (!await clearUltrafixStateIfCurrent(redisClient, identity, epoch))
                 throw new Error('Reviewed UltraFix startup was superseded');
             if (live.labels.some(label => label.name.toLowerCase() === 'ultrafix')) {
@@ -159,8 +165,8 @@ async function startImplementationReview(job: CommentJobData, head: string, asse
                         { owner, repo, issue_number: pullRequestNumber, name: 'ultrafix' });
                 }
             }
-            await redisClient.del(pendingKey);
         });
+        if (queued) return;
     }
     // The review worker resolves a configured panel or the default agent when no model is pinned.
     const llm = await loadPrReviewModel() || null;
@@ -173,4 +179,5 @@ async function startImplementationReview(job: CommentJobData, head: string, asse
     }, { jobId, removeOnComplete: false, removeOnFail: false });
     if (!await reviewQueued()) throw new Error('Missing implementation review receipt');
     await assertCurrent();
+    if (pending) await redisClient.del(pendingKey);
 }

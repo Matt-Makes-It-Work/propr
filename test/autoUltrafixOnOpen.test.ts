@@ -6,6 +6,7 @@ import { clearUltrafixStateIfCurrent, getUltrafixAutomaticWorkEpochKey } from '.
 
 const publish = mock.fn(async (_publication: Record<string, unknown>) => {});
 const request = mock.fn(async (_route: string, _params: Record<string, unknown>) => ({ data: pr }));
+const timeline = mock.fn(async (): Promise<unknown[]> => []);
 const clear = mock.fn(async () => true);
 mock.module('../src/jobs/proprReviewStatus.js', { namedExports: { publishReviewStatus: publish } });
 let enabled = true;
@@ -20,7 +21,7 @@ mock.module('@propr/core', { namedExports: {
     reviewedPlanForPr: () => reviewed,
     isAutoUltrafixOnOpenEnabledForRepository: () => enabled,
     getConfigStrict: () => false, extractLlmFromLabels: () => null,
-    getAuthenticatedOctokit: () => ({ request }),
+    getAuthenticatedOctokit: () => ({ request, paginate: timeline }),
     withUltrafixLabelTransition: (_redis: unknown, _identity: unknown, run: () => unknown) => run(),
     isEpicBranch: (ref: string) => ref === 'epic',
     hasValidTriggerLabel: () => managed,
@@ -134,6 +135,45 @@ test('reviewed-plan startup resumes a claimed epoch when the initial queue write
     await autoUltrafixOnOpen(publisher(), true);
     assert.equal(start.mock.callCount(), 1);
     assert.equal(await redis.get('ultrafix:auto-open:org/repo:12'), head);
+    reviewed = undefined;
+});
+
+for (const failure of ['enqueue', 'label']) test('a label removal after lost ' + failure + ' stops automatic startup on retry', async () => {
+    pr.head.sha = 'stopped-' + failure;
+    pr.labels = [];
+    reviewed = { stage: 'code-review', implementationHead: pr.head.sha };
+    state = null;
+    start.mock.resetCalls();
+    enqueue.mock.resetCalls();
+    if (failure === 'label') request.mock.mockImplementationOnce(async () => { throw new Error('label unavailable'); }, request.mock.callCount() + 2);
+    else enqueue.mock.mockImplementationOnce(() => { throw new Error('queue unavailable'); });
+    await assert.rejects(autoUltrafixOnOpen(publisher(), true), /unavailable/);
+    timeline.mock.mockImplementationOnce(async () => [{ event: 'labeled', label: { name: 'ultrafix' }, created_at: new Date().toISOString() }]);
+    await assert.rejects(autoUltrafixOnOpen(publisher(), true), /Waiting for UltraFix label history/);
+    timeline.mock.mockImplementationOnce(async () => [{ event: 'ready_for_review' },
+        { event: 'unlabeled', label: { name: 'ultrafix' }, created_at: new Date().toISOString() },
+        { event: 'converted_to_draft' }, { event: 'ready_for_review' }]);
+    // The verified removal webhook has cleared the loop. The pending epoch remains.
+    state = null;
+    request.mock.resetCalls();
+    await autoUltrafixOnOpen(publisher(), true);
+    assert.equal(request.mock.calls.some(call => call.arguments[0].startsWith('POST')), false);
+    assert.equal(start.mock.callCount(), Number(failure === 'enqueue'));
+    assert.equal(enqueue.mock.callCount(), Number(failure === 'enqueue'));
+    reviewed = undefined;
+});
+
+test('a failed label POST without a later removal resumes automatic startup', async () => {
+    pr.head.sha = 'no-label-post';
+    pr.labels = [];
+    reviewed = { stage: 'code-review', implementationHead: pr.head.sha };
+    state = null;
+    await redis.set('ultrafix:auto-open:org/repo:12:pending:' + pr.head.sha, '2:' + Date.now());
+    timeline.mock.mockImplementationOnce(async () => [{ event: 'unlabeled', label: { name: 'ultrafix' },
+        created_at: '2025-01-01T00:00:00Z' }, { event: 'ready_for_review' }]);
+    enqueue.mock.resetCalls();
+    await autoUltrafixOnOpen(publisher(), true);
+    assert.equal(enqueue.mock.callCount(), 1);
     reviewed = undefined;
 });
 

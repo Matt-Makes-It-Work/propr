@@ -10,16 +10,30 @@ import { AUTO_OPEN_MARKER_TTL_SECONDS, autoOpenMarker, getUltrafixAutomaticWorkE
 
 type StartParams = Pick<UltrafixContinuationParams, 'owner' | 'repo' | 'pullRequestNumber' | 'redisClient' | 'correlatedLogger' | 'correlationId' | 'reviewedImplementationHead'>;
 
-export async function confirmReviewedStartup(redisClient: StartParams['redisClient'], owner: string, repo: string, pr: number, head: string, epoch: number) {
+// Only an interrupted startup with no live label needs history. A failed POST is not a stop.
+export async function reviewedStartupStopped(owner: string, repo: string, pr: number, pending: string) {
+    const github = await getAuthenticatedOctokit();
+    const events = await github.paginate('GET /repos/{owner}/{repo}/issues/{issue_number}/timeline', { owner, repo, issue_number: pr });
+    const since = Number(pending.split(':')[1] ?? 0);
+    const removal = events.reverse().find(event => (event.event === 'unlabeled' || event.event === 'labeled')
+        && 'label' in event && event.label?.name?.toLowerCase() === 'ultrafix' && 'created_at' in event && Date.parse(event.created_at) >= since);
+    if (!removal) return false;
+    if (removal.event === 'labeled') throw new Error('Waiting for UltraFix label history to match the live PR');
+    if (!('actor' in removal) || !removal.actor?.login) return true;
+    const { detectVerifiedBotUsername } = await import('@propr/core');
+    return removal.actor.login.toLowerCase() !== (await detectVerifiedBotUsername()).toLowerCase();
+}
+
+export async function confirmReviewedStartup(redisClient: StartParams['redisClient'], owner: string, repo: string, pr: number, head: string, pending: string) {
     const marker = autoOpenMarker(owner, repo, pr);
     const pendingKey = marker + ':pending:' + head;
     const confirmed = await redisClient.eval(`
         -- confirm reviewed ultrafix startup
-        if redis.call('GET', KEYS[1]) ~= ARGV[1] or redis.call('GET', KEYS[2]) ~= ARGV[1] then return 0 end
+        if redis.call('GET', KEYS[1]) ~= ARGV[1] or redis.call('GET', KEYS[2]) ~= ARGV[4] then return 0 end
         redis.call('SET', KEYS[3], ARGV[2], 'EX', ARGV[3])
         redis.call('DEL', KEYS[2])
         return 1
-    `, 3, getUltrafixAutomaticWorkEpochKey(owner, repo, pr), pendingKey, marker, String(epoch), head, AUTO_OPEN_MARKER_TTL_SECONDS);
+    `, 3, getUltrafixAutomaticWorkEpochKey(owner, repo, pr), pendingKey, marker, pending.split(':')[0], head, AUTO_OPEN_MARKER_TTL_SECONDS, pending);
     if (!confirmed) throw new Error('Reviewed UltraFix startup was superseded');
 }
 
@@ -37,9 +51,10 @@ export async function autoUltrafixOnOpen(params: StartParams, createdByPropr = f
         const marker = autoOpenMarker(owner, repo, pr);
         const pendingKey = marker + ':pending:' + data.head.sha;
         const pending = reviewed && await redisClient.get(pendingKey);
-        const confirm = async (epoch: number) => {
+        const epoch = Number(pending?.split(':')[0]);
+        const confirm = async (receipt: string) => {
             await assertCurrent?.();
-            await confirmReviewedStartup(redisClient, owner, repo, pr, data.head.sha, epoch);
+            await confirmReviewedStartup(redisClient, owner, repo, pr, data.head.sha, receipt);
         };
         if (data.state !== 'open' || data.draft || isEpicBranch(data.head.ref)
             || data.labels.some(label => (label.name.toLowerCase() === 'no-auto-ultrafix' || (!reviewed && label.name.toLowerCase() === 'ultrafix')))) return;
@@ -47,13 +62,13 @@ export async function autoUltrafixOnOpen(params: StartParams, createdByPropr = f
         if (await redisClient.get(marker) === data.head.sha) return;
         const previous = await loadState(redisClient, owner, repo, pr);
         if (pending) {
-            if (await getUltrafixAutomaticWorkEpoch(redisClient, owner, repo, pr) !== Number(pending)) return;
-            if (previous?.completionStatus && previous.workEpoch === Number(pending)) {
+            if (await getUltrafixAutomaticWorkEpoch(redisClient, owner, repo, pr) !== epoch) return;
+            if (previous?.completionStatus && previous.workEpoch === epoch) {
                 if (previous.lastActionHead === data.head.sha)
-                    await confirm(Number(pending));
+                    await confirm(pending);
                 return;
             }
-            if (previous?.active && previous.workEpoch !== Number(pending)) return;
+            if (previous?.active && previous.workEpoch !== epoch) return;
         }
         if ((!pending && previous?.active) || (previous?.completionStatus && (!previous.lastActionHead || previous.lastActionHead === data.head.sha))) return;
         const [goal, maxCycles, pauseSeconds, reviewModel, validation, reviewPanelSize] = await Promise.all([
@@ -67,22 +82,27 @@ export async function autoUltrafixOnOpen(params: StartParams, createdByPropr = f
             roles = { independent: true, pins, reviewModel: pins.reviewer.agentAlias + ':' + pins.reviewer.model,
                 fixModel: pins.fixer.agentAlias + ':' + pins.fixer.model };
         }
+        let needsLabel = !pending;
         if (reviewed) {
             const current = (await octokit.request('GET /repos/{owner}/{repo}/pulls/{pull_number}', { owner, repo, pull_number: pr })).data;
             if (current.state !== 'open' || current.draft || current.head.sha !== reviewed.implementationHead
                 || current.labels.some(label => label.name.toLowerCase() === 'no-auto-ultrafix')) return;
+            needsLabel = !current.labels.some(label => label.name.toLowerCase() === 'ultrafix');
+            if (pending && needsLabel && await reviewedStartupStopped(owner, repo, pr, pending)) return;
         }
         await assertCurrent?.();
-        const workEpoch = pending ? Number(pending) : await invalidateUltrafixAutomaticWork(redisClient, owner, repo, pr);
+        const workEpoch = pending ? epoch : await invalidateUltrafixAutomaticWork(redisClient, owner, repo, pr);
         const settings = { goal: reviewed ? Math.max(8, goal) : goal, maxCycles, pauseSeconds, ...roles, validation, reviewPanelSize, workEpoch };
-        if (reviewed && !pending) await redisClient.set(pendingKey, String(workEpoch), 'EX', AUTO_OPEN_MARKER_TTL_SECONDS);
         const assertStartupCurrent = async () => {
             if (reviewed && await getUltrafixAutomaticWorkEpoch(redisClient, owner, repo, pr) !== workEpoch)
                 throw new Error('Reviewed UltraFix startup was superseded');
             await assertCurrent?.();
         };
         await assertStartupCurrent();
-        await octokit.request('POST /repos/{owner}/{repo}/issues/{issue_number}/labels', { owner, repo, issue_number: pr, labels: ['ultrafix'] });
+        // GitHub timestamps are second-granular. A later ready event cannot undo a stop.
+        const receipt = pending || workEpoch + ':' + Math.floor(Date.now() / 1000) * 1000;
+        if (reviewed && !pending) await redisClient.set(pendingKey, receipt, 'EX', AUTO_OPEN_MARKER_TTL_SECONDS);
+        if (needsLabel) await octokit.request('POST /repos/{owner}/{repo}/issues/{issue_number}/labels', { owner, repo, issue_number: pr, labels: ['ultrafix'] });
         try {
             await assertStartupCurrent();
             const pin = reviewed ? { reviewedImplementationHead: data.head.sha } : {};
@@ -100,7 +120,7 @@ export async function autoUltrafixOnOpen(params: StartParams, createdByPropr = f
             }
             throw error;
         }
-        if (reviewed) await confirm(workEpoch);
+        if (reviewed) await confirm(receipt);
         else await redisClient.set(marker, data.head.sha, 'EX', AUTO_OPEN_MARKER_TTL_SECONDS);
     });
 }

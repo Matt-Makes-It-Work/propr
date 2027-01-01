@@ -439,7 +439,7 @@ async function handlePausedIssueTrigger(payload: IssuesEvent, blocker: AgentInta
 
 async function restoreReviewedPlanDraft(repository: string, pull: PullRequestEvent['pull_request'], state: ReviewedPlanDispatch) {
     const key = repository.toLowerCase();
-    const pending = (plan?: ReviewedPlanDispatch) => plan && plan.stage !== 'code-review' && !plan.implementationHead
+    const pending = (plan?: ReviewedPlanDispatch) => plan && plan.stage !== 'code-review'
         && plan.repository === key && plan.issue === state.issue && plan.occurrence === state.occurrence
         && plan.branch === pull.head.ref && plan.base === state.base && plan.revision === state.revision
         && (plan.pr === pull.number || (!state.pr && !plan.pr && plan.stage === 'draft'
@@ -458,7 +458,8 @@ async function restoreReviewedPlanDraft(repository: string, pull: PullRequestEve
 
     const { reviewedPlanForPr } = await import('../daemon/intakePlanning.js');
     // Promotion persists implementationHead before marking ready, while stage can still be coding.
-    if (!pending(await reviewedPlanForPr(repository, pull.number, state.branch))) return;
+    const current = await reviewedPlanForPr(repository, pull.number, state.branch);
+    if (!pending(current) || current?.implementationHead === live.head.sha) return;
     await github.graphql('mutation($id:ID!){convertPullRequestToDraft(input:{pullRequestId:$id}){pullRequest{id}}}', { id: live.node_id });
 }
 
