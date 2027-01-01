@@ -266,6 +266,9 @@ export async function prepareIntakeDispatch(job: Job<IssueJobData>, isCurrent?: 
         } }, async costBudgetTaskIds => {
             await reviewed.planIssueIntake(request.issue, request.triggers, undefined, isCurrent, {
                 taskId, occurrence, explicitRetry, costBudgetTaskIds,
+                runWithNetworkPolicy: async (policy, run) => (await import('./networkEgress.js')).runWithNetworkPolicy({
+                    correlatedLogger: logger.withCorrelation(occurrence), resolvePolicy: async () => policy,
+                }, run),
                 retryRequestedAt: selectedRetry?.requestedAt,
                 checkpoint: activeCheckpoint,
                 owns: isCurrent ? undefined : owns,

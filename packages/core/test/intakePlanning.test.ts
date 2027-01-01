@@ -107,6 +107,12 @@ test('repository intake persists the reviewed specification, replays approvals a
                 commentPermissions: { authorAllowed: () => true, ignored: async () => [], mayWrite: async (_repo: string, actor: string) => actor === 'author' },
                 reviewedModels: async () => ({ planner: 'planner', peers: peerUnavailable ? ['one'] : ['one','two'] }),
                 analyze: async ({ model, metadata, taskId, prompt }: { prompt: string; model: string; metadata: { stage: string }; taskId: string }) => {
+                    if (scenario === 'body-answer' || scenario === 'workflow-absent') {
+                        const { resolveAgentRunNetworkPolicy } = await import('../src/network/egressExecution.js');
+                        const policy = await resolveAgentRunNetworkPolicy();
+                        assert.equal(policy?.mode, 'restricted', metadata.stage);
+                        assert.equal(policy?.source, scenario === 'body-answer' ? 'workflow' : 'instance');
+                    }
                     const { persistLlmLog, buildAnalysisWorkRef } = await import('../src/utils/llmLogger.js');
                     const stopped = metadata.stage === failureStage && model !== 'two';
                     const omitted = missingLog && (metadata.stage === 'synthesis' || (scenario === 'missing-logs-hold' && model !== 'two'));
@@ -205,9 +211,11 @@ test('repository intake persists the reviewed specification, replays approvals a
                     if (route.endsWith('/git/refs')) { head = args.sha; return {}; }
                     if (route.includes('/git/blobs')) {
                         assert.equal(args.file_sha, 'policy');
-                        return { data: { content: Buffer.from('limits: { max_cost_usd: 1 }').toString('base64') } };
+                        return { data: { content: Buffer.from(scenario === 'body-answer' ? 'network: { mode: restricted }' : 'limits: { max_cost_usd: 1 }').toString('base64') } };
                     }
                     if (route.includes('/git/trees')) {
+                        if (scenario === 'body-answer' && args.recursive)
+                            return { data: { tree: [{ path: '.propr/workflow.yml', type: 'blob', mode: '100644', sha: 'policy' }] } };
                         if (scenario.startsWith('workflow-') && route.startsWith('GET')) {
                             if (args.recursive) return { data: { truncated: true, tree: [] } };
                             if (args.tree_sha === 'base') return { data: { tree: [{ path: '.propr', type: 'tree', sha: 'config' }] } };
@@ -228,7 +236,11 @@ test('repository intake persists the reviewed specification, replays approvals a
                         const content = args.ref === 'plan' ? plan : state!.plan!;
                         return { data: { sha: args.ref === 'plan' ? blob : state!.blob, encoding: 'base64', content: Buffer.from(content).toString('base64') } };
                     }
-                    if (route.endsWith('/pulls') && route.startsWith('GET')) return { data: opened ? [pull()] : [] };
+                    if (route.endsWith('/pulls') && route.startsWith('GET')) {
+                        const other = { ...pull(), number: 13, state: 'closed', base: { ...pull().base, ref: 'release' } };
+                        const prs = opened ? (scenario === 'lost-drift' ? [other, pull()] : [pull()]) : [];
+                        return { data: prs.filter(pr => !args.base || pr.base.ref === args.base) };
+                    }
                     if (route.endsWith('/pulls')) {
                         opened++;
                         if (scenario === 'lost-creation' || scenario === 'lost-drift') throw new Error('Draft response lost');
@@ -318,12 +330,17 @@ test('repository intake persists the reviewed specification, replays approvals a
             }
             if (scenario.startsWith('workflow-')) {
                 const { RunCostGuard, runWithRunCostGuard, RunCostCapExceededError } = await import('../src/budget/runCostGuard.js');
+                const { saveAgentNetworkSetting } = await import('../src/config/configManagerAgentNetwork.js');
+                if (scenario === 'workflow-absent') await saveAgentNetworkSetting('agent_network_mode', 'restricted');
                 const guard = new RunCostGuard({ taskId: scenario, inputs: {}, readRecordedSpend: async () => 1 });
                 await guard.start();
                 try {
                     if (scenario === 'workflow-cap') await assert.rejects(runWithRunCostGuard(guard, run), RunCostCapExceededError);
                     else await runWithRunCostGuard(guard, run);
-                } finally { guard.close(); }
+                } finally {
+                    guard.close();
+                    if (scenario === 'workflow-absent') await saveAgentNetworkSetting('agent_network_mode', 'open');
+                }
                 if (scenario === 'workflow-absent') assert.equal(state?.stage, 'coding');
                 else assert.deepEqual(spent, []);
                 if (scenario === 'workflow-incomplete') assert.match(state?.hold ?? '', /Incomplete base tree/);
