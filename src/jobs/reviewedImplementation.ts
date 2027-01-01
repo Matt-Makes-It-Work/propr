@@ -1,11 +1,12 @@
 import {
     detectVerifiedBotUsername, getAuthenticatedOctokit, issueQueue, isAutoUltrafixOnOpenEnabledForRepository, loadPrReviewModel,
     db, logger, promoteReviewedImplementation, verifyReviewedCoder, reviewedPlanForPr, verifyReviewedSource,
-    readTriggerApplicationEvidence, recoverCiFailureFollowups, type CommentJobData,
+    readTriggerApplicationEvidence, recoverCiFailureFollowups, withUltrafixLabelTransition, type CommentJobData,
 } from '@propr/core';
 import { completeIssueLabels } from './issueJobCompletionLabels.js';
-import { autoUltrafixOnOpen } from './autoUltrafixOnOpen.js';
-import { autoOpenMarker } from './ultrafixAutomaticWorkEpoch.js';
+import { autoUltrafixOnOpen, confirmReviewedStartup } from './autoUltrafixOnOpen.js';
+import { autoOpenMarker, clearUltrafixStateIfCurrent } from './ultrafixAutomaticWorkEpoch.js';
+import { getUltrafixStepJobId } from './ultrafixLoopContinuationHelpers.js';
 import { redisClient } from './issueJob/config.js';
 
 /** Called by both the live publisher and the interrupted-follow-up reconciler. */
@@ -102,13 +103,16 @@ async function verifyCompletion(job: CommentJobData, head: string, base: string)
 async function startImplementationReview(job: CommentJobData, head: string, assertCurrent: () => Promise<void>) {
     const { repoOwner: owner, repoName: repo, pullRequestNumber, correlationId } = job;
     const jobId = 'reviewed-code-review-' + correlationId + '-' + head;
-    const reviewQueued = async () => {
-        const receipt = await issueQueue.getJob(jobId);
+    const reviewQueued = async (workEpoch?: number) => {
+        const id = workEpoch === undefined ? jobId : getUltrafixStepJobId(owner, repo, pullRequestNumber,
+            { action: 'review', stepNumber: 1, workEpoch });
+        const receipt = await issueQueue.getJob(id);
         if (!receipt) return false;
         if (receipt.name !== 'processPullRequestComment' || !('reviewedImplementationHead' in receipt.data)
             || receipt.data.reviewedImplementationHead !== head || receipt.data.commandMode !== 'review'
-            || receipt.data.repoOwner !== owner || receipt.data.repoName !== repo || receipt.data.branchName !== job.branchName
-            || receipt.data.correlationId !== jobId || receipt.data.pullRequestNumber !== pullRequestNumber)
+            || receipt.data.repoOwner !== owner || receipt.data.repoName !== repo || receipt.data.pullRequestNumber !== pullRequestNumber
+            || (workEpoch === undefined ? receipt.data.branchName !== job.branchName || receipt.data.correlationId !== jobId
+                : receipt.data.ultrafixMeta?.workEpoch !== workEpoch))
             throw new Error('Unexpected implementation review receipt');
         return true;
     };
@@ -129,6 +133,34 @@ async function startImplementationReview(job: CommentJobData, head: string, asse
         if (marker === head) return;
         if (!optedOut(current.pr.labels) && await isAutoUltrafixOnOpenEnabledForRepository(owner, repo))
             throw new Error('Automatic review startup was not confirmed on the implementation head');
+    }
+    // Automatic startup may have lost its enqueue acknowledgement before an opt-out.
+    const pendingKey = markerKey + ':pending:' + head;
+    const pending = await redisClient.get(pendingKey);
+    if (pending) {
+        const epoch = Number(pending);
+        const queued = await reviewQueued(epoch);
+        await assertCurrent();
+        if (queued) return confirmReviewedStartup(redisClient, owner, repo, pullRequestNumber, head, epoch);
+        const identity = { owner, repo, pr: pullRequestNumber };
+        await withUltrafixLabelTransition(redisClient, identity, async () => {
+            const { pr: live } = await verifyReviewedCoder(job, head);
+            await assertCurrent();
+            if (!await clearUltrafixStateIfCurrent(redisClient, identity, epoch))
+                throw new Error('Reviewed UltraFix startup was superseded');
+            if (live.labels.some(label => label.name.toLowerCase() === 'ultrafix')) {
+                const octokit = await getAuthenticatedOctokit();
+                const evidence = await readTriggerApplicationEvidence({ octokit, owner, repo, issueNumber: pullRequestNumber,
+                    targetLabels: ['ultrafix'], staleMarkers: [] });
+                if (!evidence.activeApplicationId || !evidence.actor) throw new Error('Cannot verify UltraFix label ownership');
+                if (evidence.actor.login.toLowerCase() === (await detectVerifiedBotUsername()).toLowerCase()) {
+                    await assertCurrent();
+                    await octokit.request('DELETE /repos/{owner}/{repo}/issues/{issue_number}/labels/{name}',
+                        { owner, repo, issue_number: pullRequestNumber, name: 'ultrafix' });
+                }
+            }
+            await redisClient.del(pendingKey);
+        });
     }
     // The review worker resolves a configured panel or the default agent when no model is pinned.
     const llm = await loadPrReviewModel() || null;

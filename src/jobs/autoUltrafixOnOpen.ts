@@ -10,6 +10,19 @@ import { AUTO_OPEN_MARKER_TTL_SECONDS, autoOpenMarker, getUltrafixAutomaticWorkE
 
 type StartParams = Pick<UltrafixContinuationParams, 'owner' | 'repo' | 'pullRequestNumber' | 'redisClient' | 'correlatedLogger' | 'correlationId' | 'reviewedImplementationHead'>;
 
+export async function confirmReviewedStartup(redisClient: StartParams['redisClient'], owner: string, repo: string, pr: number, head: string, epoch: number) {
+    const marker = autoOpenMarker(owner, repo, pr);
+    const pendingKey = marker + ':pending:' + head;
+    const confirmed = await redisClient.eval(`
+        -- confirm reviewed ultrafix startup
+        if redis.call('GET', KEYS[1]) ~= ARGV[1] or redis.call('GET', KEYS[2]) ~= ARGV[1] then return 0 end
+        redis.call('SET', KEYS[3], ARGV[2], 'EX', ARGV[3])
+        redis.call('DEL', KEYS[2])
+        return 1
+    `, 3, getUltrafixAutomaticWorkEpochKey(owner, repo, pr), pendingKey, marker, String(epoch), head, AUTO_OPEN_MARKER_TTL_SECONDS);
+    if (!confirmed) throw new Error('Reviewed UltraFix startup was superseded');
+}
+
 export async function autoUltrafixOnOpen(params: StartParams, createdByPropr = false, assertCurrent?: () => Promise<void>): Promise<void> {
     const { owner, repo, pullRequestNumber: pr, redisClient } = params;
     if (!await isAutoUltrafixOnOpenEnabledForRepository(owner, repo)) return;
@@ -19,20 +32,14 @@ export async function autoUltrafixOnOpen(params: StartParams, createdByPropr = f
         const reviewed = await reviewedPlanForPr(owner + '/' + repo, pr,
             data.head.repo?.full_name.toLowerCase() === (owner + '/' + repo).toLowerCase() ? data.head.ref : undefined);
         if (params.reviewedImplementationHead && (!reviewed || params.reviewedImplementationHead !== data.head.sha)) return;
-        if (reviewed && (reviewed.stage !== 'code-review' || reviewed.implementationHead !== data.head.sha)) return;
+        // The verified publisher owns initial review. A ready webhook must not race its fallback.
+        if (reviewed && (!params.reviewedImplementationHead || reviewed.stage !== 'code-review' || reviewed.implementationHead !== data.head.sha)) return;
         const marker = autoOpenMarker(owner, repo, pr);
         const pendingKey = marker + ':pending:' + data.head.sha;
         const pending = reviewed && await redisClient.get(pendingKey);
-        const confirmReviewedStartup = async (epoch: number) => {
+        const confirm = async (epoch: number) => {
             await assertCurrent?.();
-            const confirmed = await redisClient.eval(`
-                -- confirm reviewed ultrafix startup
-                if redis.call('GET', KEYS[1]) ~= ARGV[1] or redis.call('GET', KEYS[2]) ~= ARGV[1] then return 0 end
-                redis.call('SET', KEYS[3], ARGV[2], 'EX', ARGV[3])
-                redis.call('DEL', KEYS[2])
-                return 1
-            `, 3, getUltrafixAutomaticWorkEpochKey(owner, repo, pr), pendingKey, marker, String(epoch), data.head.sha, AUTO_OPEN_MARKER_TTL_SECONDS);
-            if (!confirmed) throw new Error('Reviewed UltraFix startup was superseded');
+            await confirmReviewedStartup(redisClient, owner, repo, pr, data.head.sha, epoch);
         };
         if (data.state !== 'open' || data.draft || isEpicBranch(data.head.ref)
             || data.labels.some(label => (label.name.toLowerCase() === 'no-auto-ultrafix' || (!reviewed && label.name.toLowerCase() === 'ultrafix')))) return;
@@ -43,7 +50,7 @@ export async function autoUltrafixOnOpen(params: StartParams, createdByPropr = f
             if (await getUltrafixAutomaticWorkEpoch(redisClient, owner, repo, pr) !== Number(pending)) return;
             if (previous?.completionStatus && previous.workEpoch === Number(pending)) {
                 if (previous.lastActionHead === data.head.sha)
-                    await confirmReviewedStartup(Number(pending));
+                    await confirm(Number(pending));
                 return;
             }
             if (previous?.active && previous.workEpoch !== Number(pending)) return;
@@ -93,7 +100,7 @@ export async function autoUltrafixOnOpen(params: StartParams, createdByPropr = f
             }
             throw error;
         }
-        if (reviewed) await confirmReviewedStartup(workEpoch);
+        if (reviewed) await confirm(workEpoch);
         else await redisClient.set(marker, data.head.sha, 'EX', AUTO_OPEN_MARKER_TTL_SECONDS);
     });
 }

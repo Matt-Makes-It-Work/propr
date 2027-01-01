@@ -95,19 +95,23 @@ for (const [stage, operation] of [['startup', start], ['enqueue', enqueue]] as c
 }
 
 
+const publisher = () => Object.assign({}, params, { reviewedImplementationHead: reviewed?.implementationHead });
+
 test('reviewed plan opens review once on the promoted implementation head', async () => {
     start.mock.resetCalls();
     enqueue.mock.resetCalls();
     pr.head.sha = 'plan';
     reviewed = { stage: 'coding' };
-    await autoUltrafixOnOpen(params, true);
+    await autoUltrafixOnOpen(publisher(), true);
     reviewed = { stage: 'code-review', implementationHead: 'code' };
-    await autoUltrafixOnOpen(params, true);
+    await autoUltrafixOnOpen(publisher(), true);
     assert.equal(enqueue.mock.callCount(), 0);
     await redis.set(getUltrafixAutomaticWorkEpochKey('org', 'repo', 12), '2');
     pr.head.sha = 'code';
-    await autoUltrafixOnOpen(params, true);
-    await autoUltrafixOnOpen(params, true);
+    await autoUltrafixOnOpen(params);
+    assert.equal(enqueue.mock.callCount(), 0, 'the ready webhook cannot race the publisher');
+    await autoUltrafixOnOpen(publisher(), true);
+    await autoUltrafixOnOpen(publisher(), true);
     assert.equal(start.mock.callCount(), 1);
     assert.equal(enqueue.mock.callCount(), 1);
     assert.equal(start.mock.calls[0].arguments[1].reviewedImplementationHead, 'code');
@@ -124,10 +128,10 @@ test('reviewed-plan startup resumes a claimed epoch when the initial queue write
     await redis.set(getUltrafixAutomaticWorkEpochKey('org', 'repo', 12), '2');
     start.mock.resetCalls();
     enqueue.mock.mockImplementationOnce(() => { throw new Error('queue unavailable'); });
-    await assert.rejects(autoUltrafixOnOpen(params, true), /queue unavailable/);
+    await assert.rejects(autoUltrafixOnOpen(publisher(), true), /queue unavailable/);
     state = { active: true, workEpoch: 2 };
     pr.labels = [{ name: 'ultrafix' }];
-    await autoUltrafixOnOpen(params, true);
+    await autoUltrafixOnOpen(publisher(), true);
     assert.equal(start.mock.callCount(), 1);
     assert.equal(await redis.get('ultrafix:auto-open:org/repo:12'), head);
     reviewed = undefined;
@@ -144,21 +148,21 @@ test('finished pending startup requires the recorded epoch and implementation he
     start.mock.resetCalls();
     enqueue.mock.resetCalls();
     state = { completionStatus: 'succeeded', lastActionHead: head, workEpoch: 1 };
-    await autoUltrafixOnOpen(params, true);
+    await autoUltrafixOnOpen(publisher(), true);
     assert.notEqual(await redis.get(marker), head);
     assert.equal(await redis.get(pending), '2');
     state = { completionStatus: 'succeeded', lastActionHead: 'other-head', workEpoch: 2 };
-    await autoUltrafixOnOpen(params, true);
+    await autoUltrafixOnOpen(publisher(), true);
     assert.equal(await redis.get(pending), '2');
     state = { completionStatus: 'succeeded', lastActionHead: head, workEpoch: 2 };
-    await assert.rejects(autoUltrafixOnOpen(params, true, async () => { throw new Error('lease lost'); }), /lease lost/);
+    await assert.rejects(autoUltrafixOnOpen(publisher(), true, async () => { throw new Error('lease lost'); }), /lease lost/);
     assert.equal(await redis.get(pending), '2');
     const epochKey = getUltrafixAutomaticWorkEpochKey('org', 'repo', 12);
-    await assert.rejects(autoUltrafixOnOpen(params, true, async () => { await redis.set(epochKey, '3'); }), /superseded/);
+    await assert.rejects(autoUltrafixOnOpen(publisher(), true, async () => { await redis.set(epochKey, '3'); }), /superseded/);
     assert.equal(await redis.get(pending), '2');
     assert.notEqual(await redis.get(marker), head);
     await redis.set(epochKey, '2');
-    await autoUltrafixOnOpen(params, true);
+    await autoUltrafixOnOpen(publisher(), true);
     assert.equal(await redis.get(marker), head);
     assert.equal(await redis.get(pending), null);
     assert.equal(start.mock.callCount(), 0);
@@ -177,15 +181,15 @@ test('an UltraFix label added to the draft starts one reviewed loop after promot
         pr.draft = true;
         reviewed = { stage: 'coding' };
         state = null;
-        await autoUltrafixOnOpen(params, true);
+        await autoUltrafixOnOpen(publisher(), true);
         pr.draft = false;
         reviewed = { stage: 'code-review', implementationHead: head };
         state = { active: true };
-        await autoUltrafixOnOpen(params, true);
+        await autoUltrafixOnOpen(publisher(), true);
         assert.equal(start.mock.callCount(), 0);
         state = null;
-        await autoUltrafixOnOpen(params, true);
-        await autoUltrafixOnOpen(params, true);
+        await autoUltrafixOnOpen(publisher(), true);
+        await autoUltrafixOnOpen(publisher(), true);
         assert.equal(start.mock.callCount(), 1);
         assert.equal(start.mock.calls[0].arguments[1].goal, expected);
         assert.equal(enqueue.mock.callCount(), 1);

@@ -53,6 +53,7 @@ await database.schema.createTable('reviewed_plan_dispatches', table => {
     table.text('checkpoint');
 });
 const labels = new Set(['AI']);
+let labelActor = 'propr';
 let issueState = 'open';
 const writes: string[] = [];
 const verifySource = mock.fn(async () => {});
@@ -85,13 +86,18 @@ await mock.module('@propr/core', {
         verifyReviewedSource: verifySource,
         recoverCiFailureFollowups: recoveredCi,
         reviewedIssueAwaitingImplementation: async () => false,
-        readTriggerApplicationEvidence: async () => ({ activeApplicationId: application, staleSinceApplied: false }),
+        readTriggerApplicationEvidence: async () => ({ activeApplicationId: application, actor: { login: labelActor }, staleSinceApplied: false }),
+        withUltrafixLabelTransition: async (_redis: unknown, _target: unknown, run: () => Promise<void>) => run(),
         isAutoUltrafixOnOpenEnabledForRepository: async () => true,
         loadPrReviewModel: reviewModel,
         loadPrReviewUsePanel: usePanel,
         loadUltrafixReviewPanelSettings: async () => ({ panelSize: 2, models: ['codex:a', 'claude:b'], excludeAuthor: true }),
         getAuthenticatedOctokit: async () => ({ request: async (route: string, args: { labels?: string[], name?: string }) => {
             if (route.includes('/pulls/')) return { data: readImplementationPr() };
+            if (route.startsWith('DELETE') && args.name === 'ultrafix') {
+                implementationPr.labels = implementationPr.labels.filter(label => label.name !== 'ultrafix');
+                return {};
+            }
             if (failLabel && failLabel === (args.labels?.[0] ?? args.name)) throw new Error('Label API unavailable');
             if (route.startsWith('POST')) {
                 assert.equal(reviews.size, 1);
@@ -112,7 +118,8 @@ await mock.module('@propr/core', {
         pushBranch: async () => { throw new Error('a no-change recovery must never push'); },
     },
 });
-await mock.module('../src/jobs/issueJob/config.js', { namedExports: { redisClient: { get: async () => null } } });
+const reviewRedis = (await import('./fixtures/ultrafixRedisDouble.js')).createUltrafixRedis();
+await mock.module('../src/jobs/issueJob/config.js', { namedExports: { redisClient: reviewRedis } });
 await mock.module('../src/jobs/prContributionDiscussion.js', { namedExports: { loadOriginalContributionDiscussion: async () => undefined } });
 after(async () => {
     await database.destroy();
@@ -544,6 +551,7 @@ async function pushedReviewedImplementation() {
     await database('reviewed_plan_dispatches').delete();
     issueState = 'open';
     implementationPr.labels = [{ name: 'No-Auto-Ultrafix' }];
+    reviewRedis.store.clear();
     reviews.clear();
     enqueueReview.mock.resetCalls();
     recoveredCi.mock.resetCalls();
@@ -610,6 +618,36 @@ test('an empty review setting delegates to the default model exactly once on rep
     assert.equal(review.reviewedImplementationHead, head);
     assert.equal((await loadPlan()).reviewStarted, true);
 });
+
+for (const [accepted, actor] of [[true, 'propr'], [false, 'propr'], [false, 'maintainer']] as const) {
+    test('opt-out after interrupted automatic startup keeps one review, accepted=' + accepted + ', label by ' + actor, async () => {
+        const { h, job, head } = await pushedReviewedImplementation();
+        labelActor = actor;
+        implementationPr.labels.push({ name: 'ultrafix' });
+        const { getUltrafixStepJobId } = await import('../src/jobs/ultrafixLoopContinuationHelpers.js');
+        const { autoOpenMarker, getUltrafixAutomaticWorkEpochKey } = await import('../src/jobs/ultrafixAutomaticWorkEpoch.js');
+        const { finishReviewedImplementation } = await import('../src/jobs/reviewedImplementation.js');
+        const args = ['acme', 'widgets', 7] as const;
+        await reviewRedis.set(getUltrafixAutomaticWorkEpochKey(...args), '2');
+        const pending = autoOpenMarker(...args) + ':pending:' + head;
+        await reviewRedis.set(pending, '2');
+        const stateKey = 'ultrafix:state:acme:widgets:7';
+        await reviewRedis.set(stateKey, JSON.stringify({ active: true, workEpoch: 2, reviewedImplementationHead: head }));
+        const id = getUltrafixStepJobId(...args, { action: 'review', stepNumber: 1, workEpoch: 2 });
+        if (accepted) reviews.set(id, { name: 'processPullRequestComment', data: {
+            repoOwner: 'acme', repoName: 'widgets', pullRequestNumber: 7, commandMode: 'review',
+            reviewedImplementationHead: head, ultrafixMeta: { workEpoch: 2 },
+        } });
+        await finishReviewedImplementation(job, head, async () => {}, h.fx.wt);
+        await finishReviewedImplementation(job, head, async () => {}, h.fx.wt);
+        assert.equal(reviews.size, 1);
+        assert.equal(enqueueReview.mock.callCount(), accepted ? 0 : 1);
+        assert.equal(await reviewRedis.get(pending), null);
+        assert.equal(reviewRedis.store.has(stateKey), accepted);
+        assert.equal(implementationPr.labels.some(label => label.name === 'ultrafix'), accepted || actor !== 'propr');
+        assert.equal((await loadPlan()).reviewStarted, true);
+    });
+}
 
 test('panel-only review survives a lost enqueue response without a second startup', async () => {
     const { h, job, head } = await pushedReviewedImplementation();
