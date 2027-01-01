@@ -1,6 +1,5 @@
 import {
     detectVerifiedBotUsername, getAuthenticatedOctokit, issueQueue, isAutoUltrafixOnOpenEnabledForRepository, loadPrReviewModel,
-    loadPrReviewUsePanel, loadUltrafixReviewPanelSettings,
     db, logger, promoteReviewedImplementation, verifyReviewedCoder, reviewedPlanForPr,
     readTriggerApplicationEvidence, recoverCiFailureFollowups, type CommentJobData,
 } from '@propr/core';
@@ -71,14 +70,20 @@ export async function finishReviewedImplementation(job: CommentJobData, head: st
     });
     if (completion.superseded) {
         // Withdrawal is not proof that a previous attempt released the trigger.
+        await assertImplementationPr(job, head, base);
         const current = await labels();
         if (!current.includes(done) || triggers.some(name => current.includes(name + '-cancelled')))
-            throw new Error('Reviewed issue completion was withdrawn');
-        await assertImplementationPr(job, head, base);
+            throw new ReviewedCompletionStopped('reviewed_implementation_withdrawn');
         await assertCurrent();
         return;
     }
     if (!completion.published || !completion.released) throw new Error('Reviewed issue completion is still pending');
+}
+
+export class ReviewedCompletionStopped extends Error {
+    constructor(readonly reason: 'reviewed_implementation_pr_closed' | 'reviewed_implementation_withdrawn') {
+        super(reason);
+    }
 }
 
 async function assertImplementationPr(job: CommentJobData, head: string, base: string) {
@@ -87,6 +92,8 @@ async function assertImplementationPr(job: CommentJobData, head: string, base: s
     const github = await getAuthenticatedOctokit();
     const bot = await detectVerifiedBotUsername();
     const { data: pr } = await github.request('GET /repos/{owner}/{repo}/pulls/{pull_number}', { owner, repo, pull_number: pullRequestNumber });
+    if (pr.number === pullRequestNumber && pr.state === 'closed')
+        throw new ReviewedCompletionStopped('reviewed_implementation_pr_closed');
     if (pr.number !== pullRequestNumber || pr.state !== 'open' || pr.draft || pr.user?.login.toLowerCase() !== bot.toLowerCase()
         || pr.head.sha !== head || pr.head.ref !== job.branchName || pr.head.repo?.full_name.toLowerCase() !== repository
         || pr.base.ref !== base || pr.base.repo.full_name.toLowerCase() !== repository)
@@ -124,16 +131,8 @@ async function startImplementationReview(job: CommentJobData, head: string, asse
         if (!optedOut(current.pr.labels) && await isAutoUltrafixOnOpenEnabledForRepository(owner, repo))
             throw new Error('Automatic review startup was not confirmed on the implementation head');
     }
+    // The review worker resolves a configured panel or the default agent when no model is pinned.
     const llm = await loadPrReviewModel() || null;
-    if (!llm) {
-        // An enabled panel can provide its own reviewers. Leave selection and
-        // author exclusion to the normal review worker on the pinned head.
-        const panel = await loadPrReviewUsePanel() ? await loadUltrafixReviewPanelSettings() : null;
-        if (!panel || panel.panelSize < 2 || !panel.models.length) {
-            await assertCurrent();
-            return;
-        }
-    }
     await assertImplementationPr(job, head, state.base);
     await assertCurrent();
     await issueQueue.add('processPullRequestComment', {

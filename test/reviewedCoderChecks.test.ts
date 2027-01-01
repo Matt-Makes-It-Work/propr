@@ -3,8 +3,8 @@ import { execFileSync } from 'node:child_process';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { after, test } from 'node:test';
-import { closeConnection, type ClaudeCodeResponse } from '@propr/core';
+import { after, test, type TestContext } from 'node:test';
+import { closeConnection, pushBranch, type ClaudeCodeResponse } from '@propr/core';
 import { checkReviewedCommit, reviewedCoderPrompt, reviewedCompletionGap } from '../src/jobs/reviewedCoderChecks.js';
 
 after(async () => { await closeConnection(); });
@@ -56,20 +56,53 @@ test('all required workflow commands must have independently verified passing re
     assert.ok(reviewedCompletionGap(valid, issue, 1));
 });
 
-test('live and recovery pre-push checks compare the actual commit with the exact plan parent', async t => {
+async function reviewedWorktree(t: TestContext) {
     const cwd = await mkdtemp(join(tmpdir(), 'reviewed-commit-'));
     t.after(() => rm(cwd, { recursive: true, force: true }));
     const git = (...args: string[]) => execFileSync('git', ['-c', 'core.hooksPath=/dev/null', '-c', 'user.name=Test', '-c', 'user.email=test@example.test',
         '-c', 'commit.gpgSign=false', ...args], { cwd, encoding: 'utf8' }).trim();
-    git('init', '-q');
-    async function change(path: string) {
-        await writeFile(join(cwd, path), 'new');
+    const branch = 'propr/issue-42';
+    git('init', '-q', '-b', branch);
+    async function change(path: string, content = 'new') {
+        await writeFile(join(cwd, path), content);
         git('add', '--', path);
         git('commit', '-qm', path);
         return git('rev-parse', 'HEAD');
     }
+    return { cwd, git, change, branch };
+}
+
+test('reviewed publication rejects a divergent PR branch even when detached HEAD has a valid implementation', async t => {
+    const { cwd, git, change, branch } = await reviewedWorktree(t);
+    const plan = '# Scope\nFiles: form.ts';
+    const path = '.issues/plans/42/plan.md';
+    await mkdir(join(cwd, '.issues/plans/42'), { recursive: true });
+    const commit = await change(path, plan);
+    const state = { commit, branch, plan } as Parameters<typeof checkReviewedCommit>[1];
+    const remote = join(cwd, '.git/remote.git');
+    git('init', '-q', '--bare', remote);
+    git('remote', 'add', 'origin', remote);
+    git('push', '-q', 'origin', branch);
+    const remoteHead = () => git('--git-dir', remote, 'rev-parse', 'refs/heads/' + branch);
+
+    await change(path, 'unreviewed plan');
+    git('checkout', '-q', '--detach', commit);
+    const implementation = await change('form.ts');
+    const publish = async () => {
+        await checkReviewedCommit(cwd, state, implementation);
+        await pushBranch(cwd, branch, { rebaseOnNonFastForward: false });
+    };
+    await assert.rejects(publish(), /branch/);
+    assert.equal(remoteHead(), commit);
+    git('checkout', '-q', '-B', branch, implementation);
+    await publish();
+    assert.equal(remoteHead(), implementation);
+});
+
+test('live and recovery pre-push checks compare the actual commit with the exact plan parent', async t => {
+    const { cwd, git, change, branch } = await reviewedWorktree(t);
     const commit = await change('base');
-    const state = { commit, plan: '# Scope\nFiles: form.ts' } as Parameters<typeof checkReviewedCommit>[1];
+    const state = { commit, branch, plan: '# Scope\nFiles: form.ts' } as Parameters<typeof checkReviewedCommit>[1];
     await assert.rejects(checkReviewedCommit(cwd, state, commit), /implementation changes/);
     await assert.rejects(checkReviewedCommit(cwd, state, await change('unrelated.ts')), /implementation changes/);
     await assert.rejects(checkReviewedCommit(cwd, state, await change('form.ts')), /implementation changes/);

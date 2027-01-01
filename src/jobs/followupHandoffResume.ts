@@ -567,11 +567,17 @@ async function publishPushedCompletion(params: ResumeFollowupHandoffParams, reco
     const job = parseHandoffJobData(record);
     if (job.reviewedCoder) {
         if (!record.commit_hash || record.agent_completed !== 1) return { done: await holdForOperator(params, record, 'reviewed_implementation_incomplete') };
-        const { finishReviewedImplementation } = await import('./reviewedImplementation.js');
-        await finishReviewedImplementation(job as import('@propr/core').CommentJobData, record.commit_hash, async () => {
-            if (await cancellationHold(params, record) || !await params.confirmLease?.() || ownershipLost(params, record))
-                throw new Error('Reviewed coder recovery lost authority');
-        }, record.worktree_path);
+        const { finishReviewedImplementation, ReviewedCompletionStopped } = await import('./reviewedImplementation.js');
+        try {
+            await finishReviewedImplementation(job as import('@propr/core').CommentJobData, record.commit_hash, async () => {
+                if (await cancellationHold(params, record) || !await params.confirmLease?.() || ownershipLost(params, record))
+                    throw new Error('Reviewed coder recovery lost authority');
+            }, record.worktree_path);
+        } catch (error) {
+            if (error instanceof ReviewedCompletionStopped)
+                return { done: await holdForOperator(params, record, error.reason) };
+            throw error;
+        }
     }
     const published = await publishOwedComment(params, record, recoveredCompletionBody(record), { supersedeFailure: true, verifyIntegration: true });
     if ('done' in published) return published;

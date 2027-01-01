@@ -51,6 +51,7 @@ await database.schema.createTable('reviewed_plan_dispatches', table => {
     table.text('checkpoint');
 });
 const labels = new Set(['AI']);
+let issueState = 'open';
 const writes: string[] = [];
 let application = '100';
 let failLabel: string | undefined;
@@ -96,7 +97,7 @@ await mock.module('@propr/core', {
                 labels.delete(args.name!);
                 writes.push('remove:' + args.name);
             }
-            return { data: { state: 'open', labels: [...labels] } };
+            return { data: { state: issueState, labels: [...labels] } };
         } }),
         issueQueue: {
             add: enqueueReview,
@@ -536,6 +537,7 @@ test('a pushed reviewed implementation without verified agent completion stays o
 
 async function pushedReviewedImplementation() {
     await database('reviewed_plan_dispatches').delete();
+    issueState = 'open';
     implementationPr.labels = [{ name: 'No-Auto-Ultrafix' }];
     reviews.clear();
     enqueueReview.mock.resetCalls();
@@ -588,6 +590,20 @@ test('a failed post-push promotion resumes with the recorded SHA and starts the 
     application = '100';
     await finishReviewedImplementation(job, head, async () => {}, h.fx.wt);
     assert.deepEqual(writes, ['AI-done', 'remove:AI', 'remove:AI'], 'resume between adding done and removing the original trigger');
+});
+
+test('an empty review setting delegates to the default model exactly once on replay', async () => {
+    const { h, job, head } = await pushedReviewedImplementation();
+    reviewModel.mock.mockImplementationOnce(async () => '');
+    const { finishReviewedImplementation } = await import('../src/jobs/reviewedImplementation.js');
+    await finishReviewedImplementation(job, head, async () => {}, h.fx.wt);
+    await finishReviewedImplementation(job, head, async () => {}, h.fx.wt);
+    assert.equal(enqueueReview.mock.callCount(), 1);
+    const review = [...reviews.values()][0].data;
+    assert.equal(review.llm, null);
+    assert.equal(review.commandMode, 'review');
+    assert.equal(review.reviewedImplementationHead, head);
+    assert.equal((await loadPlan()).reviewStarted, true);
 });
 
 test('panel-only review survives a lost enqueue response without a second startup', async () => {
@@ -655,17 +671,9 @@ test('reviewed completion checks the live PR before each outstanding label write
     const recover = () => recoverInterruptedFollowupHandoffs(h.deps as never);
     assert.equal((await recover()).errors, 1);
     assert.equal((await loadPlan()).reviewStarted, true);
-    labels.delete('AI');
-    assert.equal((await recover()).errors, 1);
-    assert.deepEqual(h.octokit.mutations, []);
-    labels.add('AI');
-    labels.add('AI-cancelled');
-    assert.equal((await recover()).errors, 1);
-    assert.deepEqual(h.octokit.mutations, []);
-    labels.delete('AI-cancelled');
     const { head, base } = implementationPr;
     for (const change of [
-        { state: 'closed' }, { draft: true }, { number: 8 }, { user: { login: 'someone-else' } },
+        { draft: true }, { number: 8 }, { user: { login: 'someone-else' } },
         { head: { ...head, ref: 'another-branch' } }, { head: { ...head, sha: 'another-head' } },
         { head: { ...head, repo: { full_name: 'fork/widgets' } } },
         { base: { ...base, ref: 'other-base' } }, { base: { ...base, repo: { full_name: 'other/widgets' } } },
@@ -676,16 +684,49 @@ test('reviewed completion checks the live PR before each outstanding label write
         assert.equal(result.errors, 1);
         assert.deepEqual(h.octokit.mutations, []);
     }
-    readImplementationPr.mock.mockImplementationOnce(() => ({ ...implementationPr, state: 'closed' }), readImplementationPr.mock.callCount() + 1);
+    const unavailable = () => { throw new Error('PR lookup unavailable'); };
+    readImplementationPr.mock.mockImplementationOnce(unavailable, readImplementationPr.mock.callCount() + 1);
     assert.equal((await recover()).errors, 1);
     assert.deepEqual(writes, ['AI-done']);
 
     // The trigger release already landed before the worker lost its response.
     labels.delete('AI');
-    readImplementationPr.mock.mockImplementationOnce(() => ({ ...implementationPr, state: 'closed' }));
+    readImplementationPr.mock.mockImplementationOnce(unavailable);
     assert.equal((await recover()).errors, 1);
     assert.deepEqual(h.octokit.mutations, []);
     assert.equal((await recover()).published, 1);
     assert.deepEqual(writes, ['AI-done']);
     assert.equal(enqueueReview.mock.callCount(), 1);
 });
+
+for (const pending of ['done label', 'trigger release', 'success comment', 'linked issue closure', 'withdrawal', 'cancellation']) {
+    test(`reviewed completion stops retrying after closure or withdrawal during ${pending}`, async () => {
+        const { h } = await pushedReviewedImplementation();
+        const recover = () => recoverInterruptedFollowupHandoffs(h.deps as never);
+        recoveredCi.mock.mockImplementationOnce(async () => { throw new Error('interrupted after startup'); });
+        assert.equal((await recover()).errors, 1);
+        assert.equal((await loadPlan()).reviewStarted, true);
+        if (pending === 'success comment') {
+            labels.add('AI-done');
+            labels.delete('AI');
+        }
+        if (pending === 'linked issue closure') issueState = 'closed';
+        const withdrawn = pending === 'withdrawal' || pending === 'cancellation';
+        if (pending === 'withdrawal') labels.delete('AI');
+        if (pending === 'cancellation') labels.add('AI-cancelled');
+        const offset = pending === 'trigger release' ? 1 : 0;
+        if (!withdrawn) readImplementationPr.mock.mockImplementationOnce(() => ({ ...implementationPr, state: 'closed',
+            merged: pending === 'linked issue closure' }), readImplementationPr.mock.callCount() + offset);
+        const result = await recover();
+        assert.equal(result.awaitingOperator, 1);
+        assert.equal(result.errors, 0);
+        const held = await loadFollowupHandoff({ database }, KEY);
+        assert.equal(held?.status, HANDOFF_AWAITING_OPERATOR);
+        assert.equal(held?.status_reason, withdrawn ? 'reviewed_implementation_withdrawn' : 'reviewed_implementation_pr_closed');
+        assert.equal((await recover()).inspected, 0);
+        assert.deepEqual(writes, pending === 'trigger release' ? ['AI-done'] : []);
+        assert.deepEqual(h.octokit.mutations, []);
+        assert.deepEqual(h.stateManager.transitions, []);
+        assert.equal(enqueueReview.mock.callCount(), 1);
+    });
+}

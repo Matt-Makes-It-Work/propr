@@ -47,6 +47,9 @@ export async function checkReviewedCommit(worktree: string, state: ReviewedState
     if (!state.commit || (await git.revparse(['HEAD'])).trim() !== head
         || (await git.raw(['merge-base', state.commit, head])).trim() !== state.commit)
         throw new Error('Reviewed implementation does not extend the reviewed plan');
+    // pushBranch checks out the named branch if the agent switched away from it.
+    if ((await git.raw(['show-ref', '--verify', '--hash', 'refs/heads/' + state.branch])).trim() !== head)
+        throw new Error('Reviewed implementation branch does not match the checked commit');
     const names = await git.raw(['diff', '--no-ext-diff', '--no-textconv', '--no-renames', '--name-only', '-z', state.commit, head, '--']);
     assertReviewedDiff(state, names.split('\0').filter(Boolean));
 }
