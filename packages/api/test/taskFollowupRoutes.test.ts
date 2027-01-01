@@ -96,7 +96,7 @@ test('API follow-ups refuse unpublished, held and superseded plans before taking
   t.after(async () => { await db('reviewed_plan_dispatches').where(identity).delete(); });
   const held = { pr: 7, stage: 'code-review', implementationHead: 'impl', reviewStarted: true, hold: 'Superseded' };
   for (const [pr, checkpoint] of [
-    [null, { stage: 'draft', commit: 'plan' }],
+    [null, { ...identity, stage: 'draft', branch: 'acceptance', base: 'main', commit: 'plan' }],
     [7, { pr: 7, stage: 'coding' }],
     [7, { pr: 7, stage: 'code-review', implementationHead: 'impl' }],
     [7, { pr: 7, stage: 'code-review', implementationHead: 'impl', reviewStarted: true, reviewStartedAt: Date.parse('2026-10-13T00:00:00Z') }],

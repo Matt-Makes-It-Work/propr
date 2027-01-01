@@ -155,6 +155,9 @@ const octokit = {
     },
 };
 
+await mock.module('../packages/core/src/auth/githubAuth.js', { namedExports: {
+    ...await import('../packages/core/src/auth/githubAuth.js'), getAuthenticatedOctokit: async () => octokit,
+} });
 const core = await import('../packages/core/src/index.ts');
 await setPersistedConfig(db, 'primary_processing_labels', ['AI']);
 // Require a trigger keyword so plain comments still need a processing label.
@@ -529,16 +532,21 @@ test('a queued /review cannot launch on the live draft while its plan PR number 
     const branch = '10/reviewed-plan-feature';
     t.after(async () => { await db('reviewed_plan_dispatches').where(identity).delete(); });
     await db('reviewed_plan_dispatches').insert({ ...identity, branch, pr: null,
-        checkpoint: JSON.stringify({ ...identity, stage: 'draft', branch, commit: 'plan' }) });
+        checkpoint: JSON.stringify({ ...identity, stage: 'draft', branch, base: 'main', commit: 'plan' }) });
     // The queued branch can be stale. The live branch, even on a later push, still belongs to this plan.
-    const request = octokit.request;
+    const repo = { full_name: 'Acme/Web' };
+    const live = { number: 42, draft: true, state: 'open', user: { login: BOT }, base: { ref: 'main', repo },
+        head: { ref: branch, sha: 'later', repo } };
     const reads = t.mock.method(octokit, 'request', async (route, params) => {
-        const response = await request(route, params);
-        if (!route.endsWith('/pulls/{pull_number}')) return response;
-        return { data: { ...response.data, draft: true, head: { ref: branch, sha: 'later', repo: { full_name: 'Acme/Web' } } } };
+        if (route === 'GET /app') return { data: { slug: 'propr-dev' } };
+        if (route.endsWith('/pulls/{pull_number}')) return { data: live };
+        assert.equal(route, 'GET /repos/{owner}/{repo}/pulls');
+        assert.equal(params.head, 'acme:' + branch);
+        return { data: [live] };
     });
     assert.deepEqual(await run(job), { status: 'skipped', reason: 'plan_under_review' });
-    assert.equal(reads.mock.callCount(), 1);
+    assert.deepEqual(reads.mock.calls.map(call => call.arguments[0]).filter(route => route !== 'GET /app'),
+        ['GET /repos/{owner}/{repo}/pulls/{pull_number}', 'GET /repos/{owner}/{repo}/pulls']);
     assert.deepEqual(reviewLaunches, []);
     assert.deepEqual(github.writes, []);
 });

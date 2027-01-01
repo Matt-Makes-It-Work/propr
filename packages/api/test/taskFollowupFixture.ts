@@ -141,7 +141,13 @@ const request = mock.fn(async (route: string, options: { body?: string; issue_nu
     id: state.nextCommentId++, body: options.body, user: { id: APP_ACTOR_ID, login: 'propr-dev[bot]', type: 'Bot' },
     created_at: '2026-10-13T00:00:00Z', updated_at: '2026-10-13T00:00:00Z',
   } };
-  if (route.startsWith('GET') && route.includes('/pulls/')) return { data: { number: 7, state: state.prState, head: { ref: 'acceptance', sha: 'plan', repo: { full_name: 'integry/propr' } }, labels: [] } };
+  if (route === 'GET /app') return { data: { slug: 'propr-dev' } };
+  if (route.startsWith('GET') && route.includes('/pulls')) {
+    const repo = { full_name: 'integry/propr' };
+    const pr = { number: 7, state: state.prState, user: { login: 'propr-dev[bot]' }, base: { ref: 'main', repo },
+      head: { ref: 'acceptance', sha: 'plan', repo }, labels: [] };
+    return { data: route.endsWith('/pulls') ? [pr] : pr };
+  }
   if (route === 'GET /repos/{owner}/{repo}/issues/{issue_number}') {
     await state.onIssueRead?.();
     return { data: { id: 1014, state: state.issueState, labels: state.issueLabels.map(name => ({ name })) } };
