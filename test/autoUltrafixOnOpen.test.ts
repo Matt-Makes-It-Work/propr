@@ -10,6 +10,7 @@ const clear = mock.fn(async () => true);
 mock.module('../src/jobs/proprReviewStatus.js', { namedExports: { publishReviewStatus: publish } });
 let enabled = true;
 let managed = true;
+let goal = 8;
 let reviewed: { stage: string; implementationHead?: string } | undefined;
 const pr = { state: 'open', draft: false, head: { ref: 'feature', sha: 'abc' }, labels: [] as { name: string }[] };
 const start = mock.fn();
@@ -24,7 +25,7 @@ mock.module('@propr/core', { namedExports: {
     isEpicBranch: (ref: string) => ref === 'epic',
     hasValidTriggerLabel: () => managed,
     loadUltrafixReviewPanelSize: () => 3, loadPrReviewModel: () => 'reviewer', loadUltrafixMaxCycles: () => 4, loadUltrafixPauseSeconds: () => 30,
-    loadUltrafixRatingGoal: () => 8, loadUltrafixValidation: () => 'static',
+    loadUltrafixRatingGoal: () => goal, loadUltrafixValidation: () => 'static',
 } });
 mock.module('../src/jobs/ultrafixOrchestrationService.js', { namedExports: {
     clearUltrafixStateIfCurrent: clear, invalidateUltrafixAutomaticWork: () => 2, loadState: () => state, startLoop: start,
@@ -160,5 +161,36 @@ test('finished pending startup requires the recorded epoch and implementation he
     assert.equal(await redis.get(pending), null);
     assert.equal(start.mock.callCount(), 0);
     assert.equal(enqueue.mock.callCount(), 0);
+    reviewed = undefined;
+});
+
+test('an UltraFix label added to the draft starts one reviewed loop after promotion with at least an 8/10 goal', async () => {
+    pr.labels = [{ name: 'UltraFix' }];
+    await redis.set(getUltrafixAutomaticWorkEpochKey('org', 'repo', 12), '2');
+    for (const [configured, expected] of [[6, 8], [9, 9]]) {
+        start.mock.resetCalls();
+        enqueue.mock.resetCalls();
+        goal = configured;
+        const head = pr.head.sha = 'reviewed-' + configured;
+        pr.draft = true;
+        reviewed = { stage: 'coding' };
+        state = null;
+        await autoUltrafixOnOpen(params, true);
+        pr.draft = false;
+        reviewed = { stage: 'code-review', implementationHead: head };
+        state = { active: true };
+        await autoUltrafixOnOpen(params, true);
+        assert.equal(start.mock.callCount(), 0);
+        state = null;
+        await autoUltrafixOnOpen(params, true);
+        await autoUltrafixOnOpen(params, true);
+        assert.equal(start.mock.callCount(), 1);
+        assert.equal(start.mock.calls[0].arguments[1].goal, expected);
+        assert.equal(enqueue.mock.callCount(), 1);
+        assert.equal(enqueue.mock.calls[0].arguments[0].ultrafixMeta.goal, expected);
+        assert.equal(await redis.get('ultrafix:auto-open:org/repo:12'), head);
+    }
+    goal = 8;
+    pr.labels = [];
     reviewed = undefined;
 });

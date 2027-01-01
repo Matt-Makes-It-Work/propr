@@ -5,6 +5,7 @@ import {
 } from './followupHandoffStore.js';
 
 import { previousHandoffDelivery, recoveredBaseIntegrationVerified, recoveryRefsMatch } from './followupHandoffDeliveryProof.js';
+import { ReviewedPlanChangedError } from './prGitOperations.js';
 import { isNonFastForwardPushError } from './followupHandoffGitOps.js';
 import { handoffCommentMarker } from './followupHandoffMarker.js';
 import { pendingRetryHold } from './followupHandoffTaskState.js';
@@ -546,8 +547,9 @@ async function pushCommittedWork(params: ResumeFollowupHandoffParams, record: Fo
     const { owner, repo } = splitHandoffRepository(record.target_repository);
     let pushed: Awaited<ReturnType<typeof git.push>>;
     try {
-        pushed = await git.push(record.worktree_path, { repoOwner: owner, repoName: repo, branchName: record.branch_name });
+        pushed = await git.push(record.worktree_path, { repoOwner: owner, repoName: repo, branchName: record.branch_name }, record.pull_request);
     } catch (error) {
+        if (error instanceof ReviewedPlanChangedError) return { done: await holdForOperator(params, record, 'reviewed_plan_changed') };
         // An externally advanced head rejects the stale push; fail closed for
         // an operator instead of rebasing over the other actor's work.
         if (isNonFastForwardPushError(error)) {
@@ -569,7 +571,7 @@ async function publishPushedCompletion(params: ResumeFollowupHandoffParams, reco
         await finishReviewedImplementation(job as import('@propr/core').CommentJobData, record.commit_hash, async () => {
             if (await cancellationHold(params, record) || !await params.confirmLease?.() || ownershipLost(params, record))
                 throw new Error('Reviewed coder recovery lost authority');
-        });
+        }, record.worktree_path);
     }
     const published = await publishOwedComment(params, record, recoveredCompletionBody(record), { supersedeFailure: true, verifyIntegration: true });
     if ('done' in published) return published;

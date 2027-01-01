@@ -1,9 +1,9 @@
 import type { ReviewedPlanDispatch } from '../queue/taskQueue.types.js';
 
-export const planFormat = 'Use Markdown headings Scope, Approach, Risks and Tests. Under Scope list intended repository-relative implementation paths (including new files) on one line: "Files: src/example.ts, test/example.test.ts". Do not list the plan itself. Report missing context, do not invent file contents.';
+export const planFormat = 'Use Markdown headings Scope, Approach, Risks and Tests. Under Scope list intended repository-relative implementation paths (including tests, new files and both sides of renames) on one line: "Files: src/example.ts, test/example.test.ts". All changed files must be listed. Do not list the plan itself. Report missing context, do not invent file contents.';
 
 function targets(plan: string) {
-    return (/^Files:[ \t]*(.+)$/im.exec(plan)?.[1] ?? '').split(',').map(path => path.replaceAll('`', '').trim()).filter(Boolean);
+    return (/^(?:[-*] )?(?:\*\*)?Files:(?:\*\*)?[ \t]*(.+)$/im.exec(plan)?.[1] ?? '').split(',').map(path => path.replaceAll('`', '').trim().replace(/^\.\//, '')).filter(Boolean);
 }
 
 export function validPlan(plan: string) {
@@ -14,7 +14,7 @@ export function validPlan(plan: string) {
 /** Same decision before a push, after a push, and when recovering a publication. */
 export function assertReviewedDiff(state: Pick<ReviewedPlanDispatch, 'plan'>, paths: string[]) {
     const intended = new Set(targets(state.plan ?? ''));
-    if (paths.some(path => path.startsWith('.issues/plans/')) || !paths.some(path => intended.has(path))) {
+    if (!paths.length || paths.some(path => path.startsWith('.issues/plans/') || !intended.has(path))) {
         throw new Error('Missing implementation changes in the reviewed scope or unexpected plan edits');
     }
 }

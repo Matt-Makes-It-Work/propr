@@ -182,6 +182,13 @@ export async function prepareIntakeDispatch(job: Job<IssueJobData>, isCurrent?: 
         const retry = await selectRetry(request.issue, {});
         if ('deferred' in retry) throw new Error('Reviewed-plan retry evidence is pending');
         const selectedRetry = 'triggerEventId' in retry && retry.triggerEventId === triggerEvent ? retry.request : null;
+        // Reviewed jobs return before matrix dispatch. Consume this application
+        // before planner spend, while allowing BullMQ to retry the same parent.
+        if (!job.data.durableDispatchId && job.data.legacyPollEventId) {
+            const { redisClient } = await import('./issueJob/config.js');
+            const { claimLegacyPoll } = await import('@propr/core');
+            if (!await claimLegacyPoll(redisClient, job.data)) return false;
+        }
         const retryPrefix = triggerEvent + ':retry:';
         const checkpoint = job.data.reviewedPlan;
         const occurrence = selectedRetry ? retryPrefix + selectedRetry.id
@@ -191,16 +198,37 @@ export async function prepareIntakeDispatch(job: Job<IssueJobData>, isCurrent?: 
             resolveLlmLabel, resolveCustomLabel, getAllCustomLabels: reviewed.getAllCustomLabels ?? getAllCustomLabels,
         }, logger.withCorrelation(job.data.correlationId ?? occurrence));
         const { withReviewedPlanBudget } = await import('./runCostCap.js');
-        const taskId = String(job.id);
+        const identity = { repository: (job.data.repoOwner + '/' + job.data.repoName).toLowerCase(), issue: job.data.number };
+        // The legacy queue reuses its issue job ID across distinct label applications.
+        const taskId = 'reviewed-planner-' + createHash('sha256').update(JSON.stringify([identity.repository, identity.issue, occurrence])).digest('hex');
         const redis = await queue.client;
-        const budget = await withReviewedPlanBudget(job.data, { taskId, redis: {
+        const explicitRetry = Boolean(selectedRetry || ((job.data.durableTriggerEventId || job.data.legacyPollEventId) && request.issue.triggeredById));
+        const row = await db('reviewed_plan_dispatches').where(identity).first('checkpoint');
+        const previous: IssueJobData['reviewedPlan'] = row && JSON.parse(row.checkpoint);
+        const activeCheckpoint = selectedRetry && checkpoint?.occurrence !== occurrence ? undefined : checkpoint;
+        let closed = false;
+        if (previous?.pr && explicitRetry && (!activeCheckpoint || activeCheckpoint.superseded?.[previous.pr])
+            && previous.occurrence.split(':retry:')[0] !== occurrence.split(':retry:')[0]) {
+            const github = await getAuthenticatedOctokit();
+            const { data } = await github.request('GET /repos/{owner}/{repo}/pulls/{pull_number}', {
+                owner: job.data.repoOwner, repo: job.data.repoName, pull_number: previous.pr,
+            });
+            closed = data.state === 'closed';
+        }
+        const prior = new Set(closed ? [] : job.data.costBudgetTaskIds);
+        if (previous && !closed && !previous.implementationHead && previous.stage !== 'code-review'
+            && (previous.occurrence === occurrence || explicitRetry) && (!activeCheckpoint?.pr || activeCheckpoint.pr === previous.pr)) {
+            for (const id of previous.costBudgetTaskIds ?? []) prior.add(id);
+            if (previous.stage === 'coding' && previous.occurrence !== occurrence) prior.add('reviewed-coder-' + reviewedCoderKey(previous));
+        }
+        const budget = await withReviewedPlanBudget({ ...job.data, costBudgetTaskIds: [...prior] }, { taskId, redis: {
             get: key => redis.get(key),
             set: (key, value, _mode, seconds) => redis.set(key, value, { EX: seconds }),
             del: key => redis.del(key),
-        } }, async () => {
+        } }, async costBudgetTaskIds => {
             await reviewed.planIssueIntake(request.issue, request.triggers, undefined, isCurrent, {
-                taskId, occurrence, explicitRetry: Boolean(selectedRetry || ((job.data.durableTriggerEventId || job.data.legacyPollEventId) && request.issue.triggeredById)),
-                checkpoint: selectedRetry && checkpoint?.occurrence !== occurrence ? undefined : checkpoint,
+                taskId, occurrence, explicitRetry, costBudgetTaskIds,
+                checkpoint: activeCheckpoint,
                 owns: isCurrent ? undefined : owns,
                 canResumeCoder: async previous => {
                     const receipt = await queue.getJob('reviewed-coder-' + reviewedCoderKey(previous));

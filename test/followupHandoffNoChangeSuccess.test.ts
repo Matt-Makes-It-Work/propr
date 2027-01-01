@@ -48,6 +48,9 @@ await database.schema.createTable('reviewed_plan_dispatches', table => {
 const labels = new Set(['AI']);
 const writes: string[] = [];
 let application = '100';
+let failLabel: string | undefined;
+const enqueueReview = mock.fn(async (name: string, data: Record<string, unknown>, options: { jobId: string }) =>
+    reviews.set(options.jobId, { name, data }));
 const loadPlan = async () => {
     const row = await database('reviewed_plan_dispatches').first();
     return row && JSON.parse(row.checkpoint);
@@ -69,6 +72,7 @@ await mock.module('@propr/core', {
         loadPrReviewModel: async () => 'reviewer',
         getAuthenticatedOctokit: async () => ({ request: async (route: string, args: { labels?: string[], name?: string }) => {
             if (route.includes('/pulls/')) return { data: implementationPr };
+            if (failLabel && failLabel === (args.labels?.[0] ?? args.name)) throw new Error('Label API unavailable');
             if (route.startsWith('POST')) {
                 assert.equal(reviews.size, 1);
                 labels.add(args.labels![0]);
@@ -81,7 +85,7 @@ await mock.module('@propr/core', {
             return { data: { state: 'open', labels: [...labels] } };
         } }),
         issueQueue: {
-            add: async (name: string, data: Record<string, unknown>, options: { jobId: string }) => reviews.set(options.jobId, { name, data }),
+            add: enqueueReview,
             getJob: async (id: string) => reviews.get(id),
         },
         logger: silentLog,
@@ -516,7 +520,15 @@ test('a pushed reviewed implementation without verified agent completion stays o
     assert.deepEqual(writes, []);
 });
 
-test('a failed post-push promotion resumes with the recorded SHA and starts the opted-out PR’s configured review', async () => {
+async function pushedReviewedImplementation() {
+    await database('reviewed_plan_dispatches').delete();
+    implementationPr.labels = [{ name: 'No-Auto-Ultrafix' }];
+    reviews.clear();
+    enqueueReview.mock.resetCalls();
+    labels.clear();
+    labels.add('AI');
+    writes.length = 0;
+    failLabel = undefined;
     const h = await createHarness();
     const exited = await exitAgent(h, true);
     const job = { ...JSON.parse(exited.job_data), reviewedCoder: { commit: exited.head_sha, occurrence: '100',
@@ -530,9 +542,14 @@ test('a failed post-push promotion resumes with the recorded SHA and starts the 
     await database('reviewed_plan_dispatches').insert({ repository: 'acme/widgets', issue: 42, checkpoint: JSON.stringify({
         issue: 42, stage: 'code-review', branch: job.branchName, occurrence: '100', commit: exited.head_sha, implementationHead: head,
     }) });
+    return { h, job, head };
+}
+
+test('a failed post-push promotion resumes with the recorded SHA and starts the opted-out PR’s configured review', async () => {
+    const { h, job, head } = await pushedReviewedImplementation();
     const { finishReviewedImplementation } = await import('../src/jobs/reviewedImplementation.js');
     promote.mock.mockImplementationOnce(async () => { throw new Error('verification unavailable'); });
-    await assert.rejects(finishReviewedImplementation(job, head, async () => {}), /verification unavailable/);
+    await assert.rejects(finishReviewedImplementation(job, head, async () => {}, h.fx.wt), /verification unavailable/);
     assert.equal(reviews.size, 0);
     const summary = await recoverInterruptedFollowupHandoffs(h.deps as never);
     assert.equal(summary.published, 1);
@@ -542,14 +559,44 @@ test('a failed post-push promotion resumes with the recorded SHA and starts the 
     assert.deepEqual(writes, ['AI-done', 'remove:AI']);
     assert.deepEqual([...labels], ['AI-done']);
     implementationPr.labels = [];
-    await finishReviewedImplementation(job, head, async () => {});
+    await finishReviewedImplementation(job, head, async () => {}, h.fx.wt);
     assert.equal(reviews.size, 1);
     assert.deepEqual(writes, ['AI-done', 'remove:AI']);
     labels.add('AI');
+    application = '';
+    await assert.rejects(finishReviewedImplementation(job, head, async () => {}, h.fx.wt), /Cannot verify the reviewed issue trigger/);
     application = '101';
-    await finishReviewedImplementation(job, head, async () => {});
+    await finishReviewedImplementation(job, head, async () => {}, h.fx.wt);
     assert.equal(labels.has('AI'), true, 'a new trigger must not be released by the old completion');
     application = '100';
-    await finishReviewedImplementation(job, head, async () => {});
+    await finishReviewedImplementation(job, head, async () => {}, h.fx.wt);
     assert.deepEqual(writes, ['AI-done', 'remove:AI', 'remove:AI'], 'resume between adding done and removing the original trigger');
+});
+
+test('reviewed completion retries failed label writes from the pushed handoff without requeuing review', async () => {
+    const { h } = await pushedReviewedImplementation();
+    labels.add('AI-processing');
+    for (const [failed, successful] of [
+        ['AI-done', []],
+        ['AI-processing', ['AI-done']],
+        ['AI', ['AI-done', 'remove:AI-processing']],
+    ] as const) {
+        failLabel = failed;
+        const summary = await recoverInterruptedFollowupHandoffs(h.deps as never);
+        assert.equal(summary.errors, 1);
+        assert.equal(summary.published, 0);
+        assert.equal((await loadFollowupHandoff({ database }, KEY))?.phase, 'pushed');
+        assert.equal((await loadPlan()).reviewStarted, true);
+        assert.deepEqual(writes, successful);
+        assert.deepEqual(h.octokit.mutations, []);
+        assert.deepEqual(h.stateManager.transitions, []);
+        assert.ok(labels.has('AI'));
+    }
+    failLabel = undefined;
+    assert.equal((await recoverInterruptedFollowupHandoffs(h.deps as never)).published, 1);
+    assert.equal(enqueueReview.mock.callCount(), 1);
+    assert.deepEqual(writes, ['AI-done', 'remove:AI-processing', 'remove:AI']);
+    assert.deepEqual([...labels], ['AI-done']);
+    assert.deepEqual(h.stateManager.transitions, ['completed']);
+    assert.equal(await loadFollowupHandoff({ database }, KEY), undefined);
 });

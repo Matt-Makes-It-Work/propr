@@ -53,6 +53,7 @@ await mock.module('@propr/core', {
         ...core,
         db: database,
         logger: silentLog,
+        reviewedPlanForPr: async () => undefined,
         pushBranch: async (worktreePath: string, branchName: string) => {
             git(worktreePath, 'push', 'origin', `HEAD:refs/heads/${branchName}`);
             pushes.push(git(worktreePath, 'rev-parse', 'HEAD'));

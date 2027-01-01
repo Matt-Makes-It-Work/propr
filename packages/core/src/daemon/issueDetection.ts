@@ -190,30 +190,24 @@ async function processLegacyDetectedIssue(
     // again, and the poller comes back), and the dedupe window it took is
     // released, so that redelivery reaches the claim again and either finds
     // the job queued or reclaims the command.
-    const { status: claimStatus, claimed: pendingCommand } = await claimPendingIssueCommand(redisClient, issue, { storedJobData });
-    if (claimStatus === 'in_flight') {
-        correlatedLogger.info({ issueNumber: issue.number, repository: repoFullName }, 'A plugin command claimed for this issue is still being queued; leaving the delivery for later');
-        await redisClient.eval(RELEASE_OWNED_DEDUPE_SCRIPT, 1, dedupeKey, correlationId).catch((releaseError: unknown) => {
-            correlatedLogger.warn({ issueNumber: issue.number, repository: repoFullName, error: (releaseError as Error).message }, 'Could not release the issue dedupe window; the redelivery waits for it to run out');
-        });
-        throw new Error(`A plugin command claimed for issue ${repoFullName}#${issue.number} is still being queued; the label delivery is settled by a later delivery`);
-    }
-
     try {
-        const receipt = await pollReceipt(redisClient, issue, !!pendingCommand);
-        if (!receipt) return { status: 'ignored', reason: 'duplicate_delivery' };
+        const { status: claimStatus, claimed: pendingCommand } = await claimPendingIssueCommand(redisClient, issue, { storedJobData });
+        if (claimStatus === 'in_flight') {
+            throw new Error(`A plugin command claimed for issue ${repoFullName}#${issue.number} is still being queued; the label delivery is settled by a later delivery`);
+        }
         const timestamp = Date.now();
         const strategy = issuePlanningStrategy(issue.labels);
         const needsIntake = !pendingCommand && (strategy !== 'reviewed-plan' || !await (await import('./intakePlanning.js')).hasReviewedPlanOwner(issue));
-        if (needsIntake && strategy === 'reviewed-plan' && !receipt.legacyPollEventId) {
+        if (needsIntake && strategy === 'reviewed-plan' && issue.legacyPollEventId === undefined) {
             const evidence = await readTriggerApplicationEvidence({ octokit: await getAuthenticatedOctokit(),
                 owner: issue.repoOwner, repo: issue.repoName, issueNumber: issue.number, targetLabels: [triggeringLabel], staleMarkers: allExcludeLabels });
             if (!evidence.activeApplicationId || !evidence.actor || evidence.staleSinceApplied
                 || !authorizeTrigger({ ...issue, triggeredBy: evidence.actor.login }, repoFullName, correlatedLogger))
                 throw new Error('Cannot bind reviewed-plan intake to the authorized label application');
-            receipt.legacyPollEventId = evidence.activeApplicationId;
             issue = { ...issue, triggeredBy: evidence.actor.login, triggeredById: evidence.actor.userId, legacyPollEventId: evidence.activeApplicationId };
         }
+        const receipt = await pollReceipt(redisClient, issue, !!pendingCommand);
+        if (!receipt) return { status: 'ignored', reason: 'duplicate_delivery' };
         const issueJob = {
             ...receipt,
             ...(needsIntake && { intakePlanning: { strategy, issue: { ...issue, renewedTrigger: triggeringLabel }, triggers: primaryProcessingLabels } }),
@@ -266,6 +260,9 @@ async function processLegacyDetectedIssue(
         return { status: 'accepted', billing: { seatConsumed: queuedSeatConsumed(issue, pendingCommand, carried) } };
 
     } catch (error) {
+        await redisClient.eval(RELEASE_OWNED_DEDUPE_SCRIPT, 1, dedupeKey, correlationId).catch((releaseError: unknown) => {
+            correlatedLogger.warn({ issueNumber: issue.number, repository: repoFullName, error: (releaseError as Error).message }, 'Could not release the issue dedupe window; the redelivery waits for it to run out');
+        });
         handleError(error, `Failed to add issue ${issue.number} to queue`, { correlationId });
         throw error;
     }

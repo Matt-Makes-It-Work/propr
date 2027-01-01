@@ -29,6 +29,7 @@ interface Fixture {
     /** PR fields every read after the first one returns, as if another actor pushed meanwhile. */
     prAfterFirstRead?: Record<string, unknown>;
     workflow?: string;
+    planBlob?: string | null;
     files: Array<{ filename: string }>;
 }
 
@@ -73,6 +74,11 @@ function fakeGitHub(state: Fixture) {
                 case 'GET /repos/{owner}/{repo}/issues/{issue_number}':
                     if (state.issueError) throw Object.assign(new Error('issues down'), { status: 502 });
                     return { data: { labels: (state.issueLabels[Number(params.issue_number)] ?? []).map(name => ({ name })) } };
+                case 'GET /repos/{owner}/{repo}/git/trees/{tree_sha}':
+                    assert.equal(params.tree_sha, HEAD);
+                    if (state.planBlob === undefined) throw new Error('Tree unavailable');
+                    if (state.planBlob === null) return { data: { tree: [] } };
+                    return { data: { tree: [{ path: '.issues/plans/42/plan.md', mode: '100644', type: 'blob', sha: state.planBlob }] } };
                 case 'GET /repos/{owner}/{repo}/contents/{path}':
                     if (state.workflow === undefined) throw Object.assign(new Error('Not Found'), { status: 404 });
                     return { data: { type: 'file', encoding: 'base64', size: state.workflow.length, content: Buffer.from(state.workflow).toString('base64') } };
@@ -114,6 +120,7 @@ async function evaluate(state: Fixture, deps: Partial<Deps> = {}, spelling: [own
         loadUltrafixState: async () => null,
         loadActiveWork: async () => ({ activeTasks: [], queuedJobs: [] }),
         loadRatingGoal: async () => 8,
+        loadReviewedPlan: async () => undefined,
         now: () => NOW,
         ...deps,
     });
@@ -309,6 +316,78 @@ test('ai_review gate: no review, stale head, below goal and goal reached', async
 
     const unreadable = (await evaluate(fixture(), { loadReviewScores: async () => { throw new Error('db down'); } })).result;
     assert.equal(gateOf(unreadable, 'ai_review').reason, 'review_scores_unavailable');
+});
+
+test('reviewed-plan readiness requires a passing review and the approved plan at this exact head', async () => {
+    const state = fixture({ pr: { labels: ['auto-merge'], base: { ref: 'main', sha: 'base' } }, planBlob: 'approved' });
+    const run = async (rows: ScoreFact[]) => (await evaluate(state, {
+        loadReviewedPlan: async () => ({ issue: 42, blob: 'approved' }),
+        loadRatingGoal: async () => 7,
+        loadReviewScores: async () => rows,
+        observations: { get: async () => JSON.stringify({ base: 'base', tree: 'expected' }) },
+    })).result;
+    const missing = await run([]);
+    assert.equal(missing.verdict, 'waiting');
+    assert.equal(missing.autoMerge.eligible, 'transient');
+    assert.equal(gateOf(missing, 'ai_review').reason, 'no_review');
+    const stale = await run([score({ head_sha: OLD_HEAD })]);
+    assert.equal(stale.autoMerge.reason, 'review_unavailable');
+    assert.equal(gateOf(stale, 'ai_review').reason, 'review_stale_head');
+    const low = await run([score({ score: 7, goal: 7, goal_reached: true })]);
+    assert.equal(low.review?.goal, 8);
+    assert.equal(low.autoMerge.reason, 'review_failed');
+    assert.equal(low.verdict, 'blocked');
+    const passing = [score({ score: 8 })];
+    const ready = await run(passing);
+    assert.equal(ready.autoMerge.eligible, 'eligible');
+    assert.equal(ready.verdict, 'ready');
+    state.planBlob = 'changed';
+    const changed = await run(passing);
+    assert.equal(changed.autoMerge.reason, 'reviewed_plan_changed');
+    assert.equal(changed.verdict, 'blocked');
+    state.planBlob = undefined;
+    const unavailable = await run(passing);
+    assert.equal(unavailable.autoMerge.reason, 'reviewed_plan_unavailable');
+    assert.equal(unavailable.verdict, 'unknown');
+});
+
+test('manual readiness verifies the reviewed plan without requesting auto-merge or reading its policy', async () => {
+    const noRequest = { eligible: 'ineligible', reason: 'no_auto_merge_label', policy: null };
+    const run = async (planBlob: Fixture['planBlob'], loadReviewedPlan: Deps['loadReviewedPlan'], reads: number) => {
+        const { result, github } = await evaluate(fixture({ planBlob }), { loadReviewedPlan });
+        assert.deepEqual(result.autoMerge, noRequest);
+        assert.equal(github.calls.filter(call => call.includes('/git/trees/')).length, reads);
+        assert.ok(!github.calls.some(call => call.includes('/contents/')));
+        return result;
+    };
+    const approved = async () => ({ issue: 42, blob: 'approved' });
+    assert.equal((await run('approved', approved, 1)).verdict, 'ready');
+    for (const blob of [null, 'changed']) {
+        const changed = await run(blob, approved, 1);
+        assert.equal(changed.verdict, 'blocked');
+        assert.deepEqual(changed.blockingReasons, ['reviewed_plan_changed']);
+    }
+    const unavailable = await run(undefined, approved, 1);
+    assert.equal(unavailable.verdict, 'unknown');
+    assert.deepEqual(unavailable.waitingReasons, ['reviewed_plan_unavailable']);
+    // Pending includes superseded plans that must stay on hold even if the approved file survives.
+    const held = await run('approved', async () => 'pending', 0);
+    assert.equal(held.verdict, 'unknown');
+    assert.deepEqual(held.waitingReasons, ['reviewed_plan_unavailable']);
+    const unreadable = await run('approved', async () => { throw new Error('db down'); }, 0);
+    assert.equal(unreadable.verdict, 'unknown');
+    assert.ok(unreadable.waitingReasons.includes('reviewed_plan_unavailable'));
+    assert.equal((await run(undefined, async () => undefined, 0)).verdict, 'ready');
+});
+
+test('direct and inherited auto-merge requests share a single plan check with readiness', async () => {
+    const loadReviewedPlan = async () => ({ issue: 42, blob: 'approved' });
+    for (const request of [{ pr: { labels: ['auto-merge'] } }, { pr: { body: 'Closes #42' }, issueLabels: { 42: ['auto-merge'] } }]) {
+        const { result, github } = await evaluate(fixture({ ...request, planBlob: null }), { loadReviewedPlan });
+        assert.equal(github.calls.filter(call => call.includes('/git/trees/')).length, 1);
+        assert.equal(result.verdict, 'blocked');
+        assert.deepEqual(result.autoMerge, { eligible: 'ineligible', reason: 'reviewed_plan_changed', policy: 'armed' });
+    }
 });
 
 test('ultrafix gate: active, failed, unavailable, pending and succeeded loops', async () => {

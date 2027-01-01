@@ -5,6 +5,7 @@ import { detectVerifiedBotUsername, getAuthenticatedOctokit, logger, readTrigger
 export async function publishOwnedLabels(
     data: IssueJobData,
     recordAppTrigger: (key: string) => Promise<void>,
+    canRemove?: () => Promise<boolean>,
 ): Promise<boolean> {
     if (!data.durableLabels) return true;
     const trigger = data.triggeringLabel;
@@ -20,6 +21,7 @@ export async function publishOwnedLabels(
         logger: logger.withCorrelation(data.correlationId ?? 'durable-dispatch'),
     };
     for (const label of data.durableLabels.remove ?? []) {
+        if (canRemove && !await canRemove()) return false;
         if (!await safeRemoveLabel(context, label)) throw new Error(`Could not clear ${label} for accepted issue dispatch`);
     }
     for (const label of data.durableLabels.add) {

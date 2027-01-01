@@ -50,6 +50,16 @@ const CREATED_AT = new Date('2026-10-06T12:00:00.000Z');
 describe('review score persistence', () => {
     let database: Knex;
 
+    test('reviewed-plan standalone reviews enforce the fork floor and any stricter goal', () => {
+        for (const [manualGoal, score, goal, reached] of [[7, 7, 8, false], [7, 8, 8, true], [9, 8, 9, false]] as const) {
+            const [row] = buildReviewScoreInputs([result(reviewBody(score, 0, 0))], {
+                repository: 'acme/repo', pullRequestNumber: 40, taskId: 'review', reviewedImplementation: true, manualGoal,
+            });
+            assert.equal(row.goal, goal);
+            assert.equal(row.goalReached, reached);
+        }
+    });
+
     beforeEach(async () => {
         await database?.destroy();
         database = knex({ client: 'better-sqlite3', connection: { filename: ':memory:' }, useNullAsDefault: true });

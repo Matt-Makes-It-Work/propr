@@ -207,6 +207,20 @@ export class RunCostGuard implements ActiveRunCostCap {
         return this.checking;
     }
 
+    /** After the calls settle, reconcile their final rows with the streamed
+     * usage, retaining the stop estimate if a cap cut off the last response. */
+    async settleUsage(persist: (costUsd: number) => Promise<void>): Promise<void> {
+        if (!this.resolvedCap || (!this.finished.length && !this.exceededSnapshot)) return;
+        if (this.live.size) throw new Error('Cannot settle usage while analysis is running');
+        const recorded = await this.readRecordedStrict();
+        const snapshot = await this.snapshot(this.resolvedCap, recorded);
+        const gap = Math.max(snapshot.spentUsd, this.exceededSnapshot?.spentUsd ?? 0) - recorded.totalUsd;
+        if (gap > 0) await persist(gap);
+        // The aggregate adjustment does not have a session ID. Retaining its
+        // individual tallies would charge them again at the next admission.
+        this.finished.length = 0;
+    }
+
     close(): void {
         this.stopTimer();
         this.live.clear();

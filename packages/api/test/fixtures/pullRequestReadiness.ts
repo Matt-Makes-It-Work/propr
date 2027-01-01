@@ -45,6 +45,7 @@ export const readOnlyStandIns: Omit<PullRequestReadinessDeps, 'loadReviewScores'
   loadUltrafixState: async () => null,
   loadActiveWork: async () => ({ activeTasks: [], queuedJobs: [] }),
   loadRatingGoal: async () => 8,
+  loadReviewedPlan: async () => undefined,
   now: () => Date.parse('2026-11-12T12:00:00.000Z'),
 };
 

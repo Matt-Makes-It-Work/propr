@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { after, beforeEach, mock, test } from 'node:test';
 import knex from 'knex';
-import { mkdtemp, writeFile, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, writeFile, rm } from 'node:fs/promises';
 import { randomBytes } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -37,6 +37,7 @@ git(seed, 'push', path.join(root, 'fork.git'), 'contribution');
 // GitHub's PR refs make the contribution commit available in the upstream repository.
 git(seed, 'push', 'origin', 'HEAD:refs/pull/42/head');
 
+let planBlob: string | undefined;
 let probeError: Error | undefined;
 let finalPushError: Error | undefined;
 let continuationPushError: Error | undefined;
@@ -51,6 +52,8 @@ const repoPath = (owner: string) => path.join(root, owner === 'upstream' ? 'upst
 await mock.module('@propr/core', { namedExports: {
     ...pushSalvageExports,
     db: database,
+    reviewedPlanForPr: async (repository: string, pr: number) => planBlob && repository === 'upstream/project' && pr === 42
+        ? { stage: 'code-review', issue: 17, branch: 'release', blob: planBlob } : undefined,
     logger: { warn: () => undefined },
     getAuthenticatedOctokit: async () => octokit,
     getRepoUrl: ({ repoOwner }: { repoOwner: string }) => repoPath(repoOwner),
@@ -166,6 +169,7 @@ beforeEach(async () => {
     git(repoPath('upstream'), 'update-ref', '-d', 'refs/heads/propr/continuation-pr-42');
     git(repoPath('upstream'), 'update-ref', 'refs/heads/release', baseSha);
     git(repoPath('contributor'), 'update-ref', 'refs/heads/contribution', sourceSha);
+    planBlob = undefined;
     calls = []; prs = []; comments = []; probeError = undefined; finalPushError = undefined;
     loseCreateResponse = false; failComment = false; failPRCreate = false; createAttempts = 0; continuationPushError = undefined; authError = undefined;
 });
@@ -377,6 +381,31 @@ test('preparation rejects a rewritten head even when the captured commit remains
     assert.ok(calls.some(c => c.operation === 'cleanup'));
     assert.ok(!calls.some(c => c.operation === 'git' && (c.args as string[]).includes('--dry-run')));
     assert.equal(await findPRContinuation(ref), undefined);
+});
+
+test('later fixes must preserve the reviewed plan in the branch being pushed', async () => {
+    const publication = session({ ...source, head: { ref: 'release', sha: baseSha, repo: { owner: { login: 'upstream' }, name: 'project' } } });
+    const { worktreeInfo: { worktreePath: wt } } = await publication.prepare('reviewed');
+    const plan = '.issues/plans/17/plan.md';
+    await mkdir(path.dirname(path.join(wt, plan)), { recursive: true });
+    await writeFile(path.join(wt, plan), 'Approved plan');
+    git(wt, 'add', plan);
+    git(wt, 'commit', '-m', 'Plan');
+    planBlob = git(wt, 'rev-parse', 'HEAD:' + plan);
+    const valid = await implement(wt);
+    await publication.push(wt);
+    const pushes = calls.filter(call => call.operation === 'forkPush');
+    assert.equal((pushes[0].args as { options: { rebaseOnNonFastForward: boolean } }).options.rebaseOnNonFastForward, false);
+    await writeFile(path.join(wt, plan), 'Changed');
+    git(wt, 'commit', '-am', 'Alter plan');
+    const push = () => publication.push(wt, undefined, { salvage: { taskId: 'fix' } });
+    await assert.rejects(push(), /changed or removed the reviewed plan/);
+    git(wt, 'rm', plan);
+    git(wt, 'commit', '-m', 'Delete plan');
+    git(wt, 'checkout', '--detach', valid);
+    await assert.rejects(push(), /changed or removed the reviewed plan/);
+    assert.equal(git(repoPath('upstream'), 'rev-parse', 'release'), valid);
+    assert.equal(calls.filter(call => call.operation === 'forkPush').length, 1);
 });
 
 test('same-repository permission failures never create a fork continuation', async () => {

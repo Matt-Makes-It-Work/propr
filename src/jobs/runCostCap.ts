@@ -171,21 +171,22 @@ export async function issueRunCostCapTarget(
 /** Planning and its coder share the issue budget. The coder resolves workflow and
  * instance policy itself, so a default never becomes a higher-priority override. */
 export async function withReviewedPlanBudget(data: IssueJobData, { taskId, redis }: { taskId: string; redis: CostCapRedisClient },
-    plan: () => Promise<void>, deps = defaultRunCostCapDeps) {
+    plan: (costBudgetTaskIds: string[]) => Promise<void>, deps = defaultRunCostCapDeps) {
     const target = await issueRunCostCapTarget(data, { taskId, correlatedLogger: logger.withCorrelation(data.correlationId ?? taskId) },
         async () => await getAuthenticatedOctokit() as unknown as CommentOctokit, {
             findSubmission: findIssueSubmission,
             readOverride: (repository, issue) => readIssueCostCapOverride(repository, issue, redis),
             readPlanBudget: (repository, issue) => readIssuePlanBudget(repository, issue, redis),
         });
-    await withRunCostCap(target, plan, issueRunCostCapDeps(db, {
+    const costBudgetTaskIds = [...new Set([...(target.budgetTaskIds ?? []), taskId])];
+    await withRunCostCap(target, () => plan(costBudgetTaskIds), issueRunCostCapDeps(db, {
         ...deps,
         storeCap: (id, cap, budgetTaskIds) => storeResolvedRunCostCap(id, cap ? { ...cap, budgetTaskIds } : null, redis),
     }));
     return {
         maxCostUsd: parseCostCapUsd(target.override, 'maxCostUsd'),
         planBudgetUsd: parseCostCapUsd(target.planBudget, 'planBudget'),
-        costBudgetTaskIds: [...new Set([...(target.budgetTaskIds ?? []), taskId])],
+        costBudgetTaskIds,
     };
 }
 

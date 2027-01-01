@@ -34,7 +34,7 @@ export async function autoUltrafixOnOpen(params: StartParams, createdByPropr = f
             if (!confirmed) throw new Error('Reviewed UltraFix startup was superseded');
         };
         if (data.state !== 'open' || data.draft || isEpicBranch(data.head.ref)
-            || data.labels.some(label => (label.name.toLowerCase() === 'no-auto-ultrafix' || (!pending && label.name.toLowerCase() === 'ultrafix')))) return;
+            || data.labels.some(label => (label.name.toLowerCase() === 'no-auto-ultrafix' || (!reviewed && label.name.toLowerCase() === 'ultrafix')))) return;
         if (!createdByPropr && !await hasValidTriggerLabel(data.labels)) return;
         if (await redisClient.get(marker) === data.head.sha) return;
         const previous = await loadState(redisClient, owner, repo, pr);
@@ -66,7 +66,7 @@ export async function autoUltrafixOnOpen(params: StartParams, createdByPropr = f
         }
         await assertCurrent?.();
         const workEpoch = pending ? Number(pending) : await invalidateUltrafixAutomaticWork(redisClient, owner, repo, pr);
-        const settings = { goal, maxCycles, pauseSeconds, ...roles, validation, reviewPanelSize, workEpoch };
+        const settings = { goal: reviewed ? Math.max(8, goal) : goal, maxCycles, pauseSeconds, ...roles, validation, reviewPanelSize, workEpoch };
         if (reviewed && !pending) await redisClient.set(pendingKey, String(workEpoch), 'EX', AUTO_OPEN_MARKER_TTL_SECONDS);
         const assertStartupCurrent = async () => {
             if (reviewed && await getUltrafixAutomaticWorkEpoch(redisClient, owner, repo, pr) !== workEpoch)

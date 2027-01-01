@@ -407,7 +407,7 @@ async function publishPostExecution(params: PostExecutionParams, taskUrl: string
         if (job.data.reviewedCoder) {
             if (!commitResult?.commitHash || partial || !state.worktreeInfo) throw new Error('Reviewed implementation is incomplete');
             const { finishReviewedImplementation } = await import('./reviewedImplementation.js');
-            await finishReviewedImplementation(job.data, commitResult.commitHash, assertCurrent);
+            await finishReviewedImplementation(job.data, commitResult.commitHash, assertCurrent, state.worktreeInfo.worktreePath);
             reviewDigestSection = await followUpReviewDigestSection({ taskId, worktreePath: state.worktreeInfo.worktreePath,
                 commitHash: commitResult.commitHash, validation: state.claudeResult.repositoryValidationResult,
                 review: params.review, correlatedLogger });

@@ -1,6 +1,6 @@
 import { cleanupWorktree, createHooklessGit, createWorktreePushSalvageOperations, getAuthenticatedOctokit, getRepoUrl, logger, salvageFailedPush } from '@propr/core';
 import type { PushSalvageEvent } from '@propr/core';
-import { createPullRequestHeadWorktree, isRebaseConflictPushError, pushPullRequestHeadBranch } from './prGitOperations.js';
+import { createPullRequestHeadWorktree, isRebaseConflictPushError, pushPullRequestHeadBranch, ReviewedPlanChangedError } from './prGitOperations.js';
 import type { PublicationCompletion } from './prCommentPostExecution.js';
 import { resolvePullRequestGitTarget } from './prGitTarget.js';
 import {
@@ -229,6 +229,7 @@ export class PullRequestPublication {
         try {
             return await this.pushOnce(worktreePath, completion, options);
         } catch (error) {
+            if (error instanceof ReviewedPlanChangedError) throw error;
             const integrated = await this.tryIntegrateConflicts(worktreePath, error, options.integrateConflicts);
             if (integrated) return integrated;
             if (!options.salvage) throw error;
@@ -282,6 +283,7 @@ export class PullRequestPublication {
         if (!this.continuation) {
             try {
                 return await pushPullRequestHeadBranch({
+                    pullRequestNumber: this.ref.pullRequestNumber,
                     worktreePath,
                     target: this.target,
                     authToken: token,

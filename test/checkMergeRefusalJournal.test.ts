@@ -12,8 +12,16 @@ import { beforeEach, mock, test } from 'node:test';
  * facts stubbed.
  */
 const log = { info() {}, warn() {}, error() {}, debug() {}, withCorrelation: () => log };
-let planning = false;
-await mock.module('../packages/core/src/daemon/intakePlanning.js', { namedExports: { reviewedPlanForPr: async () => planning ? { stage: 'coding' } : undefined } });
+let plan: { stage: string; commit?: string; implementationHead?: string; issue?: number; blob?: string } | undefined;
+const entry = { path: '.issues/plans/4071/plan.md', mode: '100644', type: 'blob', sha: 'approved' };
+const readTree = mock.fn(async (_route: string, _params: Record<string, unknown>) => ({ data: { tree: [entry] } }));
+const githubAuth = await import('../packages/core/src/auth/githubAuth.js');
+await mock.module('../packages/core/src/auth/githubAuth.js', {
+    namedExports: { ...githubAuth, getAuthenticatedOctokit: async () => ({ request: readTree }) },
+});
+await mock.module('../packages/core/src/daemon/intakePlanning.js', { namedExports: { reviewedPlanForPr: async () => plan } });
+const inheritedReview = mock.fn(async () => true);
+await mock.module('../packages/core/src/webhook/cleanBranchReview.js', { namedExports: { inheritsCleanBranchReview: inheritedReview } });
 await mock.module('../packages/core/src/utils/logger.js', { defaultExport: log });
 await mock.module('../packages/core/src/db/connection.js', { namedExports: { db: {}, closeConnection: async () => {} } });
 
@@ -64,6 +72,9 @@ await mock.module('../packages/core/src/services/autoMergeGate.js', {
 const { reevaluatePRAutoMerge } = await import('../packages/core/src/webhook/checkRunHandler.js');
 
 beforeEach(() => {
+    plan = undefined;
+    readTree.mock.resetCalls();
+    inheritedReview.mock.resetCalls();
     pr.info = {
         state: 'open', hasLabel: false, isDraft: false, baseBranch: 'main', headBranch: '4071-feature', headSha: HEAD,
         mergeable: true, mergeableState: 'clean', hasUltrafixLabel: false, hasActiveUltrafixLoop: false, ultrafixCompletionStatus: null,
@@ -169,17 +180,51 @@ test('a refusal decided before the labels on a PR that requests auto-merge carri
 });
 
 test('a manually readied plan cannot merge on green CI while its implementation is pending', async () => {
-    planning = true;
-    try {
+    plan = { stage: 'coding' };
+    assert.equal(await evaluate(), 'inconclusive');
+    assert.equal(mergePR.mock.callCount(), 0);
+});
+
+for (const direct of [false, true]) {
+    test(`reviewed implementation requires a passing current-head review with ${direct ? 'a PR' : 'an inherited issue'} label`, async () => {
+        plan = { stage: 'code-review', commit: 'plan', implementationHead: 'earlier-implementation', issue: 4071, blob: entry.sha };
+        pr.info.hasLabel = direct;
+        pr.issueLabel = !direct;
+        pr.info.baseSha = 'base';
+        const passing = { task_id: 'manual', head_sha: HEAD, score: 8, goal: 7, goal_reached: true, blocker_count: 0 };
+        for (const scores of [
+            [], [{ ...passing, head_sha: plan.implementationHead }],
+            [{ ...passing, score: 7 }], [{ ...passing, blocker_count: 1 }, passing],
+            [{ ...passing, goal_reached: false }], [{ ...passing, goal: 9 }],
+        ]) {
+            recordAutoMergeDecisionEvent.mock.resetCalls();
+            pr.scores = async () => scores;
+            await evaluate();
+            assert.equal(mergePR.mock.callCount(), 0);
+            assert.deepEqual(recorded(), refused(scores[0]?.head_sha === HEAD ? 'review_failed' : 'review_unavailable'));
+        }
+        assert.equal(inheritedReview.mock.callCount(), 0, 'a base update cannot inherit an earlier implementation review');
+        pr.scores = async () => [passing];
+        for (const tree of [[], [{ ...entry, sha: 'rewritten' }], [{ ...entry, path: 'moved.md' }], [{ ...entry, mode: '120000' }]]) {
+            readTree.mock.mockImplementationOnce(async () => ({ data: { tree } }));
+            recordAutoMergeDecisionEvent.mock.resetCalls();
+            await evaluate();
+            assert.deepEqual(recorded(), refused('reviewed_plan_changed'));
+        }
+        readTree.mock.mockImplementationOnce(async () => { throw new Error('GitHub unavailable'); });
         assert.equal(await evaluate(), 'inconclusive');
         assert.equal(mergePR.mock.callCount(), 0);
-    } finally {
-        planning = false;
-    }
-});
+        assert.equal(await evaluate(), 'resolved');
+        assert.equal(mergePR.mock.callCount(), 1);
+        assert.deepEqual(readTree.mock.calls.at(-1)!.arguments, [
+            'GET /repos/{owner}/{repo}/git/trees/{tree_sha}', { owner: 'integry', repo: 'propr', tree_sha: HEAD, recursive: '1' },
+        ]);
+    });
+}
 
 test('a merge still records one merged decision', async () => {
     assert.equal(await evaluate(), 'resolved');
+    assert.equal(readTree.mock.callCount(), 0);
     assert.equal(mergePR.mock.callCount(), 1);
     assert.deepEqual(recorded(), [{ action: 'merged', reason: 'armed', arm: true, headSha: HEAD }]);
 });

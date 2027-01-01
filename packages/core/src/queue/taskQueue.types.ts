@@ -157,6 +157,8 @@ export interface IssueJobData extends RepositoryWorkflowDeferralData, AgentCapac
 
 /** Checkpoint stored by the owning parent job in its existing runtime payload. */
 export interface ReviewedPlanDispatch {
+    /** Keep the PR gate on earlier closed drafts if a maintainer reopens one. */
+    superseded?: Record<string, ReviewedPlanDispatch>;
     occurrence: string;
     repository: string;
     issue: number;
@@ -178,6 +180,7 @@ export interface ReviewedPlanDispatch {
     commit?: string;
     blob?: string;
     pr?: number;
+    costBudgetTaskIds?: string[];
     startedWork?: string[];
     workResults?: Record<string, string>;
     reviews?: Record<string, string[]>;

@@ -12,7 +12,7 @@ import { readEpicPlanCompletion, type EpicPlanCompletion } from '../services/epi
 import type { AutoMergeDecision } from '../workflow/autoMergePolicy.js';
 import { db } from '../db/connection.js';
 import { loadPullRequestScoreHistory } from '../services/reviewScoreStore.js';
-import { getUltrafixStateRedis, readLinkedIssueAutoMergeLabel, type PRAutoMergeInfo } from './checkRunHelpers.js';
+import { getUltrafixStateRedis, readLinkedIssueAutoMergeLabel, type CheckSignalsOctokit, type PRAutoMergeInfo } from './checkRunHelpers.js';
 import { headReviewVerdict, type HeadReview, type ReviewScoreFact } from './pullRequestReadinessGates.js';
 
 /**
@@ -35,11 +35,25 @@ export type AutoMergeEvaluationOutcome = 'resolved' | 'inconclusive';
  */
 export type AutoMergeEligibility = 'eligible' | 'ineligible' | 'transient';
 
+type ReviewedPlan = { issue: number; blob?: string };
+
+/** CI can arrive independently of the PR webhook, even after someone marks a plan ready. */
+export async function reviewedPlanStatus(repository: string, number: number, sha: string, branch?: string): Promise<ReviewedPlan | 'pending' | undefined> {
+    const { reviewedPlanForPr } = await import('../daemon/intakePlanning.js');
+    const plan = await reviewedPlanForPr(repository, number, branch, sha);
+    if (!plan) return undefined;
+    if (plan.hold || plan.stage !== 'code-review' || plan.commit === sha) return 'pending';
+    return { issue: plan.issue, blob: plan.blob };
+}
+
 export interface AutoMergeEligibilityContext {
     owner: string;
     repoName: string;
     prNumber: number;
     prInfo: PRAutoMergeInfo;
+    /** A reviewed implementation needs a passing round on this exact commit. */
+    reviewedPlan?: ReviewedPlan | 'pending' | null;
+    octokit?: CheckSignalsOctokit;
     log: ReturnType<typeof logger.withCorrelation>;
     /** Linked-issue label reader; defaults to {@link readLinkedIssueAutoMergeLabel} with the App identity. */
     readLinkedIssueLabel?: (owner: string, repoName: string, prNumber: number) => Promise<boolean | null>;
@@ -58,17 +72,17 @@ export interface AutoMergeEligibilityContext {
 }
 
 /** The newest stored review of the head, judged against its own goal or the instance `ultrafix_rating_goal`. */
-export async function readHeadReviewFromScores(repository: string, prNumber: number, headSha: string, baseSha?: string): Promise<HeadReview | null> {
+export async function readHeadReviewFromScores(repository: string, prNumber: number, headSha: string, baseSha?: string, reviewedImplementation = false): Promise<HeadReview | null> {
     const scores = await loadPullRequestScoreHistory(db, repository, prNumber) as unknown as ReviewScoreFact[];
     const previous = scores.at(-1)?.head_sha;
-    if (baseSha && previous && !scores.some(row => row.head_sha === headSha)
+    if (!reviewedImplementation && baseSha && previous && !scores.some(row => row.head_sha === headSha)
         && await inheritsCleanBranchReview(getAuthenticatedOctokit, getUltrafixStateRedis(), repository, prNumber, previous, headSha, baseSha)) {
         headSha = previous;
     }
     if (!scores.some(row => row.head_sha === headSha)) return null;
     // Loaded on demand: the settings module pulls in the queue, which most callers never need here.
     const { loadUltrafixRatingGoal } = await import('../config/configManagerUltrafix.js');
-    return headReviewVerdict(scores, headSha, await loadUltrafixRatingGoal());
+    return headReviewVerdict(scores, headSha, await loadUltrafixRatingGoal(), reviewedImplementation);
 }
 
 async function readEpicCompletionFromPlan(repository: string, prNumber: number, headBranch: string): Promise<EpicPlanCompletion> {
@@ -100,6 +114,8 @@ export type AutoMergeEligibilityReason =
     | 'ultrafix_not_succeeded'
     | 'review_failed'
     | 'review_unavailable'
+    | 'reviewed_plan_changed'
+    | 'reviewed_plan_unavailable'
     | 'epic_incomplete'
     | 'epic_progress_unavailable'
     | 'epic_without_label'
@@ -130,9 +146,41 @@ function reachedByManualReviewAfter(review: HeadReview | null | 'unavailable', c
     return Number.isFinite(reviewed) && Number.isFinite(completed) && reviewed > completed;
 }
 
+/** Inspect the candidate Git tree directly. A contents read could follow a symlink. */
+async function verifyMergePlan(ctx: AutoMergeEligibilityContext): Promise<AutoMergeEligibilityResult | undefined> {
+    const { owner, repoName, prInfo, reviewedPlan: plan } = ctx;
+    if (plan === undefined) return;
+    if (plan === null || plan === 'pending') return { eligibility: 'transient', reason: 'reviewed_plan_unavailable' };
+    try {
+        const github = ctx.octokit ?? await getAuthenticatedOctokit();
+        const { data } = await github.request('GET /repos/{owner}/{repo}/git/trees/{tree_sha}', {
+            owner, repo: repoName, tree_sha: prInfo.headSha, recursive: '1',
+        });
+        const path = '.issues/plans/' + plan.issue + '/plan.md';
+        const entry = data.tree.find((item: { path?: string }) => item.path === path);
+        if (plan.blob && entry?.type === 'blob' && entry.mode === '100644' && entry.sha === plan.blob) return;
+        if (entry || !data.truncated) return { eligibility: 'ineligible', reason: 'reviewed_plan_changed' };
+    } catch (error) {
+        ctx.log.warn({ owner, repoName, headSha: prInfo.headSha, error }, 'Could not verify the reviewed plan on the merge candidate');
+    }
+    return { eligibility: 'transient', reason: 'reviewed_plan_unavailable' };
+}
+
 /** {@link evaluateAutoMergeEligibility} together with the reason code of its decision. */
 export async function evaluateAutoMergeEligibilityWithReason(ctx: AutoMergeEligibilityContext): Promise<AutoMergeEligibilityResult> {
-    const { owner, repoName, prNumber, prInfo, log } = ctx;
+    return (await evaluateMergeEligibility(ctx, false)).autoMerge;
+}
+
+/** Readiness covers manual merges as well. Check the plan once, keeping the label decision separate. */
+export async function evaluateMergeEligibility(ctx: AutoMergeEligibilityContext, includeManual: boolean) {
+    const intent = await evaluateAutoMergeIntent(ctx);
+    const candidate = intent.eligibility === 'eligible';
+    const planRefusal = candidate || includeManual ? await verifyMergePlan(ctx) : undefined;
+    return { autoMerge: candidate && planRefusal ? planRefusal : intent, planRefusal };
+}
+
+async function evaluateAutoMergeIntent(ctx: AutoMergeEligibilityContext): Promise<AutoMergeEligibilityResult> {
+    const { owner, repoName, prNumber, prInfo, log, reviewedPlan } = ctx;
     const result = (eligibility: AutoMergeEligibility, reason: AutoMergeEligibilityReason): AutoMergeEligibilityResult => ({ eligibility, reason });
     // Read at most once. A history that cannot be read keeps a failed loop blocked, and holds a
     // labelled PR back for now: an unknown verdict may be a failing one.
@@ -141,7 +189,7 @@ export async function evaluateAutoMergeEligibilityWithReason(ctx: AutoMergeEligi
         if (!prInfo.headSha) return 'unavailable' as const;
         try {
             if (ctx.readHeadReview) return await ctx.readHeadReview(`${owner}/${repoName}`, prNumber, prInfo.headSha);
-            return await readHeadReviewFromScores(`${owner}/${repoName}`, prNumber, prInfo.headSha, prInfo.baseSha);
+            return await readHeadReviewFromScores(`${owner}/${repoName}`, prNumber, prInfo.headSha, prInfo.baseSha, reviewedPlan !== undefined);
         } catch (error) {
             log.warn({ owner, repoName, prNumber, error: (error as Error).message }, 'Review scores of the PR head are unavailable');
             return 'unavailable' as const;
@@ -150,6 +198,7 @@ export async function evaluateAutoMergeEligibilityWithReason(ctx: AutoMergeEligi
     // A labelled PR is eligible only when the review of its current head was read and did not fail.
     const unlessReviewFailed = async (eligible: AutoMergeEligibilityResult): Promise<AutoMergeEligibilityResult> => {
         const review = await readHeadReview();
+        if (review === null && reviewedPlan !== undefined) return result('transient', 'review_unavailable');
         if (review === 'unavailable') {
             log.warn({ owner, repoName, prNumber, headSha: prInfo.headSha }, 'The review of the PR head could not be read, skipping auto-merge for now');
             return result('transient', 'review_unavailable');

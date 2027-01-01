@@ -138,8 +138,8 @@ function parsePeerReview(raw: string) {
   return { findings, score: result.score, verdict: result.verdict };
 }
 
-export function selectReviewerModels(candidates: string[], author: string, size: number) {
-  const identity = (model: string) => resolveModelAlias(parseRoutingModel(model).requestedModel ?? model).toLowerCase();
+export function selectReviewerModels(candidates: string[], author: string, size: number,
+  identity = (model: string) => resolveModelAlias(parseRoutingModel(model).requestedModel ?? model).toLowerCase()) {
   const seen = new Set([identity(author)]);
   const selected: string[] = [];
   for (const candidate of candidates) {

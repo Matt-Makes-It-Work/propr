@@ -34,7 +34,7 @@ import { recordCheckMergeDecision, recordCheckMergeRefusal, recordPolicyRefusal,
 import type { AutoMergeDecision, AutoMergePolicyMethod } from '../workflow/autoMergePolicy.js';
 import { mergeWhenUpToDate, noteCiWaitAfterBranchUpdate, type MergeOwnershipCheck } from './autoMergeUpToDate.js';
 import {
-    evaluateAutoMergeEligibility, evaluateAutoMergeEligibilityWithReason, policyRefusalOutcome,
+    evaluateAutoMergeEligibility, evaluateAutoMergeEligibilityWithReason, policyRefusalOutcome, reviewedPlanStatus,
     type AutoMergeEvaluationOutcome,
 } from './autoMergeEvaluation.js';
 
@@ -52,13 +52,6 @@ export { mergePR, type MergePROptions, type MergePRResult };
 
 // Export types and internal functions for testing
 export type { PRMergeContext };
-
-// CI can arrive independently of the PR webhook, even after someone marks a plan ready.
-async function pendingReviewedPlan(owner: string, repo: string, number: number, sha: string, branch?: string): Promise<boolean> {
-    const { reviewedPlanForPr } = await import('../daemon/intakePlanning.js');
-    const plan = await reviewedPlanForPr(owner + '/' + repo, number, branch, sha);
-    return Boolean(plan && (plan.stage !== 'code-review' || plan.commit === sha));
-}
 
 // --- Ultrafix check_run hook ---
 
@@ -88,7 +81,7 @@ export async function triggerUltrafixCheckRunHook(
     if (!_ultrafixCheckRunHook) return false;
     const { owner, repo, prNumber, headSha } = target;
     try {
-        if (await pendingReviewedPlan(owner, repo, prNumber, headSha)) return false;
+        if (await reviewedPlanStatus(owner + '/' + repo, prNumber, headSha) === 'pending') return false;
         await _ultrafixCheckRunHook(owner, repo, prNumber, headSha);
         return true;
     } catch (error) {
@@ -111,7 +104,10 @@ interface PRMergeContext extends PRContext {
 
 /** Determines if a PR should be auto-merged based on labels, the Ultrafix result and the review of its head. */
 export async function shouldAutoMergePR(ctx: PRMergeContext): Promise<boolean> {
-    return await evaluateAutoMergeEligibility({ ...ctx, prInfo: withEvaluatedHead(ctx.prInfo, ctx.headSha) }) === 'eligible';
+    const prInfo = withEvaluatedHead(ctx.prInfo, ctx.headSha);
+    const status = await reviewedPlanStatus(ctx.owner + '/' + ctx.repoName, ctx.prNumber, ctx.headSha, prInfo.headBranch);
+    if (status === 'pending' || (status && prInfo.headSha !== ctx.headSha)) return false;
+    return await evaluateAutoMergeEligibility({ ...ctx, prInfo, reviewedPlan: status }) === 'eligible';
 }
 
 /**
@@ -251,7 +247,8 @@ async function unmergeablePROutcome(ctx: PRContext, prInfo: PRAutoMergeInfo & { 
 async function processPRAutoMerge(ctx: PRContext, headSha: string, options: { ignoreWorkIds?: readonly string[] } = {}): Promise<AutoMergeEvaluationOutcome> {
     const { owner, repoName, prNumber, log } = ctx;
     const prInfo = withEvaluatedHead(await getPRAutoMergeInfo(owner, repoName, prNumber), headSha);
-    if (await pendingReviewedPlan(owner, repoName, prNumber, headSha, prInfo.headBranch)) return 'inconclusive';
+    const status = await reviewedPlanStatus(owner + '/' + repoName, prNumber, headSha, prInfo.headBranch);
+    if (status === 'pending' || (status && prInfo.headSha !== headSha)) return 'inconclusive';
     const unmergeable = await unmergeablePROutcome(ctx, prInfo);
     if (unmergeable) return unmergeable;
 
@@ -264,7 +261,7 @@ async function processPRAutoMerge(ctx: PRContext, headSha: string, options: { ig
 
     const mergeCtx: PRMergeContext = { ...ctx, headSha, prInfo };
 
-    const eligibility = await evaluateAutoMergeEligibilityWithReason(mergeCtx);
+    const eligibility = await evaluateAutoMergeEligibilityWithReason({ ...mergeCtx, reviewedPlan: status });
     if (eligibility.eligibility !== 'eligible') return refuseForEligibility(ctx, prInfo, { ...eligibility, eligibility: eligibility.eligibility });
 
     const currentPrHead = await getCurrentPRHead(owner, repoName, prNumber);
@@ -366,7 +363,7 @@ async function followUpOnFailures(ctx: PRContext, failures: CiFailureEvidence[],
             log.debug({ owner, repoName, prNumber, failedCiSha: sha, currentPrHead }, 'Failed CI SHA does not match current PR head, skipping follow-up');
             return;
         }
-        if (await pendingReviewedPlan(owner, repoName, prNumber, sha)) return;
+        if (await reviewedPlanStatus(owner + '/' + repoName, prNumber, sha) === 'pending') return;
         await postCiFailureFollowups({ owner, repo: repoName, prNumber }, failures, correlationId);
     } catch (error) {
         log.warn({ owner, repoName, prNumber, error: (error as Error).message }, 'Failed to post automatic failed-CI follow-up');

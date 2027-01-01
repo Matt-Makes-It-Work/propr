@@ -514,6 +514,61 @@ for (const explicit of [true, false]) {
     });
 }
 
+test('a later manual /review on a reviewed-plan PR preserves the minimum score and stricter instance goals', async t => {
+    const { headReviewVerdict } = await import('../packages/core/src/webhook/pullRequestReadinessGates.js');
+    const repository = 'acme/web';
+    const pr = 42;
+    const head = '4b79523';
+    const originalGoal = await core.loadUltrafixRatingGoal();
+    t.after(async () => {
+        await db('reviewed_plan_dispatches').where({ repository, pr }).delete();
+        await setPersistedConfig(db, 'ultrafix_rating_goal', originalGoal);
+    });
+    const request = octokit.request;
+    const checks: unknown[] = [];
+    t.mock.method(octokit, 'request', async (route, params) => {
+        if (route.endsWith('/check-runs')) {
+            if (route.startsWith('GET')) return { data: { check_runs: [] } };
+            checks.push(params.conclusion);
+            return { data: { id: checks.length } };
+        }
+        if (route.endsWith('/status')) return { data: { statuses: [] } };
+        return request(route, params);
+    });
+    let score = 7;
+    t.mock.method(registry, 'beginRoutingSession', ({ requestedAgentAlias, requestedModel }) => ({
+        select: async () => ({ physicalAgentAlias: requestedAgentAlias, physicalModel: requestedModel }),
+        analyze: async () => ({
+            response: ['## Overall Evaluation', 'Clean.', '## Actionable Findings', 'No actionable findings.',
+                '## Suggestions and Follow-ups', 'No suggestions.', '## Score', 'Score: ' + score + '/10'].join('\n'),
+            modelUsed: requestedModel, executionTimeMs: 1, success: true,
+        }),
+    }));
+    await setPersistedConfig(db, 'pr_review_model', 'codex:gpt-6.3-astra');
+    await setPersistedConfig(db, 'ultrafix_rating_goal', 7);
+    const review = async (configured: number) => {
+        const job = jobFor(postComment('/review'));
+        job.data.commandMode = 'review';
+        assert.equal(job.data.reviewedImplementationHead, undefined);
+        assert.equal((await run(job)).status, 'complete');
+        const rows = await core.loadPullRequestScoreHistory(db, repository, pr);
+        const latest = rows.at(-1)!;
+        assert.equal(latest.task_id, job.id);
+        assert.equal(latest.score, score);
+        return [latest.goal, headReviewVerdict(rows, head, configured)?.goalReached, checks.pop()];
+    };
+    assert.deepEqual(await review(7), [null, true, 'success'], 'ordinary PRs keep the instance goal');
+    await db('reviewed_plan_dispatches').insert({ repository, pr, issue: 10, branch: 'feature',
+        checkpoint: JSON.stringify({ stage: 'code-review', implementationHead: 'earlier-head' }) });
+    score = 8;
+    assert.deepEqual(await review(7), [8, true, 'success']);
+    score = 7;
+    assert.deepEqual(await review(7), [8, false, 'failure']);
+    await setPersistedConfig(db, 'ultrafix_rating_goal', 9);
+    score = 8;
+    assert.deepEqual(await review(9), [9, false, 'failure']);
+});
+
 describe('/use on a pull request labelled with another model (#4147)', () => {
     test('the follow-up launches on the /use model and its agent, and reports that model', async () => {
         const request = postComment('Make the header sticky.', 'antigravity-flash38');

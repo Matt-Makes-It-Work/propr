@@ -72,6 +72,14 @@ This check isn't a distributed lock: two instances can both read the issue
 before either adds its label. It doesn't coordinate PR follow-ups or transfer
 ownership when an instance goes offline.
 
+### Peer-reviewed issue plans
+
+For a standalone issue, apply `reviewed-plan` before applying the normal authorized trigger. The planning label alone cannot start work. `skip-plan` takes precedence. Existing Studio plans keep their own workflow.
+
+The worker opens one draft PR with `.issues/plans/<issue>/plan.md`. Two distinct eligible reviewers inspect the same snapshot independently. The planner incorporates their findings once. The coder works on that branch and must preserve the plan and stay within its listed files. Code review starts after verification of the implementation head. This mode does not enable auto-merge.
+
+If the run requests a decision, answer on the source issue as a repository writer and explicitly retry. A comment alone cannot restart the run. For a missing reviewer, restore the model or supply an eligible replacement before retrying. Completed slots are retained. A material scope change requires a newly authorized revision and a fresh panel on the same PR. After closing the PR, use a new trigger application for new work.
+
 ## Phase 2: Agent Implementation
 
 The worker builds an implementation prompt and starts the selected agent in the prepared workspace.

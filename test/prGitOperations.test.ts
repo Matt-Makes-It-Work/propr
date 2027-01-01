@@ -121,6 +121,7 @@ describe('fork PR git operations', () => {
 
     test('pushes follow-up commits back to the PR head repository and branch', async () => {
         await pushPullRequestHeadBranch({
+            pullRequestNumber: 42,
             worktreePath: '/tmp/git-processor/worktrees/contributor/propr/followup',
             target: forkTarget,
             authToken: 'installation-token',

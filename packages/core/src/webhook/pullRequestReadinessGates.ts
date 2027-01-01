@@ -124,11 +124,12 @@ export interface ReviewSummary {
  * `goal_reached`, which the loop decided by the same rule; it can only hold
  * the goal back, never pass a round below it.
  */
-export function summarizeReview(scores: readonly ReviewScoreFact[], head: string, defaultGoal: number): ReviewSummary | null {
+export function summarizeReview(scores: readonly ReviewScoreFact[], head: string, defaultGoal: number, reviewedImplementation = false): ReviewSummary | null {
     const round = latestReviewRound(scores);
     if (!round) return null;
     const latest = round.rows[round.rows.length - 1];
-    const goal = latest.goal ?? defaultGoal;
+    // Historical rounds can carry their own lower goal, overriding the instance default.
+    const goal = reviewedImplementation ? Math.max(8, latest.goal ?? defaultGoal) : latest.goal ?? defaultGoal;
     const jobVerdict = latest.goal_reached === null || latest.goal_reached === undefined ? true : Boolean(latest.goal_reached);
     const goalReached = jobVerdict && round.score >= goal && round.blockerCount === 0;
     return { ...(round.rows.some(row => row.sub_pr_coverage) && { coverage: 'sub_pr_reviews' as const }), score: round.score, goal, goalReached, reviewedHead: latest.head_sha, matchesCurrentHead: latest.head_sha === head };
@@ -151,9 +152,9 @@ export interface HeadReview {
     reviewedAt: string | null;
 }
 
-export function headReviewVerdict(scores: readonly ReviewScoreFact[], head: string, defaultGoal: number): HeadReview | null {
+export function headReviewVerdict(scores: readonly ReviewScoreFact[], head: string, defaultGoal: number, reviewedImplementation = false): HeadReview | null {
     const onHead = scores.filter(row => row.head_sha === head);
-    const summary = summarizeReview(onHead, head, defaultGoal);
+    const summary = summarizeReview(onHead, head, defaultGoal, reviewedImplementation);
     if (!summary) return null;
     const latest = onHead[onHead.length - 1];
     const ultrafix = latest.source === 'ultrafix' || (latest.cycle_number !== null && latest.cycle_number !== undefined);
@@ -163,10 +164,10 @@ export function headReviewVerdict(scores: readonly ReviewScoreFact[], head: stri
 }
 
 /** Never blocks a PR ProPR is not reviewing: no score and no `ultrafix` label is not applicable. */
-export function aiReviewGate(input: { review: ReviewSummary | null; scoresUnavailable: boolean; ultrafixLabel: boolean }): ReadinessGate {
+export function aiReviewGate(input: { review: ReviewSummary | null; scoresUnavailable: boolean; ultrafixLabel: boolean; reviewedImplementation?: boolean }): ReadinessGate {
     const { review } = input;
     if (input.scoresUnavailable) return gate('ai_review', 'unknown', 'review_scores_unavailable');
-    if (!review) return gate('ai_review', input.ultrafixLabel ? 'waiting' : 'not_applicable', 'no_review');
+    if (!review) return gate('ai_review', input.ultrafixLabel || input.reviewedImplementation ? 'waiting' : 'not_applicable', 'no_review');
     const scored = `Score ${review.score}/10, goal ${review.goal}.`;
     if (!review.matchesCurrentHead) return gate('ai_review', 'waiting', 'review_stale_head', `Reviewed ${review.reviewedHead ?? 'an unrecorded head'}. ${scored}`);
     if (!review.goalReached) return gate('ai_review', 'fail', 'score_below_goal', scored);
@@ -224,12 +225,15 @@ export function policyGate(
 }
 
 /**
- * The policy gate of a PR that requests auto-merge: a failed Ultrafix loop
+ * A reviewed plan must survive manual and automatic merges alike.
+ * For an auto-merge request a failed Ultrafix loop
  * (`ultrafix_failed`) or a failing review of the current head (`review_failed`)
  * refuses the merge whatever the policy says, so the gate fails with that
  * reason; otherwise the policy decides.
  */
 export function eligibilityPolicyGate(eligibility: { eligibility: string; reason: string }, policy: ReadinessGate): ReadinessGate {
+    if (eligibility.reason === 'reviewed_plan_unavailable') return gate('policy', 'unknown', eligibility.reason, 'The reviewed plan could not be verified on this commit.');
+    if (eligibility.reason === 'reviewed_plan_changed') return gate('policy', 'fail', eligibility.reason, 'The reviewed plan is missing or changed on this commit.');
     if (eligibility.eligibility !== 'ineligible') return policy;
     if (eligibility.reason === 'ultrafix_failed') {
         return gate('policy', 'fail', 'ultrafix_failed', 'Auto-merge is refused: the Ultrafix loop failed and no manual review of the current head has reached the goal.');

@@ -77,7 +77,10 @@ export async function createPullRequestHeadWorktree(
     return { localRepoPath, worktreeInfo };
 }
 
+export class ReviewedPlanChangedError extends Error {}
+
 interface PushPullRequestHeadBranchOptions {
+    pullRequestNumber: number;
     worktreePath: string;
     target: PullRequestGitTarget;
     authToken: string;
@@ -98,9 +101,20 @@ export function isRebaseConflictPushError(error: unknown): boolean {
 export async function pushPullRequestHeadBranch(options: PushPullRequestHeadBranchOptions) {
     const { worktreePath, target, authToken, rebaseOnNonFastForward = true } = options;
     const repoUrl = getRepoUrl({ repoOwner: target.repoOwner, repoName: target.repoName });
+    const plan = !target.isFork && await (await import('@propr/core')).reviewedPlanForPr(
+        target.repoOwner + '/' + target.repoName, options.pullRequestNumber);
+    const reviewed = plan && plan.stage === 'code-review';
+    if (reviewed) {
+        // Check the branch that pushBranch publishes, not the working copy or a detached HEAD.
+        const path = '.issues/plans/' + plan.issue + '/plan.md';
+        const entry = await createHooklessGit(worktreePath).raw(['ls-tree', 'refs/heads/' + target.branchName, '--', path]);
+        if (target.branchName !== plan.branch || !plan.blob || entry.trim() !== '100644 blob ' + plan.blob + '\t' + path)
+            throw new ReviewedPlanChangedError('Follow-up changed or removed the reviewed plan at ' + path);
+    }
     return pushBranch(worktreePath, target.branchName, {
         repoUrl,
         authToken,
-        rebaseOnNonFastForward,
+        // An automatic rebase would publish a tree we did not verify.
+        rebaseOnNonFastForward: reviewed ? false : rebaseOnNonFastForward,
     });
 }

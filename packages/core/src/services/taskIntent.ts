@@ -112,7 +112,8 @@ function reviewedSourceTarget(job: { name: string; data: unknown }): IntentTarge
     if (!binding) return null;
     const issue = binding.issue;
     const triggeringLabel = issue.renewedTrigger ?? binding.triggers.find(label => Array.isArray(issue.labels) && issue.labels.includes(label));
-    return taskIntentTarget({ ...issue, triggeringLabel }, 'issue');
+    // The coder runs on a draft PR and never claims an issue processing label.
+    return taskIntentTarget({ ...issue, triggeringLabel, releaseProcessingFor: [] }, 'issue');
 }
 
 /** Pages through every non-terminal task state; stopping iteration stops the scan. */
@@ -489,15 +490,22 @@ export async function preventWithdrawnJob(
     const taskId = intentJobTaskId({ id: job.id, data });
     const manager = getStateManager();
     const existing = await manager.getTaskState(taskId);
-    const target = withdrawalCandidate(resource, data, existing);
+    let target = withdrawalCandidate(resource, data, existing);
+    const source = reviewedSourceTarget(job);
     if (existing?.state === 'cancelled' && !isBookkeepingCancellation(existing)) {
         // A retry of a late worker cancellation whose cleanup failed: the
         // request is no longer scanned, so its obligation must outlive this attempt.
         await beforeWithdrawal?.(taskId);
+        if (source && (existing.terminalReason === 'cancelled_issue_closed' || existing.terminalReason === 'cancelled_label_removed')) target = source;
         await excludeWithdrawnIssue(target, existing.terminalReason, taskId);
         return existing.terminalReason ?? 'cancelled_by_user';
     }
-    const reason = await pickupIntent(target, data, existing, { taskId, beforeWithdrawal });
+    let reason = await pickupIntent(target, data, existing, { taskId, beforeWithdrawal });
+    if (!reason && source) {
+        // An open draft PR is not evidence of successful issue completion.
+        target = source;
+        reason = await checkCurrentTaskIntent(source);
+    }
     if (!reason || reason === 'issue_already_processing') return reason;
     await beforeWithdrawal?.(taskId);
     await manager.createTaskStateIfAbsent(taskId, taskIntentIssueRef(data, target), typeof data.correlationId === 'string' ? data.correlationId : null, job.id ?? null);
@@ -510,7 +518,7 @@ export async function preventWithdrawnJob(
         // If the state guard keeps the failure, the retry must still be
         // rejected. Only actual PR evidence exempts it from issue closure.
         if (cancelled.state === 'failed'
-            && (reason !== 'cancelled_issue_closed' || !await isIssueClosureProtected(target, cancelled))) return reason;
+            && (source || reason !== 'cancelled_issue_closed' || !await isIssueClosureProtected(target, cancelled))) return reason;
         return null;
     }
     if (target.kind === 'pr') await clearUltrafixLoopState(target.repoOwner, target.repoName, target.number);

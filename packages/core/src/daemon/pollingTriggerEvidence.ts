@@ -41,13 +41,12 @@ const legacyPollKey = (issue: PollRequest) =>
 // A prior dispatch may have failed before GitHub recorded a marker.
 // Never consume a plugin claim or suppress its reconciliation here.
 export async function pollReceipt(store: Pick<Redis, 'get'>, issue: DetectedIssue, carriesCommand: boolean): Promise<Pick<IssueJobData, 'legacyPollEventId'> | null> {
-    if (carriesCommand || !isScanObservation(issue)) return {};
+    // Reviewed webhooks bind the same application as discovery. Ordinary
+    // webhooks have no timeline receipt and keep their existing contract.
+    if (carriesCommand || issue.legacyPollEventId === undefined) return {};
     // Discovery still reports unowned issues for recovery. A newly polled
     // ordinary request must wait until the event itself is visible.
     if (issue.legacyPollEventId === null) return null;
-    // Previously constructed deliveries (including retry reconciliation)
-    // never went through the legacy discovery scan.
-    if (issue.legacyPollEventId === undefined) return {};
     return await store.get(legacyPollKey(issue)) ? null : { legacyPollEventId: issue.legacyPollEventId };
 }
 

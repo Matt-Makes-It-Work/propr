@@ -47,6 +47,7 @@ test('all required workflow commands must have independently verified passing re
     const passed = { index: 0, command: 'npm test', status: 'passed' as const, verified: true };
     const valid = { ...result, repositoryValidationResult: { commands: [passed], overall: 'passed' as const } };
     assert.equal(reviewedCompletionGap(valid, issue, 1), undefined);
+    assert.ok(reviewedCompletionGap({ ...valid, summary: report.slice(report.indexOf('\n')) }, issue, 1));
     assert.ok(reviewedCompletionGap(result, issue, 1));
     assert.ok(reviewedCompletionGap(valid, issue, 2));
     for (const status of ['failed', 'timed_out', 'not_run', 'not_observed', 'killed'] as const)
@@ -71,9 +72,16 @@ test('live and recovery pre-push checks compare the actual commit with the exact
     const state = { commit, plan: '# Scope\nFiles: form.ts' } as Parameters<typeof checkReviewedCommit>[1];
     await assert.rejects(checkReviewedCommit(cwd, state, commit), /implementation changes/);
     await assert.rejects(checkReviewedCommit(cwd, state, await change('unrelated.ts')), /implementation changes/);
-    const implementation = await change('form.ts');
+    await assert.rejects(checkReviewedCommit(cwd, state, await change('form.ts')), /implementation changes/);
+    git('rm', 'unrelated.ts');
+    git('commit', '-qm', 'Remove unrelated file');
+    const implementation = git('rev-parse', 'HEAD');
     await checkReviewedCommit(cwd, state, implementation);
     await assert.rejects(checkReviewedCommit(cwd, state, commit), /extend/);
+    git('mv', 'form.ts', 'other.ts');
+    git('commit', '-qm', 'Rename');
+    await assert.rejects(checkReviewedCommit(cwd, { ...state, commit: implementation, plan: 'Files: other.ts' }, git('rev-parse', 'HEAD')), /implementation changes/);
+    await checkReviewedCommit(cwd, { ...state, commit: implementation, plan: '- **Files:** ./form.ts, other.ts' }, git('rev-parse', 'HEAD'));
     await mkdir(join(cwd, '.issues/plans/42'), { recursive: true });
     await assert.rejects(checkReviewedCommit(cwd, state, await change('.issues/plans/42/plan.md')), /plan edits/);
 });

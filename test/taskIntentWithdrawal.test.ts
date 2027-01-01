@@ -206,6 +206,27 @@ test('withdrawal cancels the reviewed coder but leaves ordinary followups on its
     assert.equal(states.has('ordinary'), false);
 });
 
+test('reviewed coder pickup requires both an open PR and a live source issue trigger', async () => {
+    const data = { repoOwner: 'acme', repoName: 'widgets', pullRequestNumber: 87,
+        reviewedCoder: { issue: { ...target, labels: ['build', 'AI'], renewedTrigger: 'AI' }, triggers: ['build', 'AI'] } };
+    const job = (id: string) => addJob(id, data, 'waiting', 'processPullRequestComment');
+    let issue = { state: 'open', labels: ['AI'] };
+    let pr = 'open';
+    onRequest = endpoint => { tracker = endpoint.includes('/pulls/') ? { state: pr } : issue; };
+    assert.equal(await preventWithdrawnJob(job('current')), null);
+    issue = { state: 'open', labels: ['build', 'AI-processing'] };
+    assert.equal(await preventWithdrawnJob(job('unlabeled')), 'cancelled_label_removed');
+    assert.equal(states.get('unlabeled').terminalReason, 'cancelled_label_removed');
+    assert.ok(!requests.some(r => r.params.name === 'AI-processing'));
+    issue = { state: 'closed', labels: ['AI'] };
+    assert.equal(await preventWithdrawnJob(job('closed-issue')), 'cancelled_issue_closed');
+    assert.ok(requests.some(r => r.params.issue_number === 42 && r.params.labels?.includes('AI-cancelled')));
+    issue = { state: 'open', labels: ['AI'] };
+    pr = 'closed';
+    assert.equal(await preventWithdrawnJob(job('closed-pr')), 'cancelled_pr_closed');
+    assert.deepEqual(clearedLoops, [87]);
+});
+
 test('queue pickup before worker state exists uses the canonical child task ID and leaves an abort marker', async () => {
     const job = addJob('issue-acme-widgets-42-codex-model-main', { ...target, isChildJob: true, agentAlias: 'codex', modelName: 'model', correlationId: 'attempt-one' }, 'active');
     const taskId = intentJobTaskId(job);

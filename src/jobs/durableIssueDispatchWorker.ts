@@ -250,6 +250,23 @@ export async function processDurableIssueDispatch(
                     if (!await ledger.ownsJob(owner)) throw lostClaim();
                     return withdrawal === null;
                 };
+                const recordAppTrigger = async (key: string) => {
+                    if (!await ledger.recordProjectedLabel(owner, key)) throw lostClaim();
+                    await scoped.updateData({ ...scoped.data, durableProjectedTriggerId: key.slice('github-label:'.length) });
+                };
+                // Reviewed coders verify live labels before enqueue and bypass the matrix.
+                // Only clear exclusions owned by this renewal, rechecking each DELETE.
+                const labels = scoped.data.durableLabels;
+                if (scoped.data.intakePlanning?.strategy === 'reviewed-plan' && labels?.remove?.length) {
+                    if (!scoped.data.durableTriggerEventId || labels.add.length
+                        || labels.remove.some(label => !scoped.data.durableTriggerExclusions?.includes(label))) throw malformed();
+                    if (!await publishOwnedLabels(scoped.data, recordAppTrigger, current) || !await current()) {
+                        canRetryAdmission = false;
+                        if (!await finish('failed', 'intent_not_current')) throw lostClaim();
+                        return { status: 'cancelled', reason: 'intent_not_current' };
+                    }
+                    await scoped.updateData({ ...scoped.data, durableLabels: undefined });
+                }
                 const prepared = await prepareIntakeDispatch(scoped, current);
                 if (prepared === 'coder-queued') {
                     if (!await finish('completed', 'coder_queued')) throw lostClaim();
@@ -265,10 +282,7 @@ export async function processDurableIssueDispatch(
                     await scoped.moveToDelayed(Date.now() + 60_000, job.token);
                     throw new DelayedError();
                 }
-                if (!await publishOwnedLabels(scoped.data, async key => {
-                    if (!await ledger.recordProjectedLabel(owner, key)) throw lostClaim();
-                    await scoped.updateData({ ...scoped.data, durableProjectedTriggerId: key.slice('github-label:'.length) });
-                })) {
+                if (!await publishOwnedLabels(scoped.data, recordAppTrigger)) {
                     await scoped.moveToDelayed(Date.now() + 30_000, job.token);
                     throw new DelayedError();
                 }

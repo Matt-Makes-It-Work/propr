@@ -38,7 +38,7 @@ export interface FollowupHandoffGitOps {
     remoteBranchHead(worktreePath: string, branchName: string): Promise<string | null>;
     /** Whether the given commit is the worktree HEAD or one of its ancestors. */
     isAncestorOfHead(worktreePath: string, sha: string): Promise<boolean>;
-    push(worktreePath: string, target: { repoOwner: string; repoName: string; branchName: string }): Promise<{ commitHash?: string } | void>;
+    push(worktreePath: string, target: { repoOwner: string; repoName: string; branchName: string }, pullRequestNumber: number): Promise<{ commitHash?: string } | void>;
     /**
      * Frees the branch from a settled retained worktree; keeps the worktree
      * itself. Generated runtime output commits never stage does not count as
@@ -220,8 +220,9 @@ export function createFollowupHandoffGitOps(getToken: () => Promise<string>): Fo
                 return false;
             }
         },
-        async push(worktreePath, target) {
+        async push(worktreePath, target, pullRequestNumber) {
             return pushPullRequestHeadBranch({
+                pullRequestNumber,
                 worktreePath,
                 target: { ...target, isFork: false },
                 authToken: await getToken(),

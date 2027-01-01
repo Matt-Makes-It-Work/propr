@@ -12,6 +12,7 @@ import { clearUltrafixLoopStateForLabelRemoval, getUltrafixStateRedis } from './
 import { withUltrafixLabelTransition } from '../utils/ultrafixLabelTransition.js';
 import { updateUltrafixHandoffLabel, ultrafixLabelOwnershipKey } from '../services/ultrafixHandoffLabel.js';
 import { getAuthenticatedOctokit } from '../auth/githubAuth.js';
+import type { ReviewedPlanDispatch } from '../queue/taskQueue.types.js';
 import { retryConfigs, withRetry } from '../utils/retryHandler.js';
 import { clearUltrafixStateForLabelRemoval } from '../utils/ultrafixLabelTransition.js';
 import { isEpicBranch } from '../services/epicPRService.js';
@@ -436,6 +437,48 @@ async function handlePausedIssueTrigger(payload: IssuesEvent, blocker: AgentInta
     return { status: 'ignored', reason: blocker };
 }
 
+async function restoreReviewedPlanDraft(repository: string, pull: PullRequestEvent['pull_request'], state: ReviewedPlanDispatch) {
+    const key = repository.toLowerCase();
+    const pending = (plan?: ReviewedPlanDispatch) => plan && plan.stage !== 'code-review' && !plan.implementationHead
+        && plan.repository === key && plan.issue === state.issue && plan.occurrence === state.occurrence
+        && (plan.pr === pull.number || (plan.stage === 'draft' && !plan.pr))
+        && plan.branch === pull.head.ref && plan.commit === state.commit && plan.base === state.base
+        && plan.revision === state.revision && plan.blob === state.blob;
+    if (!pull.head.sha || !state.commit || !pending(state)) return;
+
+    const { detectVerifiedBotUsername } = await import('../daemon/configLoader.js');
+    const bot = await detectVerifiedBotUsername();
+    const github = await getAuthenticatedOctokit();
+    const [owner, repo] = repository.split('/');
+    const { data: live } = await github.request('GET /repos/{owner}/{repo}/pulls/{pull_number}', { owner, repo, pull_number: pull.number });
+    if (live.state !== 'open' || live.draft !== false || live.number !== pull.number || !live.node_id
+        || live.user?.login.toLowerCase() !== bot.toLowerCase() || live.base.ref !== state.base
+        || live.base.repo.full_name.toLowerCase() !== key || live.head.repo?.full_name.toLowerCase() !== key
+        || live.head.ref !== state.branch || live.head.sha !== pull.head.sha) return;
+
+    // The push can reach GitHub before the worker advances its handoff from committed to pushed.
+    if (live.head.sha !== state.commit) {
+        if (state.stage !== 'coding' || !state.blob || !state.revision) return;
+        const { db } = await import('../db/connection.js');
+        const owned = await db('pr_followup_handoffs').where({
+            repository: key, pull_request: pull.number, target_repository: key, is_fork: 0,
+            branch_name: state.branch, head_ref: state.branch, base_ref: state.base,
+            head_sha: state.commit, commit_hash: live.head.sha,
+        }).whereNot('status', 'released').whereIn('phase', ['committed', 'pushed'])
+            .whereRaw("json_extract(job_data, '$.reviewedCoder.issue.number') = ?", [state.issue])
+            .whereRaw("json_extract(job_data, '$.reviewedCoder.occurrence') = ?", [state.occurrence])
+            .whereRaw("json_extract(job_data, '$.reviewedCoder.revision') = ?", [state.revision])
+            .whereRaw("json_extract(job_data, '$.reviewedCoder.commit') = ?", [state.commit])
+            .whereRaw("json_extract(job_data, '$.reviewedCoder.blob') = ?", [state.blob]).first('task_id');
+        if (!owned) return;
+    }
+
+    // Promotion persists implementationHead before marking ready, while stage can still be coding.
+    const { reviewedPlanForPr } = await import('../daemon/intakePlanning.js');
+    if (!pending(await reviewedPlanForPr(repository, pull.number, state.branch))) return;
+    await github.graphql('mutation($id:ID!){convertPullRequestToDraft(input:{pullRequestId:$id}){pullRequest{id}}}', { id: live.node_id });
+}
+
 /**
  * @param deliveryId - GitHub's `X-GitHub-Delivery` id. A redelivery carries the
  * same id, so the change journal uses it to tell a redelivered event from a new
@@ -483,7 +526,12 @@ export async function processWebhookEvent(
     if (repository && (issuePull || (planPull && /^\d+\/reviewed-plan(?:-|$)/.test(planPull.head?.ref ?? '')))) {
         const { reviewedPlanForPr } = await import('../daemon/intakePlanning.js');
         const state = await reviewedPlanForPr(repository, issuePull || planPull!.number, planPull?.head?.ref);
-        if (state && state.stage !== 'code-review') return { status: 'ignored', reason: 'plan_under_review' };
+        if (state && state.stage !== 'code-review') {
+            if (eventType === 'pull_request' && isPullRequestEvent(payload) && ['ready_for_review', 'reopened'].includes(payload.action)) {
+                await restoreReviewedPlanDraft(repository, payload.pull_request, state);
+            }
+            return { status: 'ignored', reason: 'plan_under_review' };
+        }
     }
 
     // An edit confined to the status block is no work for any handler. ProPR's

@@ -33,7 +33,7 @@ export function reviewedCompletionGap(result: ClaudeCodeResponse, issueBody: str
     if (unmet.length) return 'Unmet or undocumented acceptance criteria: ' + unmet.map(item => item.id).join(', ');
     const lines = message.split(/\r?\n/);
     const index = topLevelMarkerLineIndexes(lines, 'Tests:').at(-1);
-    if (index === undefined) return requiredChecks ? undefined : 'Missing test results';
+    if (index === undefined) return 'Missing test results';
     if (!/^Tests:[ \t]+(?:passed|not applicable)[ \t]+[-–—][ \t]+\S/i.test(lines[index].trimStart()))
         return 'Missing or unsuccessful test results';
 }

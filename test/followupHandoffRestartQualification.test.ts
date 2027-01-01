@@ -73,6 +73,7 @@ await mock.module('@propr/core', {
         createWorktreeFromExistingBranch: async () => { throw new Error('unexpected worktree creation'); },
         ensureRepoCloned: async () => { throw new Error('unexpected clone'); },
         getRepoUrl: () => 'https://example.test/repo.git',
+        reviewedPlanForPr: async () => undefined,
         pushBranch: async (worktreePath: string, branchName: string) => {
             qualificationPushes += 1;
             git(worktreePath, 'push', 'origin', `HEAD:refs/heads/${branchName}`);

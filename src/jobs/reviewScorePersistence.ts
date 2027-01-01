@@ -23,6 +23,7 @@ export interface ReviewScoreContext {
     changedFilePaths?: readonly string[];
     /** The Ultrafix history metadata of the cycle; absent for a plain `/review`. */
     manualGoal?: number;
+    reviewedImplementation?: boolean;
     ultrafix?: { ultrafixCycle?: unknown; ultrafixGoal?: unknown };
     /** Epic progress when the reviewed pull request is an epic PR whose plan resolved. */
     epic?: ReviewScoreEpicProgress;
@@ -44,7 +45,8 @@ export function buildReviewScoreInputs(
             changedFilePaths: context.changedFilePaths,
         })
         : null);
-    const goal = context.ultrafix ? positiveInteger(context.ultrafix.ultrafixGoal) : null;
+    const loopGoal = context.ultrafix ? positiveInteger(context.ultrafix.ultrafixGoal) : null;
+    const goal = context.reviewedImplementation ? Math.max(8, loopGoal ?? context.manualGoal ?? 8) : loopGoal;
     // A partial review (part of the diff, or an incomplete epic) and a job where not every reviewer
     // posted a complete scored review never reach the goal, as the `ProPR review` status judges it;
     // auto-merge reads this verdict from the stored rows.

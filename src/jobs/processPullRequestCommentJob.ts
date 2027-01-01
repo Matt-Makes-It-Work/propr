@@ -583,11 +583,11 @@ async function runReviewCommandMode(
 }
 
 async function processAdmittedPRCommentJob(job: Job<CommentJobData>): Promise<JobResult> {
-    if (!job.data.reviewedCoder) {
-        const state = await reviewedPlanForPr(job.data.repoOwner + '/' + job.data.repoName, job.data.pullRequestNumber);
-        if (state && state.stage !== 'code-review') return { status: 'skipped', reason: 'plan_under_review' };
-    }
+    const plan = job.data.reviewedCoder ? undefined : await reviewedPlanForPr(job.data.repoOwner + '/' + job.data.repoName, job.data.pullRequestNumber);
+    if (plan && plan.stage !== 'code-review') return { status: 'skipped', reason: 'plan_under_review' };
     const context = await initializePRJobContext(job);
+    // The review goal follows the PR, including manual reviews after a later push.
+    context.reviewedImplementation = Boolean(plan);
     return processInitializedPRCommentJob(job, context);
 }
 

@@ -107,7 +107,8 @@ export async function publishReviewOutcomeStatus(input: ReviewOutcomeInput, deps
     try {
         if (!await (deps.isEnabled ?? (await core()).loadReviewStatusCheckEnabled)()) return 'disabled';
         const loopGoal = context.ultrafix ? positiveInteger(context.ultrafix.ultrafixGoal) : null;
-        const goal = loopGoal ?? await (deps.loadGoal ?? (await core()).loadUltrafixRatingGoal)();
+        const configuredGoal = loopGoal ?? await (deps.loadGoal ?? (await core()).loadUltrafixRatingGoal)();
+        const goal = context.reviewedImplementation ? Math.max(8, configuredGoal) : configuredGoal;
         const verdict = buildReviewStatusVerdict(results, context, goal);
         if (!verdict) return 'skipped';
         const enabled = { ...deps, isEnabled: async () => true };

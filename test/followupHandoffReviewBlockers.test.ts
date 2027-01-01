@@ -57,6 +57,7 @@ const git = (cwd: string, ...args: string[]) => execFileSync('git', [
 // so the core git/GitHub/queue surface is functional here instead of throwing.
 let currentLiveness = 'not_found';
 let refuseBranchRelease = false;
+let planBlob: string | undefined;
 const pushBranchCalls: Array<Record<string, unknown>> = [];
 const queuedRecoveryJobs: Array<Record<string, unknown>> = [];
 const redisRuntimeConfig: { url?: string; options: Record<string, unknown> } = {
@@ -111,6 +112,8 @@ await mock.module('@propr/core', {
         createWorktreeFromExistingBranch: async () => { throw new Error('unexpected worktree creation'); },
         ensureRepoCloned: async () => { throw new Error('unexpected clone'); },
         getRepoUrl: () => 'https://example.test/repo.git',
+        reviewedPlanForPr: async (repository: string, pr: number) => planBlob && repository === KEY.repository && pr === KEY.pull_request
+            ? { stage: 'code-review', issue: 17, branch: BRANCH, blob: planBlob } : undefined,
         pushBranch: async (worktreePath: string, branchName: string, options: Record<string, unknown>) => {
             pushBranchCalls.push({ branchName, ...options });
             git(worktreePath, 'push', 'origin', `HEAD:refs/heads/${branchName}`);
@@ -364,6 +367,7 @@ beforeEach(async () => {
     await database(PR_FOLLOWUP_HANDOFFS_TABLE).delete();
     currentLiveness = 'not_found';
     refuseBranchRelease = false;
+    planBlob = undefined;
     pushBranchCalls.length = 0;
     queuedRecoveryJobs.length = 0;
     FakeRuntimeRedis.constructed.length = 0;
@@ -580,13 +584,31 @@ test('F12: a non-fast-forward rejection between validation and push holds for an
     assert.equal(held?.status_reason, 'head_advanced_externally');
 });
 
+test('recovery holds a committed UltraFix that removed the reviewed plan', async () => {
+    const h = await createHarness();
+    h.deps.git = createFollowupHandoffGitOps(async () => 'token');
+    const plan = '.issues/plans/17/plan.md';
+    await mkdir(path.dirname(path.join(h.fx.wt, plan)), { recursive: true });
+    await writeFile(path.join(h.fx.wt, plan), 'Approved plan');
+    const approved = commitInWorktree(h.fx);
+    git(h.fx.wt, 'push', 'origin', BRANCH);
+    planBlob = git(h.fx.wt, 'rev-parse', 'HEAD:' + plan);
+    const record = await seedHandoff(h, { binding: { headSha: approved }, jobData: { commandMode: 'fix', ultrafixMeta: { mode: 'ultrafix' } } });
+    git(h.fx.wt, 'rm', plan);
+    await advanceFollowupHandoff({ database }, record, { phase: 'committed', commit_hash: commitInWorktree(h.fx) });
+    assert.equal((await recoverInterruptedFollowupHandoffs(h.deps)).awaitingOperator, 1);
+    assert.equal((await loadFollowupHandoff({ database }, KEY))?.status_reason, 'reviewed_plan_changed');
+    assert.equal(originHead(h.fx), approved);
+    assert.deepEqual(pushBranchCalls, []);
+});
+
 test('F12: the default handoff git push disables non-fast-forward rebasing', async () => {
     const fx = await createFixture();
     await writeFile(path.join(fx.wt, 'feature.txt'), 'work\n');
     git(fx.wt, 'add', '-A');
     git(fx.wt, 'commit', '-m', 'work');
     const ops = createFollowupHandoffGitOps(async () => 'token');
-    await ops.push(fx.wt, { repoOwner: 'acme', repoName: 'widgets', branchName: BRANCH });
+    await ops.push(fx.wt, { repoOwner: 'acme', repoName: 'widgets', branchName: BRANCH }, KEY.pull_request);
     assert.equal(pushBranchCalls.length, 1);
     assert.equal(pushBranchCalls[0].rebaseOnNonFastForward, false);
 });

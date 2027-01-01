@@ -10,6 +10,15 @@ process.env.DATA_DIR = directory;
 process.env.DB_FILENAME = join(directory, 'test.sqlite');
 process.env.PROPR_DEMO_MODE = 'true';
 
+const readPull = mock.fn(async (): Promise<unknown> => assert.fail('unexpected PR lookup'));
+const graphql = mock.fn(async (_query: string, _variables: unknown) => ({}));
+mock.module('../packages/core/src/auth/githubAuth.js', { namedExports: {
+    ...await import('../packages/core/src/auth/githubAuth.js'),
+    getAuthenticatedOctokit: async () => ({
+        request: async (route: string) => ({ data: route === 'GET /app' ? { slug: 'verified' } : await readPull() }),
+        graphql,
+    }),
+} });
 const epic = mock.fn();
 mock.module('../packages/core/src/webhook/epicPullRequestEvent.js', { namedExports: { handleEpicPullRequestEvent: epic } });
 const { setUltrafixDeps } = await import('../packages/core/src/webhook/commentEventHandler.js');
@@ -145,24 +154,78 @@ test('a reviewed-plan opening and early ready event cannot start code review', a
     const { db } = await import('../packages/core/src/db/connection.js');
     const { runMigrations } = await import('../packages/core/src/db/connection.js');
     await runMigrations();
-    const branch = '42/reviewed-plan-feature';
+    const { issueWorkBranch } = await import('../packages/core/src/git/repoManager.js');
+    const branch = issueWorkBranch(42, 'Feature', 'reviewed-plan').branchName;
     const identity = { repository: 'owner/allowed', issue: 42 };
+    const repo = { full_name: identity.repository };
+    const checkpoint = { ...identity, branch, occurrence: 'first', revision: 'v1', blob: 'blob', commit: 'plan', base: 'main', pr: 12, stage: 'coding' };
+    const live = { number: 12, node_id: 'PR_12', user: { login: 'verified[bot]' }, state: 'open', draft: false,
+        head: { ref: branch, sha: checkpoint.commit, repo }, base: { ref: checkpoint.base, repo } };
+    const deliver = (action: string, sha = checkpoint.commit) => processWebhookEvent({
+        action, sender: { login: 'user' }, repository: repo,
+        pull_request: { ...live, head: { ...live.head, sha }, labels: [{ name: 'propr' }] },
+    }, 'pull_request', 'plan-stage');
     const autoStartOnOpen = mock.fn();
     setUltrafixDeps({ autoStartOnOpen } as never);
     const pullRequestProcessor = mock.fn();
     await initializeWebhookHandler({ ...handlerOptions(), pullRequestProcessor, redisClient: {} as never });
     try {
-        for (const [stage, action, pr] of [['draft', 'opened', null], ['coding', 'ready_for_review', 12]] as const) {
-            await db('reviewed_plan_dispatches').insert({ ...identity, branch, pr, checkpoint: JSON.stringify({ stage }) })
-                .onConflict(['repository','issue']).merge();
-            const result = await processWebhookEvent({ action, sender: { login: 'propr-dev[bot]' }, repository: { full_name: identity.repository },
-                pull_request: { number: 12, draft: false, head: { ref: branch }, labels: [{ name: 'propr' }] },
-            }, 'pull_request', 'plan-stage');
-            assert.equal(result.reason, 'plan_under_review');
+        const save = async (state: object, pr: number | null = 12) => db('reviewed_plan_dispatches')
+            .insert({ ...identity, branch, pr, checkpoint: JSON.stringify(state) }).onConflict(['repository', 'issue']).merge();
+        await save({ ...checkpoint, stage: 'draft', pr: undefined }, null);
+        assert.equal((await deliver('opened')).reason, 'plan_under_review');
+        await save(checkpoint);
+        readPull.mock.mockImplementationOnce(async () => live);
+        assert.equal((await deliver('ready_for_review')).reason, 'plan_under_review');
+        assert.equal(graphql.mock.callCount(), 1);
+        assert.match(graphql.mock.calls[0].arguments[0], /convertPullRequestToDraft/);
+        assert.deepEqual(graphql.mock.calls[0].arguments[1], { id: live.node_id });
+
+        for (const changed of [
+            { draft: true }, { state: 'closed' }, { user: { login: 'other' } },
+            { base: { ...live.base, ref: 'other' } }, { head: { ...live.head, ref: 'other' } },
+            { head: { ...live.head, repo: { full_name: 'fork/allowed' } } },
+            { head: { ...live.head, sha: 'implementation' } },
+        ]) {
+            readPull.mock.mockImplementationOnce(async () => ({ ...live, ...changed }));
+            await deliver('ready_for_review');
         }
+        assert.equal(graphql.mock.callCount(), 1);
+        const implementation = { ...live, head: { ...live.head, sha: 'implementation' } };
+        const handoff = { repository: identity.repository, pull_request: 12 };
+        const job = (occurrence: string) => JSON.stringify({ reviewedCoder: { ...checkpoint, issue: { number: 42 }, occurrence } });
+        await db('pr_followup_handoffs').insert({
+            ...handoff, task_id: 'coder', target_repository: identity.repository, branch_name: branch, head_ref: branch,
+            base_ref: checkpoint.base, head_sha: checkpoint.commit, phase: 'committed', commit_hash: implementation.head.sha,
+            worktree_path: '', local_repo_path: '', lock_key: '', lock_token: '', incarnation: 'one', created_at: 1, updated_at: 1,
+            job_data: job('previous'),
+        });
+        readPull.mock.mockImplementationOnce(async () => implementation);
+        await deliver('ready_for_review', implementation.head.sha);
+        assert.equal(graphql.mock.callCount(), 1);
+        for (const phase of ['committed', 'pushed']) {
+            await db('pr_followup_handoffs').where(handoff).update({ phase, job_data: job(checkpoint.occurrence) });
+            readPull.mock.mockImplementationOnce(async () => implementation);
+            await deliver('ready_for_review', implementation.head.sha);
+        }
+        assert.equal(graphql.mock.callCount(), 3);
+        readPull.mock.mockImplementationOnce(async () => ({ ...live, head: { ...live.head, sha: 'foreign' } }));
+        await deliver('ready_for_review', 'foreign');
+        readPull.mock.mockImplementationOnce(async () => {
+            await save({ ...checkpoint, implementationHead: implementation.head.sha });
+            return implementation;
+        });
+        await deliver('ready_for_review', implementation.head.sha);
+        await deliver('ready_for_review', implementation.head.sha);
+        assert.equal(graphql.mock.callCount(), 3);
+        await save({ ...checkpoint, pr: 19, occurrence: 'replacement', superseded: { 12: checkpoint } }, 19);
+        readPull.mock.mockImplementationOnce(async () => live);
+        assert.equal((await deliver('reopened')).reason, 'plan_under_review');
+        assert.equal(graphql.mock.callCount(), 4);
         assert.equal(autoStartOnOpen.mock.callCount(), 0);
         assert.equal(pullRequestProcessor.mock.callCount(), 0);
     } finally {
+        await db('pr_followup_handoffs').where({ repository: identity.repository, pull_request: 12 }).delete();
         await db('reviewed_plan_dispatches').where(identity).delete();
     }
 });

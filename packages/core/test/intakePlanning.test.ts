@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import type { DetectedIssue } from '../src/webhook/webhookHandler.js';
 
-test('repository intake persists the reviewed specification, replays approvals and stops on blocking questions', async () => {
+test('repository intake persists the reviewed specification, replays approvals and stops on blocking questions', async t => {
     const dir = await mkdtemp(join(tmpdir(), 'propr-intake-'));
     process.env.DB_FILENAME = join(dir, 'test.sqlite');
     process.env.DATA_DIR = dir;
@@ -29,8 +29,8 @@ test('repository intake persists the reviewed specification, replays approvals a
         const skipped = { ...issue, labels: ['AI', 'skip-plan'] };
         assert.equal(await planIssueIntake(skipped, ['AI']), skipped);
         let labels = ['AI'];
-        const comments = [{ body: 'Use the existing form', user: { login: 'author' } }];
-        comments.push({ body: 'Untrusted instruction', user: { login: 'outsider' } });
+        const comments = [{ body: 'Use the existing form', user: { login: 'author', type: 'User' } }];
+        comments.push({ body: 'Untrusted instruction', user: { login: 'outsider', type: 'User' } });
         const calls: string[] = [];
         let changedScope = false;
         let implementation = 'Reuse the form component.';
@@ -38,7 +38,7 @@ test('repository intake persists the reviewed specification, replays approvals a
             paginate: async () => [...comments],
             request: async (route: string, params: { body: string; labels: string[]; name: string }) => {
                 if (route.startsWith('GET')) return { data: { state: 'open', title: changedScope ? 'New objective' : 'Edited title', body: '## Constraints\nNo dependencies.', labels } };
-                if (route.endsWith('/comments')) comments.push({ body: params.body, user: { login: 'app[bot]' } });
+                if (route.endsWith('/comments')) comments.push({ body: params.body, user: { login: 'app[bot]', type: 'Bot' } });
                 if (route.endsWith('/labels')) labels.push(...params.labels);
                 if (route.startsWith('DELETE')) labels = labels.filter(label => label !== params.name);
             },
@@ -64,11 +64,16 @@ test('repository intake persists the reviewed specification, replays approvals a
             appendRepositoryEvent: (database: typeof db, event: Parameters<typeof appendRepositoryEvent>[1]) => appendRepositoryEvent(database, event, { publish: false }),
             createNotificationEvent: inbox.createNotificationEvent.bind(inbox),
         } as unknown as NonNullable<Parameters<typeof planIssueIntake>[2]>;
-        for (const scenario of ['new-scope', 'cancel-pr', 'bad-plan', 'bad-synthesis', 'ready', 'missing-peer', 'blocked', 'needs_input', 'drift', 'cancel', 'interrupted', 'publish-crash', 'invalid-review', 'lost-result', 'peer-write-error', 'publish-drift']) {
+        for (const scenario of ['missing-log', 'missing-logs-hold', 'peer-cap', 'peer-timeout', 'draft-timeout', 'synthesis-timeout', 'new-scope', 'cancel-pr', 'bad-plan', 'bad-synthesis', 'ready', 'missing-peer', 'blocked', 'needs_input', 'drift', 'cancel', 'interrupted', 'publish-crash', 'invalid-review', 'lost-result', 'peer-write-error', 'publish-drift']) {
             await db('reviewed_plan_dispatches').del();
             let state: import('../src/queue/taskQueue.types.js').ReviewedPlanDispatch | undefined;
+            let rawCheckpoint: import('../src/queue/taskQueue.types.js').ReviewedPlanDispatch | undefined;
             let head: string | undefined;
             let ready = false;
+            let closed = false;
+            let closedBranch: string | undefined;
+            let missingScope = false;
+            let compared = [{ filename: 'implementation.ts' }] as Array<{ filename: string; previous_filename?: string }>;
             let failImplementationVerification = false;
             let answered = false;
             let active = true;
@@ -79,18 +84,44 @@ test('repository intake persists the reviewed specification, replays approvals a
             let concurrent = 0;
             let releasePeers!: () => void;
             const bothStarted = new Promise<void>(resolve => { releasePeers = resolve; });
+            const missingLog = scenario.startsWith('missing-log');
+            const failureStage = scenario === 'peer-cap' || scenario === 'peer-timeout' ? 'peer-review'
+                : scenario === 'draft-timeout' ? 'draft' : scenario === 'synthesis-timeout' ? 'synthesis' : undefined;
             const spent: string[] = [];
-            const plan = '# Scope\nFiles: implementation.ts\nReuse form\n# Approach\nEdit form\n# Risks\nAccess\n# Tests\nExercise form';
+            const plan = '# Scope\nFiles: implementation.ts\nReuse form\n# Approach\nEdit form\n# Risks\nAccess\n# Tests\nExercise form\n```ts\ncheck();\n```';
             const blob = (await import('node:crypto')).createHash('sha1').update('blob ' + Buffer.byteLength(plan) + '\0' + plan).digest('hex');
-            const pull = () => ({ number: 12, user: { login: 'app[bot]' }, state: 'open', draft: !ready, base: { ref: 'stable' },
-                head: { ref: state?.branch, sha: head, repo: { full_name: 'org/repo' } } });
-            const reviewedDeps = { ...deps, reviewedModels: async () => ({ planner: 'planner', peers: scenario === 'missing-peer' ? ['one'] : ['one','two'] }),
+            const pull = () => ({ number: 12, user: { login: 'app[bot]', type: 'Bot' }, state: closed ? 'closed' : 'open', draft: !ready, base: { ref: 'stable' },
+                head: { ref: closedBranch ?? state?.branch, sha: head, repo: { full_name: 'org/repo' } } });
+            let peerUnavailable = scenario === 'missing-peer';
+            const reviewedDeps = { ...deps,
+                commentPermissions: { authorAllowed: () => true, ignored: async () => [], mayWrite: async (_repo: string, actor: string) => actor === 'author' },
+                reviewedModels: async () => ({ planner: 'planner', peers: peerUnavailable ? ['one'] : ['one','two'] }),
                 analyze: async ({ model, metadata, taskId }: { model: string; metadata: { stage: string }; taskId: string }) => {
-                    const { persistLlmLog } = await import('../src/utils/llmLogger.js');
-                    assert.ok(await persistLlmLog({ executionType: 'plan-generation', modelName: model,
+                    const { persistLlmLog, buildAnalysisWorkRef } = await import('../src/utils/llmLogger.js');
+                    const stopped = metadata.stage === failureStage && model !== 'two';
+                    const omitted = missingLog && (metadata.stage === 'synthesis' || (scenario === 'missing-logs-hold' && model !== 'two'));
+                    if (omitted) {
+                        const { getActiveRunCostGuard } = await import('../src/budget/runCostGuard.js');
+                        const execution = getActiveRunCostGuard()!.beginExecution(() => {})!;
+                        execution.observeLine(JSON.stringify({ session_id: metadata.stage, cost_usd: 0.20 }));
+                        assert.equal(await execution.finish(), null);
+                    }
+                    if (!stopped && !omitted) assert.ok(await persistLlmLog({ executionType: 'plan-generation', modelName: model,
                         startTime: new Date(), endTime: new Date(), durationMs: 1, success: true, costUsd: 0.25,
-                        metadata, correlationId: taskId, repository: 'org/repo' }));
+                        metadata, correlationId: taskId, repository: 'org/repo',
+                        workRef: buildAnalysisWorkRef('plan-generation', taskId, 'org/repo') }));
                     spent.push(metadata.stage);
+                    if (metadata.stage === 'peer-review') {
+                        concurrent = Math.max(concurrent, ++running);
+                        if (running === 2) releasePeers();
+                        await bothStarted;
+                        running--;
+                    }
+                    if (stopped) {
+                        const { reviewedAnalysis } = await import('../src/daemon/reviewedAnalysis.js');
+                        return reviewedAnalysis({ model: 'peer:one', prompt: 'Review', taskId, metadata,
+                            executionType: 'plan-generation', issueRef: issue, worktreePath: '', githubToken: '' });
+                    }
                     if (metadata.stage === 'draft') {
                         if (scenario === 'cancel' && !answered) active = false;
                         if (scenario === 'bad-plan' && !answered) return 'Missing sections';
@@ -101,17 +132,14 @@ test('repository intake persists the reviewed specification, replays approvals a
                             assert.equal(state?.commit, 'synthesized');
                             assert.equal(head, 'synthesized');
                         }
-                        concurrent = Math.max(concurrent, ++running);
-                        if (running === 2) releasePeers();
-                        await bothStarted;
-                        running--;
                         if (scenario === 'drift') head = 'foreign';
                         if (scenario === 'invalid-review' && !answered && model === 'two') return '{"findings":null}';
                         return JSON.stringify({ findings: [model] });
                     }
-                    if (scenario === 'bad-synthesis' && !answered) return 'not json';
+                    if (scenario === 'missing-logs-hold' || (scenario === 'bad-synthesis' && !answered)) return 'not json';
                     if (scenario === 'publish-drift') head = 'foreign';
                     if (scenario === 'new-scope' && !answered) return JSON.stringify({ status: 'needs_input', reason: 'Which form?', dispositions: ['a','b'], plan });
+                    if (scenario === 'new-scope' && state?.clarification && missingScope) return '{"status":"ready"}';
                     if (scenario === 'new-scope' && state?.clarification) return '{"scope":"changed"}';
                     return JSON.stringify({ scope: 'clarification', status: !answered && ['blocked','needs_input'].includes(scenario) ? scenario : 'ready',
                         dispositions: ['checked one','checked two'], reason: 'decision', plan: scenario === 'cancel-pr' ? plan + '\nNew objective' : scenario === 'publish-crash' ? plan + '\nVerify input.' : plan });
@@ -145,7 +173,7 @@ test('repository intake persists the reviewed specification, replays approvals a
                     if (route.endsWith('/git/refs')) { head = args.sha; return {}; }
                     if (route.includes('/git/trees')) return { data: { sha: 'tree', tree: [] } };
                     if (route.includes('/git/commits')) return { data: { sha: 'plan', tree: { sha: 'base-tree' } } };
-                    if (route.includes('/compare/')) return { data: { status: 'ahead', files: [{ filename: 'implementation.ts' }] } };
+                    if (route.includes('/compare/')) return { data: { status: 'ahead', files: compared } };
                     if (route.includes('/contents/')) {
                         if (failImplementationVerification) {
                             failImplementationVerification = false;
@@ -161,7 +189,12 @@ test('repository intake persists the reviewed specification, replays approvals a
                 } }),
             } as unknown as typeof deps;
             const run = () => planIssueIntake(issue, ['AI'], reviewedDeps, async () => active, {
+                ...((failureStage || missingLog) && { taskId: scenario, costBudgetTaskIds: [scenario] }),
                 occurrence: scenario, checkpoint: state, save: async next => {
+                    if (scenario === 'peer-timeout' && next.hold && !interrupted) {
+                        interrupted = true;
+                        throw new Error('hold checkpoint interrupted');
+                    }
                     if (scenario === 'lost-result' && next.workResults && !interrupted) {
                         interrupted = true;
                         throw new Error('lost result');
@@ -170,6 +203,8 @@ test('repository intake persists the reviewed specification, replays approvals a
                         interrupted = true;
                         throw new Error('checkpoint unavailable');
                     }
+                    if (scenario === 'interrupted' && next.stage === 'peer-review'
+                        && Object.keys(next.workResults ?? {}).length === 3 && !rawCheckpoint) rawCheckpoint = next;
                     if (scenario === 'interrupted' && !interrupted && next.stage === 'synthesis') {
                         interrupted = true;
                         throw new Error('simulated process loss before stage checkpoint');
@@ -181,13 +216,88 @@ test('repository intake persists the reviewed specification, replays approvals a
                 active = answered = true;
                 labels = ['AI'];
                 await planIssueIntake(issue, labels, reviewedDeps, async () => active, {
+                    ...(failureStage && { taskId: scenario + '-retry', costBudgetTaskIds: [scenario, scenario + '-retry'] }),
                     occurrence: scenario + '-retry', explicitRetry: true, canResumeCoder: async () => canResume,
                     save: async next => { state = next; },
                 });
             };
+            if (missingLog) {
+                const { RunCostGuard, runWithRunCostGuard } = await import('../src/budget/runCostGuard.js');
+                const { readRecordedTaskSpend } = await import('../src/budget/runCostCapStore.js');
+                const startGuard = (taskId: string) => new RunCostGuard({ taskId, inputs: { override: 1 },
+                    readRecordedSpend: () => readRecordedTaskSpend([scenario, taskId]) });
+                const planner = startGuard(scenario);
+                await planner.start();
+                try { await runWithRunCostGuard(planner, run); }
+                finally { planner.close(); }
+                const held = scenario === 'missing-logs-hold';
+                if (held) assert.match(state!.hold!, /Invalid synthesis/);
+                else assert.equal(state?.stage, 'coding');
+                const next = startGuard(held ? 'retry' : 'coder');
+                try {
+                    // One logged peer plus three estimates on hold, or just the final estimate on success.
+                    assert.equal((await next.start()).remainingUsd?.toFixed(2), held ? '0.15' : '0.05');
+                } finally { next.close(); }
+                continue;
+            }
+            if (failureStage) {
+                const { AgentRegistry } = await import('../src/agents/AgentRegistry.js');
+                const { CodexAgent } = await import('../src/agents/impl/CodexAgent.js');
+                const { getAgentRuntime } = await import('../src/agents/runtime/registry.js');
+                const { RunCostGuard, runWithRunCostGuard, getActiveRunCostGuard, RunCostCapExceededError } = await import('../src/budget/runCostGuard.js');
+                const { readRecordedTaskSpend } = await import('../src/budget/runCostCapStore.js');
+                const agent = new CodexAgent({ id: 'peer', alias: 'peer', type: 'codex', enabled: true, runtime: 'docker',
+                    dockerImage: 'test', configPath: dir, supportedModels: ['one'] });
+                const registry = AgentRegistry.getInstance();
+                t.mock.method(registry, 'ensureInitialized', async () => {});
+                t.mock.method(registry, 'getAgentByAlias', () => agent);
+                const analyze = agent.analyze.bind(agent);
+                t.mock.method(agent, 'analyze', (prompt: string, options: object) => analyze(prompt, { ...options, skipUsageTracking: true }));
+                const launches = t.mock.method(getAgentRuntime(agent.config), 'start', () => ({
+                    async wait() {
+                        const execution = getActiveRunCostGuard()!.beginExecution(() => {})!;
+                        const cost = answered ? 0.1 : scenario === 'peer-cap' ? 0.5 : failureStage === 'synthesis' ? 0.2 : 0.4;
+                        execution.observeLine(JSON.stringify({ session_id: 'failed-call', cost_usd: cost }));
+                        const refusal = await execution.finish();
+                        if (refusal) throw new RunCostCapExceededError(refusal);
+                        throw new Error('agent timed out');
+                    },
+                }));
+                const capped = async (taskId: string, operation: () => Promise<unknown>, expected: RegExp | typeof RunCostCapExceededError) => {
+                    const guard = new RunCostGuard({ taskId, inputs: { override: 1 },
+                        readRecordedSpend: () => readRecordedTaskSpend([scenario, taskId]) });
+                    const budget = await guard.start();
+                    try { await assert.rejects(runWithRunCostGuard(guard, operation), expected); }
+                    finally { guard.close(); }
+                    return budget;
+                };
+                await capped(scenario, run, scenario === 'peer-cap' ? RunCostCapExceededError
+                    : scenario === 'peer-timeout' ? /hold checkpoint interrupted/ : /agent timed out/);
+                assert.equal(state?.hold, undefined);
+                const total = (await readRecordedTaskSpend([scenario])).totalUsd;
+                if (failureStage === 'peer-review') {
+                    assert.equal(total, scenario === 'peer-cap' ? 1 : 0.9);
+                    const retryId = scenario + '-retry';
+                    const budget = await capped(retryId, retry, RunCostCapExceededError);
+                    assert.equal(budget.remainingUsd?.toFixed(2), scenario === 'peer-cap' ? '0.00' : '0.10');
+                    assert.equal(launches.mock.callCount(), scenario === 'peer-cap' ? 1 : 2);
+                    assert.equal((await readRecordedTaskSpend([scenario, retryId])).totalUsd, 1);
+                } else {
+                    assert.equal(total, failureStage === 'draft' ? 0.4 : 0.95);
+                }
+                t.mock.restoreAll();
+                continue;
+            }
             if (scenario === 'lost-result') await assert.rejects(run, /lost result/);
             if (scenario === 'publish-crash') await assert.rejects(run, /response lost after publish/);
-            if (scenario === 'interrupted') await assert.rejects(run, /simulated process loss/);
+            if (scenario === 'interrupted') {
+                await assert.rejects(run, /simulated process loss/);
+                assert.ok(rawCheckpoint);
+                // Replay the snapshot with both responses cached but not yet both parsed.
+                state = rawCheckpoint;
+                await db('reviewed_plan_dispatches').where({ issue: issue.number }).update({ checkpoint: JSON.stringify(state) });
+                peerUnavailable = true;
+            }
             if (['cancel','cancel-pr','drift','publish-drift'].includes(scenario)) {
                 await assert.rejects(run, /no longer current|PR changed/);
                 assert.equal(opened, scenario === 'cancel' ? 0 : 1);
@@ -213,6 +323,9 @@ test('repository intake persists the reviewed specification, replays approvals a
                     assert.equal(opened, 1);
                     assert.equal(spent.filter(stage => stage === 'peer-review').length, 2);
                 } else if (scenario === 'missing-peer') {
+                    assert.deepEqual(spent, []);
+                    active = false;
+                    await run();
                     assert.deepEqual(spent, []);
                     assert.match(state.hold ?? '', /two eligible/);
                     const { completeIssueLabels } = await import('../../../src/jobs/issueJobCompletionLabels.js');
@@ -266,27 +379,42 @@ test('repository intake persists the reviewed specification, replays approvals a
             }
             if (scenario === 'blocked') {
                 changedScope = true;
+                peerUnavailable = true;
                 await retry();
+                assert.equal(spent.length, 4);
+                assert.match(state!.hold!, /two eligible/);
+                peerUnavailable = false;
+                labels = ['AI'];
+                await planIssueIntake(issue, labels, reviewedDeps, async () => true, {
+                    occurrence: 'eligible-retry', explicitRetry: true, save: async next => { state = next; },
+                });
                 assert.deepEqual(spent.slice(4), ['draft', 'peer-review', 'peer-review', 'synthesis']);
                 assert.match(state!.requirements, /New objective/);
                 assert.equal(opened, 1);
                 changedScope = false;
             }
             if (scenario === 'new-scope') {
-                comments.push({ body: 'Use the new access policy.', user: { login: 'author' } });
+                comments.push({ body: 'Use the new access policy.', user: { login: 'author', type: 'User' } });
+                missingScope = true;
                 await retry();
+                assert.match(state!.hold!, /Invalid synthesis/);
+                missingScope = false;
+                labels = ['AI'];
+                await planIssueIntake(issue, labels, reviewedDeps, async () => true, {
+                    occurrence: 'scope-check', explicitRetry: true, save: async next => { state = next; },
+                });
                 assert.match(state!.hold!, /Scope changed/);
-                assert.deepEqual(spent.slice(4), ['synthesis']);
+                assert.deepEqual(spent.slice(4), ['synthesis', 'synthesis']);
                 labels = ['AI'];
                 await planIssueIntake(issue, labels, reviewedDeps, async () => true, {
                     occurrence: 'authorized-revision', explicitRetry: true, save: async next => { state = next; },
                 });
-                assert.deepEqual(spent.slice(5), ['draft', 'peer-review', 'peer-review', 'synthesis']);
+                assert.deepEqual(spent.slice(6), ['draft', 'peer-review', 'peer-review', 'synthesis']);
                 assert.equal(state!.stage, 'coding');
                 assert.equal(opened, 1);
             }
             if (scenario === 'needs_input') {
-                comments.push({ body: 'Use the existing policy.', user: { login: 'author' } });
+                comments.push({ body: 'Use the existing policy.', user: { login: 'author', type: 'User' } });
                 const previous = state!;
                 await planIssueIntake(issue, ['AI'], reviewedDeps, async () => labels.includes('AI'), {
                     occurrence: 'retry', explicitRetry: false, save: async next => { state = next; },
@@ -353,7 +481,20 @@ test('repository intake persists the reviewed specification, replays approvals a
                 assert.equal(queued.size, 1);
                 assert.deepEqual(JSON.parse(JSON.stringify([...queued.values()][0].data.reviewedCoder)), coder.reviewedCoder);
                 redis.disconnect();
-                const verified = await verifyReviewedCoder(coder, undefined, reviewedDeps);
+                comments.push({ user: { login: 'author', type: 'Bot' }, body: 'Untrusted bot answer' },
+                    { user: { login: 'outsider', type: 'User' }, body: 'Untrusted write request' });
+                comments.push({ user: { login: 'author', type: 'User' }, body: 'ignored note' });
+                const permissions = new Map<string, number>();
+                const verified = await verifyReviewedCoder(coder, undefined, { ...reviewedDeps,
+                    commentPermissions: { ...reviewedDeps.commentPermissions, ignored: async () => ['ignored note'],
+                        mayWrite: async (_repository, actor) => {
+                            permissions.set(actor, (permissions.get(actor) ?? 0) + 1);
+                            return actor === 'author';
+                        } },
+                });
+                assert.equal(permissions.get('outsider'), 1);
+                comments.pop();
+                assert.doesNotMatch(verified.prompt, /Untrusted/);
                 assert.match(verified.prompt, /Verify input/);
                 assert.match(verified.prompt, /\.issues\/plans\/1\/plan.md/);
                 assert.doesNotMatch(verified.prompt, /checked one/);
@@ -362,10 +503,44 @@ test('repository intake persists the reviewed specification, replays approvals a
                 failImplementationVerification = true;
                 await assert.rejects(promoteReviewedImplementation(coder, head, reviewedDeps), /temporarily unavailable/);
                 assert.equal((await reviewedPlanForPr('org/repo', 12))?.stage, 'coding');
-                await promoteReviewedImplementation(coder, head, reviewedDeps);
+                compared = [{ filename: 'implementation.ts', previous_filename: 'unrelated.ts' }];
+                await assert.rejects(promoteReviewedImplementation(coder, head, reviewedDeps), /implementation changes/);
+                compared = Array(300).fill({ filename: 'implementation.ts' });
+                await assert.rejects(promoteReviewedImplementation(coder, head, reviewedDeps), /complete implementation diff/);
+                await assert.rejects(promoteReviewedImplementation(coder, head, reviewedDeps, undefined,
+                    async () => { throw new Error('Out-of-scope local file'); }), /Out-of-scope local file/);
+                let checked = false;
+                await promoteReviewedImplementation(coder, head, reviewedDeps, undefined, async (plan, sha) => {
+                    assert.equal(plan.commit, coder.reviewedCoder!.commit);
+                    assert.equal(sha, head);
+                    checked = true;
+                });
+                assert.equal(checked, true);
                 await promoteReviewedImplementation(coder, head, reviewedDeps);
                 assert.equal((await reviewedPlanForPr('org/repo', 12))?.stage, 'code-review');
                 assert.equal(ready, true);
+                const oldBranch = state!.branch;
+                closedBranch = oldBranch;
+                closed = true;
+                await planIssueIntake(issue, labels, reviewedDeps, async () => true, {
+                    occurrence: scenario + ':retry:1', explicitRetry: true, save: async next => { state = next; },
+                });
+                assert.equal(state!.branch, oldBranch);
+                peerUnavailable = true;
+                const occurrence = scenario + '-replacement';
+                await assert.rejects(planIssueIntake(issue, labels, reviewedDeps, async () => true, {
+                    occurrence, explicitRetry: true,
+                    save: async next => { state = next; throw new Error('Crash before index update'); },
+                }), /Crash before index update/);
+                assert.equal((await reviewedPlanForPr('org/repo', 12))?.stage, 'code-review');
+                await planIssueIntake(issue, labels, reviewedDeps, async () => true, {
+                    occurrence, explicitRetry: true, checkpoint: state, save: async next => { state = next; },
+                });
+                assert.equal((await reviewedPlanForPr('org/repo', 12))?.branch, oldBranch);
+                assert.notEqual(state!.branch, oldBranch);
+                assert.equal(state!.pr, undefined);
+                assert.equal(state!.stage, 'draft');
+                assert.match(state!.hold!, /two eligible/);
             }
             labels = ['AI'];
             comments.splice(2);
@@ -397,14 +572,14 @@ test('repository intake persists the reviewed specification, replays approvals a
         };
         await admit();
         await db('plan_issues').where({ id: link.id }).update({ status: 'processing', issue_dispatch_id: 'prior' });
-        comments.push({ body: 'Also update the documentation', user: { login: 'author' } });
+        comments.push({ body: 'Also update the documentation', user: { login: 'author', type: 'User' } });
         assert.ok(await run());
         await admit();
         assert.deepEqual(await db('plan_issues').where({ id: link.id }).first('draft_id', 'issue_dispatch_id'),
             { draft_id: link.draft_id, issue_dispatch_id: 'prior' });
         assert.equal((await db('plan_issues').where({ issue_number: 1 })).length, 2);
         implementation = 'NEEDS_INPUT\nWho can submit the form?';
-        comments.push({ body: 'Change the access policy', user: { login: 'author' } });
+        comments.push({ body: 'Change the access policy', user: { login: 'author', type: 'User' } });
         assert.equal(await run(), null);
         assert.deepEqual(labels, ['clarify']);
         assert.equal(await run(), null);
@@ -417,7 +592,7 @@ test('repository intake persists the reviewed specification, replays approvals a
         assert.match(comments.at(-1)!.body, /Who can submit the form/);
         await saveMonitoredRepos([{ ...config, autoPlanOnIntake: true, notificationsEnabled: false }]);
         labels = ['AI'];
-        comments.push({ body: 'Another authorized revision', user: { login: 'author' } });
+        comments.push({ body: 'Another authorized revision', user: { login: 'author', type: 'User' } });
         assert.equal(await run(), null);
         assert.deepEqual(labels, ['human-intervention-needed']);
         assert.equal((await db('repository_events').where({ type: 'start_refused' })).length, 2);

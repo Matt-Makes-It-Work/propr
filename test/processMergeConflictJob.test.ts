@@ -253,6 +253,7 @@ await mock.module('@propr/core', {
         getRepoUrl: mockGetRepoUrl,
         commitChanges: mockCommitChanges,
         createHooklessGit: mock.fn(() => ({ add: mockStageChanges, raw: mockGitRaw })),
+        reviewedPlanForPr: async () => undefined,
         pushBranch: mockPushBranch,
         assertCommitIsAncestor: mockAssertCommitIsAncestor,
         mergeBaseIntoBranch: mockMergeBaseIntoBranch,

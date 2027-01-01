@@ -1,7 +1,7 @@
 import {
     getAuthenticatedOctokit, issueQueue, isAutoUltrafixOnOpenEnabledForRepository, loadPrReviewModel,
     db, logger, promoteReviewedImplementation, verifyReviewedCoder, reviewedPlanForPr,
-    readTriggerApplicationEvidence, safeUpdateLabels, type CommentJobData,
+    readTriggerApplicationEvidence, type CommentJobData,
 } from '@propr/core';
 import { completeIssueLabels } from './issueJobCompletionLabels.js';
 import { autoUltrafixOnOpen } from './autoUltrafixOnOpen.js';
@@ -9,12 +9,15 @@ import { autoOpenMarker } from './ultrafixAutomaticWorkEpoch.js';
 import { redisClient } from './issueJob/config.js';
 
 /** Called by both the live publisher and the interrupted-follow-up reconciler. */
-export async function finishReviewedImplementation(job: CommentJobData, head: string, assertCurrent: () => Promise<void>) {
+export async function finishReviewedImplementation(job: CommentJobData, head: string, assertCurrent: () => Promise<void>, worktree: string) {
     const { issue, triggers, occurrence, revision, commit, blob } = job.reviewedCoder!;
     const repository = (job.repoOwner + '/' + job.repoName).toLowerCase();
     const plan = await reviewedPlanForPr(repository, job.pullRequestNumber);
     if (!plan?.reviewStarted) {
-        await promoteReviewedImplementation(job, head, undefined, assertCurrent);
+        await promoteReviewedImplementation(job, head, undefined, assertCurrent, async (state, sha) => {
+            const { checkReviewedCommit } = await import('./reviewedCoderChecks.js');
+            await checkReviewedCommit(worktree, state, sha);
+        });
         await startImplementationReview(job, head, assertCurrent);
         // Persist startup before adding -done, since completion itself withdraws the
         // admission that verifyReviewedCoder must require before starting review.
@@ -44,19 +47,20 @@ export async function finishReviewedImplementation(job: CommentJobData, head: st
         if (!issue.legacyPollEventId) return true;
         const evidence = await readTriggerApplicationEvidence({ octokit: github, ...target, issueNumber: issue.number,
             targetLabels: [trigger], staleMarkers: triggers.flatMap(name => [name + '-processing', name + '-cancelled']) });
+        if (!evidence.activeApplicationId && !evidence.staleSinceApplied) throw new Error('Cannot verify the reviewed issue trigger');
         return !evidence.staleSinceApplied && evidence.activeApplicationId === issue.legacyPollEventId;
     };
     const log = logger.withCorrelation(job.correlationId);
-    if ((await labels()).includes(done)) {
-        // A worker may have exited between the marker and trigger removal.
-        if (await stillApplies()) {
-            const released = await safeUpdateLabels({ octokit: github, ...target, issueNumber: issue.number, logger: log }, [trigger]);
-            if (!released.success) throw new Error(released.errors.join('; '));
-        }
+    const completion = await completeIssueLabels({
+        octokit: github, issueRef: { repoOwner: job.repoOwner, repoName: job.repoName, number: issue.number, triggeringLabel: trigger },
+        AI_PROCESSING_TAG: trigger + '-processing', AI_DONE_TAG: done, reviewedOccurrence: occurrence,
+        reviewedImplementationLabels: await labels(), correlatedLogger: log, stillApplies,
+    });
+    if (completion.superseded) {
+        log.info({ occurrence, issueNumber: issue.number }, 'Reviewed issue completion no longer owns the trigger');
         return;
     }
-    await completeIssueLabels({ octokit: github, issueRef: { repoOwner: job.repoOwner, repoName: job.repoName, number: issue.number, triggeringLabel: trigger },
-        AI_PROCESSING_TAG: trigger + '-processing', AI_DONE_TAG: done, reviewedOccurrence: occurrence, correlatedLogger: log, stillApplies });
+    if (!completion.published || !completion.released) throw new Error('Reviewed issue completion is still pending');
 }
 
 async function startImplementationReview(job: CommentJobData, head: string, assertCurrent: () => Promise<void>) {

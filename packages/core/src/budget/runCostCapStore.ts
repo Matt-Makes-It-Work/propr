@@ -1,7 +1,9 @@
 import { Redis } from 'ioredis';
 import { db } from '../db/connection.js';
 import type { RunCostCap } from './runCostCap.js';
-import type { RecordedSpend } from './runCostGuard.js';
+import type { ReviewedPlanDispatch } from '../queue/taskQueue.types.js';
+import { buildAnalysisWorkRef, createLlmLogFromAnalysis, persistLlmLog } from '../utils/llmLogger.js';
+import { getActiveRunCostGuard, type RecordedSpend } from './runCostGuard.js';
 
 /** Long enough to outlive any run and its retries, short enough to clean itself up. */
 const OVERRIDE_TTL_SECONDS = 30 * 24 * 3600;
@@ -90,7 +92,15 @@ export async function storeResolvedRunCostCap(taskId: string, cap: StoredRunCost
 export async function readRecordedTaskSpend(taskIds: readonly string[]): Promise<RecordedSpend> {
     const ids = [...new Set(taskIds.filter(Boolean))];
     if (ids.length === 0) return { totalUsd: 0, bySessionUsd: {} };
-    const rows = await db('llm_executions').whereIn('task_id', ids).groupBy('session_id')
+    // Reviewed analysis writes only llm_logs. Ignore Studio and the task logs
+    // mirrored by llm_executions, and keep session IDs for live usage reconciliation.
+    const planning = db('llm_logs').select('session_id', 'cost_usd')
+        .whereIn('plan_draft_id', ids).where({ work_type: 'plan', execution_type: 'plan-generation' })
+        .whereRaw(`(json_extract(metadata, '$.stage'), json_extract(metadata, '$.slot')) IN
+            (('draft', 'planner'), ('peer-review', '0'), ('peer-review', '1'), ('synthesis', 'synthesis'),
+             ('draft', 'usage-adjustment'), ('peer-review', 'usage-adjustment'), ('synthesis', 'usage-adjustment'))`);
+    const spend = db('llm_executions').select('session_id', 'cost_usd').whereIn('task_id', ids).unionAll(planning);
+    const rows = await db.from(spend.as('spend')).groupBy('session_id')
         .select('session_id').sum({ total: 'cost_usd' }) as Array<{ session_id?: string | null; total?: number | string | null }>;
     let totalUsd = 0;
     const bySessionUsd: Record<string, number> = {};
@@ -101,4 +111,20 @@ export async function readRecordedTaskSpend(taskIds: readonly string[]): Promise
         if (row.session_id) bySessionUsd[row.session_id] = cost;
     }
     return { totalUsd, bySessionUsd };
+}
+
+// Even a successful response can be missing its final usage row.
+export async function settleReviewedPlanUsage(state: ReviewedPlanDispatch, success: boolean): Promise<void> {
+    const guard = getActiveRunCostGuard();
+    if (!guard) return;
+    await guard.settleUsage(async costUsd => {
+        const logId = await persistLlmLog(createLlmLogFromAnalysis({
+            executionType: 'plan-generation', modelUsed: 'unknown', executionTimeMs: 0, success,
+            error: success ? undefined : guard.exceeded ? 'Run spend cap exceeded' : 'Planning analysis failed',
+            costUsd, draftId: guard.taskId, repository: state.repository,
+            metadata: { stage: state.stage, slot: 'usage-adjustment' },
+            workRef: buildAnalysisWorkRef('plan-generation', guard.taskId, state.repository),
+        }));
+        if (!logId) throw new Error('Could not record planning usage');
+    });
 }

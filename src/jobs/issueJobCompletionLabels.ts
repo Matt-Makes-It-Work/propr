@@ -13,12 +13,14 @@ interface CompletionLabelOptions {
     AI_PROCESSING_TAG: string;
     AI_DONE_TAG: string;
     correlatedLogger: Logger;
+    reviewedOccurrence?: string;
+    /** Resume publication from labels already visible on the reviewed issue. */
+    reviewedImplementationLabels?: readonly (string | undefined)[];
     /**
      * Re-checked before each label mutation; once it answers false the
      * remaining mutations are abandoned, because the labels now belong to
-     * newer work. Only the no-change completion obligation supplies it.
+     * newer work.
      */
-    reviewedOccurrence?: string;
     stillApplies?: () => Promise<boolean>;
 }
 
@@ -33,7 +35,8 @@ export interface CompletionLabelResult {
 }
 
 async function updateCompletionLabels({
-    octokit, issueRef, AI_PROCESSING_TAG, AI_DONE_TAG, correlatedLogger, stillApplies, reviewedOccurrence = issueRef.reviewedPlan?.occurrence,
+    octokit, issueRef, AI_PROCESSING_TAG, AI_DONE_TAG, correlatedLogger, stillApplies,
+    reviewedImplementationLabels, reviewedOccurrence = issueRef.reviewedPlan?.occurrence,
 }: CompletionLabelOptions, releaseUnpublished: boolean): Promise<CompletionLabelResult> {
     const context = { octokit, owner: issueRef.repoOwner, repo: issueRef.repoName,
         issueNumber: issueRef.number, logger: correlatedLogger };
@@ -41,10 +44,12 @@ async function updateCompletionLabels({
     const current = async () => (reviewedOccurrence === undefined || !await reviewedIssueAwaitingImplementation(issueRef.repoOwner, issueRef.repoName, issueRef.number, reviewedOccurrence))
         && (!stillApplies || await stillApplies());
     if (!await current()) return { published: false, released: false, errors: [], superseded: true };
-    const completed = await safeUpdateLabels(context, [], [AI_DONE_TAG]);
-    if (!completed.success) {
-        if (releaseUnpublished && await current()) await safeUpdateLabels(context, [AI_PROCESSING_TAG], []);
-        return { published: false, released: false, errors: completed.errors };
+    if (!reviewedImplementationLabels?.includes(AI_DONE_TAG)) {
+        const completed = await safeUpdateLabels(context, [], [AI_DONE_TAG]);
+        if (!completed.success) {
+            if (releaseUnpublished && await current()) await safeUpdateLabels(context, [AI_PROCESSING_TAG], []);
+            return { published: false, released: false, errors: completed.errors };
+        }
     }
     const toRelease = releasedTriggerLabels(issueRef.triggeringLabel, AI_PROCESSING_TAG);
     if (!stillApplies && reviewedOccurrence === undefined) {
@@ -52,10 +57,15 @@ async function updateCompletionLabels({
         const released = await safeUpdateLabels(context, toRelease, []);
         return { published: true, released: released.success, errors: released.errors };
     }
+    // The reviewed implementation proves ownership using the active trigger.
+    // Keep that proof available until all other release work has succeeded.
+    if (reviewedImplementationLabels) toRelease.reverse();
     const errors: string[] = [];
     for (const label of toRelease) {
+        if (label === AI_PROCESSING_TAG && reviewedImplementationLabels && !reviewedImplementationLabels.includes(label)) continue;
         if (!await current()) return { published: true, released: false, errors, superseded: true };
         errors.push(...(await safeUpdateLabels(context, [label], [])).errors);
+        if (reviewedImplementationLabels && errors.length) break;
     }
     return { published: true, released: errors.length === 0, errors };
 }

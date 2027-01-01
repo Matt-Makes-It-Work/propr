@@ -1,14 +1,16 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { mkdtemp, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { after, beforeEach, mock } from 'node:test';
-import type { IssueJobData } from '@propr/core';
+import type { CommentJobData, IssueJobData } from '@propr/core';
 import RedisMock from 'ioredis-mock';
 import { setPersistedConfig } from './fixtures/persistedConfig.js';
 
-const dir = await mkdtemp(join(tmpdir(), 'propr-durable-renewal-'));
-Object.assign(process.env, { NODE_ENV: 'test', DATA_DIR: dir, DB_FILENAME: join(dir, 'renewal.sqlite'), PROPR_DEMO_MODE: 'true' });
+const dir = await mkdtemp(join(await realpath(tmpdir()), 'propr-durable-renewal-'));
+Object.assign(process.env, { GIT_CLONES_BASE_PATH: join(dir, 'clones'), GIT_WORKTREES_BASE_PATH: dir,
+    WORKTREE_ADMISSION_RESERVE_BYTES: '1', WORKTREE_TASK_BUDGET_BYTES: '1', NODE_ENV: 'test', DATA_DIR: dir, DB_FILENAME: join(dir, 'renewal.sqlite'), PROPR_DEMO_MODE: 'true' });
 const alice = { id: 21, login: 'alice' };
 const bot = { id: 45, login: 'propr-dev[bot]' };
 const event = (id: number, name: string, actor = bot, created_at?: string) => ({ id, event: 'labeled', label: { name }, actor, created_at });
@@ -120,6 +122,84 @@ test('a human re-trigger after done, cancellation or processing gets one owned d
     events.push(event(5, 'AI-done'), { ...event(6, 'AI', alice), event: 'unlabeled' }, event(7, 'AI', alice));
     assert.equal((await deliver()).status, 'accepted');
     assert.deepEqual((await attempts()).map(a => a.request_key), ['github-label:4', 'github-label:7']);
+});
+
+test('reviewed renewal clears only its stale markers before planning and queues a verified coder once', async t => {
+    const { prepareIntakeDispatch } = await import('../src/jobs/issueJobDispatcher.js');
+    const repository = 'acme/widgets';
+    const branch = 'issue-' + number;
+    const plan = 'Reviewed specification';
+    const blob = createHash('sha1').update('blob ' + plan.length + '\0' + plan).digest('hex');
+    const revision = createHash('sha256').update(JSON.stringify(['main', issue().title, issue().body, []])).digest('hex');
+    const coderGithub = {
+        paginate: async () => [],
+        async request(route: string, input: Parameters<typeof github.request>[1]) {
+            if (route.endsWith('/contents/{path}')) return { data: { sha: blob, encoding: 'base64', content: Buffer.from(plan).toString('base64') } };
+            if (route.endsWith('/pulls/{pull_number}')) return { data: { user: bot, draft: true, state: 'open',
+                head: { ref: branch, sha: 'head', repo: { full_name: repository } }, base: { ref: 'main' } } };
+            return github.request(route, input);
+        },
+    };
+    const receipts: Array<{ name: string; data: CommentJobData; getState: () => Promise<string> }> = [];
+    const queue = {
+        client: Promise.resolve(redis),
+        getJob: async () => receipts[0],
+        add: async (name: string, data: CommentJobData) => receipts.push({ name, data, getState: async () => 'waiting' }),
+    };
+    let plans = 0;
+    const prepare: typeof prepareIntakeDispatch = (job, current) => prepareIntakeDispatch(job, current, {
+        queue: queue as never,
+        getAllCustomLabels: async () => [],
+        verifyReviewedCoder: coder => core.verifyReviewedCoder(coder, undefined, {
+            getAuthenticatedOctokit: async () => coderGithub, detectVerifiedBotUsername: async () => bot.login,
+        } as never),
+        planIssueIntake: async (_issue, _triggers, _deps, isCurrent, ctx) => {
+            plans++;
+            assert.deepEqual(labels, ['AI', 'reviewed-plan', 'base-main', 'foreign-done']);
+            assert.equal(await isCurrent!(), true);
+            const identity = { repository, issue: number, branch, pr: 87 };
+            const state = { ...identity, plan, blob, revision, occurrence: ctx!.occurrence, stage: 'coding' as const,
+                commit: 'head', base: 'main', baseHead: 'base', requirements: issue().body, issueBody: issue().body };
+            await db('reviewed_plan_dispatches').insert({ ...identity, checkpoint: JSON.stringify(state) });
+            await ctx!.save(state);
+            return null;
+        },
+    }, async () => ({ request: null }));
+    t.mock.module('../src/jobs/issueJobDispatcher.js', { namedExports: { prepareIntakeDispatch: prepare, handleDispatch: assert.fail } });
+    t.mock.module('../src/jobs/processGitHubIssueJob.js', { namedExports: { processGitHubIssueJob: assert.fail } });
+    const { processDurableIssueDispatch } = await import('../src/jobs/durableIssueDispatchWorker.js');
+    const markers = ['AI-done', 'build-processing', 'AI-cancelled'];
+    labels = ['AI', 'reviewed-plan', 'base-main', 'foreign-done', ...markers];
+    events = [...markers.map((label, i) => event(i + 1, label)), event(4, 'AI', alice)];
+    const reserve = async () => {
+        assert.equal((await deliver()).status, 'accepted');
+        const identity = (await ledger.unsettled()).find(item => item.issue === core.githubDispatchIdentity(issue().id))!;
+        const { id } = await db('issue_dispatch_jobs').where({ dispatch_id: identity.dispatch_id }).first();
+        const job = { id, name: core.DURABLE_ISSUE_JOB, data: { identity, jobId: id, kind: 'parent' }, opts: {}, attemptsMade: 0 };
+        return () => processDurableIssueDispatch(job as never);
+    };
+    const run = await reserve();
+    assert.deepEqual(await run(), { status: 'dispatched' });
+    assert.equal((await run()).reason, 'stale_dispatch_delivery');
+    assert.deepEqual(removed, markers);
+    assert.equal(receipts.length, 1);
+    assert.equal(receipts[0].data.reviewedCoder?.issue.legacyPollEventId, '4');
+
+    // A replacement of a still-pending marker while another DELETE is in flight revokes the renewal.
+    number++;
+    labels.push(...markers);
+    const cancelled = await reserve();
+    const request = github.request;
+    t.mock.method(github, 'request', async (route: string, input: Parameters<typeof request>[1]) => {
+        const response = await request(route, input);
+        if (route.startsWith('DELETE ')) events.push({ ...event(5, 'AI-cancelled'), event: 'unlabeled' }, event(6, 'AI-cancelled'));
+        return response;
+    });
+    assert.deepEqual(await cancelled(), { status: 'cancelled', reason: 'intent_not_current' });
+    assert.deepEqual(removed, [...markers, 'AI-done']);
+    assert.ok(labels.includes('AI-cancelled'));
+    assert.equal(plans, 1);
+    assert.equal(receipts.length, 1);
 });
 
 test('polling alone can renew a done issue and selects the applied trigger rather than the first configured one', async () => {

@@ -59,6 +59,7 @@ export interface PRJobContext {
     primaryProcessingLabels: string[];
     isBatchJob: boolean;
     commentsToProcess: UnprocessedComment[];
+    reviewedImplementation?: boolean;
     /** The job's command, for the processing-label gate; absent counts as a plain follow-up. */
     jobRequest?: Pick<CommentJobData, 'commandMode' | 'ultrafixMeta' | 'pluginCommand' | 'reviewedImplementationHead'>;
 }
@@ -448,7 +449,11 @@ export async function executeReviewProcessing(params: ExecuteReviewParams): Prom
     const { posted: successCount, failed: failCount } = countReviewOutcomes(reviewResults);
 
     const ultrafixHistoryMeta = await resolveUltrafixHistoryMeta(job, { repoOwner, repoName, pullRequestNumber }, redisClient);
-    const scoreContext: ReviewScoreContext = { repository: `${repoOwner}/${repoName}`, pullRequestNumber, taskId, headSha: prData!.data.head.sha, hasCurrentCheckFailure, changedFilePaths, ultrafix: ultrafixHistoryMeta, epic: epicProgress };
+    const scoreContext: ReviewScoreContext = {
+        reviewedImplementation: context.reviewedImplementation || Boolean(job.data.reviewedImplementationHead),
+        repository: `${repoOwner}/${repoName}`, pullRequestNumber, taskId, headSha: prData!.data.head.sha,
+        hasCurrentCheckFailure, changedFilePaths, ultrafix: ultrafixHistoryMeta, epic: epicProgress,
+    };
     await persistReviewScores(reviewResults, scoreContext, correlatedLogger);
     await publishReviewOutcomeStatus({ owner: repoOwner, repo: repoName, pullRequestNumber, results: reviewResults, context: scoreContext, redis: redisClient }, { logger: correlatedLogger });
 
