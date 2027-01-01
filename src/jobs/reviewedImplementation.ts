@@ -81,7 +81,7 @@ export async function finishReviewedImplementation(job: CommentJobData, head: st
 }
 
 export class ReviewedCompletionStopped extends Error {
-    constructor(readonly reason: 'reviewed_implementation_pr_closed' | 'reviewed_implementation_withdrawn') {
+    constructor(readonly reason: 'reviewed_implementation_pr_closed' | 'reviewed_implementation_withdrawn' | 'head_advanced_externally') {
         super(reason);
     }
 }
@@ -94,6 +94,8 @@ async function assertImplementationPr(job: CommentJobData, head: string, base: s
     const { data: pr } = await github.request('GET /repos/{owner}/{repo}/pulls/{pull_number}', { owner, repo, pull_number: pullRequestNumber });
     if (pr.number === pullRequestNumber && pr.state === 'closed')
         throw new ReviewedCompletionStopped('reviewed_implementation_pr_closed');
+    if (pr.number === pullRequestNumber && pr.state === 'open' && pr.head.sha && pr.head.sha !== head)
+        throw new ReviewedCompletionStopped('head_advanced_externally');
     if (pr.number !== pullRequestNumber || pr.state !== 'open' || pr.draft || pr.user?.login.toLowerCase() !== bot.toLowerCase()
         || pr.head.sha !== head || pr.head.ref !== job.branchName || pr.head.repo?.full_name.toLowerCase() !== repository
         || pr.base.ref !== base || pr.base.repo.full_name.toLowerCase() !== repository)

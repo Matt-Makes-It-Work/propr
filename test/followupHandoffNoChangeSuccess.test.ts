@@ -674,7 +674,7 @@ test('reviewed completion checks the live PR before each outstanding label write
     const { head, base } = implementationPr;
     for (const change of [
         { draft: true }, { number: 8 }, { user: { login: 'someone-else' } },
-        { head: { ...head, ref: 'another-branch' } }, { head: { ...head, sha: 'another-head' } },
+        { head: { ...head, ref: 'another-branch' } },
         { head: { ...head, repo: { full_name: 'fork/widgets' } } },
         { base: { ...base, ref: 'other-base' } }, { base: { ...base, repo: { full_name: 'other/widgets' } } },
     ]) {
@@ -699,8 +699,8 @@ test('reviewed completion checks the live PR before each outstanding label write
     assert.equal(enqueueReview.mock.callCount(), 1);
 });
 
-for (const pending of ['done label', 'trigger release', 'success comment', 'linked issue closure', 'withdrawal', 'cancellation']) {
-    test(`reviewed completion stops retrying after closure or withdrawal during ${pending}`, async () => {
+for (const pending of ['done label', 'trigger release', 'success comment', 'linked issue closure', 'withdrawal', 'cancellation', 'head drift']) {
+    test(`reviewed completion holds interrupted work on ${pending}`, async () => {
         const { h } = await pushedReviewedImplementation();
         const recover = () => recoverInterruptedFollowupHandoffs(h.deps as never);
         recoveredCi.mock.mockImplementationOnce(async () => { throw new Error('interrupted after startup'); });
@@ -715,14 +715,16 @@ for (const pending of ['done label', 'trigger release', 'success comment', 'link
         if (pending === 'withdrawal') labels.delete('AI');
         if (pending === 'cancellation') labels.add('AI-cancelled');
         const offset = pending === 'trigger release' ? 1 : 0;
-        if (!withdrawn) readImplementationPr.mock.mockImplementationOnce(() => ({ ...implementationPr, state: 'closed',
+        const drift = pending === 'head drift';
+        if (drift) implementationPr.head.sha = 'a'.repeat(40);
+        else if (!withdrawn) readImplementationPr.mock.mockImplementationOnce(() => ({ ...implementationPr, state: 'closed',
             merged: pending === 'linked issue closure' }), readImplementationPr.mock.callCount() + offset);
         const result = await recover();
         assert.equal(result.awaitingOperator, 1);
         assert.equal(result.errors, 0);
         const held = await loadFollowupHandoff({ database }, KEY);
         assert.equal(held?.status, HANDOFF_AWAITING_OPERATOR);
-        assert.equal(held?.status_reason, withdrawn ? 'reviewed_implementation_withdrawn' : 'reviewed_implementation_pr_closed');
+        assert.equal(held?.status_reason, drift ? 'head_advanced_externally' : withdrawn ? 'reviewed_implementation_withdrawn' : 'reviewed_implementation_pr_closed');
         assert.equal((await recover()).inspected, 0);
         assert.deepEqual(writes, pending === 'trigger release' ? ['AI-done'] : []);
         assert.deepEqual(h.octokit.mutations, []);

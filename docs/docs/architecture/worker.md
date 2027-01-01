@@ -82,6 +82,8 @@ The worker opens one draft PR with `.issues/plans/<issue>/plan.md`. Two distinct
 
 Manual PR commands sent before the initial review starts are ignored. Send a new command or edit the original after review starts. GitHub records timestamps to the second, so wait until the next second if you send a command immediately after startup.
 
+If an issue closes or its title or body changes while a queued job still has the old snapshot, that job stops. To authorize the new requirements, reopen the issue if necessary and reapply the trigger label. The previous trigger cannot authorize edits made after it.
+
 If the run requests a decision, answer on the source issue as a repository writer and explicitly retry. A comment alone cannot restart the run. For a missing reviewer, restore the model or supply an eligible replacement before retrying. Completed slots are retained. A material scope change requires a newly authorized revision and a fresh panel on the same PR. After closing the PR, use a new trigger application for new work.
 
 ## Phase 2: Agent Implementation

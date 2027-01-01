@@ -265,4 +265,10 @@ test('an authorized /review cannot reach command handling before the new draft n
     readPull.mock.mockImplementationOnce(async () => ({ ...live, head: { ...live.head, repo: { full_name: 'fork/allowed' } } }));
     await deliver();
     assert.equal(options.commentProcessor.mock.callCount(), 2, 'a fork with the same branch and SHA does not own the plan');
+    readPull.mock.mockImplementationOnce(async () => ({ ...live, head: { ...live.head, repo: null } }));
+    await deliver();
+    assert.equal(options.commentProcessor.mock.callCount(), 3, 'a deleted fork cannot be an unbound same-repository plan');
+    readPull.mock.mockImplementationOnce(async () => ({ ...live, head: { ...live.head, sha: '' } }));
+    await assert.rejects(deliver, /Cannot verify the PR head/);
+    assert.equal(options.commentProcessor.mock.callCount(), 3);
 });

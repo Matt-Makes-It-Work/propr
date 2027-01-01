@@ -245,8 +245,8 @@ export async function processDurableIssueDispatch(
                 // A crash in any of the preceding read-only checks can be
                 // redriven. After this CAS, external requests may have landed.
                 if (!await ledger.beginEffects(owner, await currentDispatchProcessIdentity())) throw lostClaim();
-                const current = async () => {
-                    const withdrawal = await readDurableIssueTriggerWithdrawal(scoped.data, owner.identity.issue);
+                const current = async (check?: 'lease-only') => {
+                    const withdrawal = check === 'lease-only' ? null : await readDurableIssueTriggerWithdrawal(scoped.data, owner.identity.issue);
                     if (!await ledger.ownsJob(owner)) throw lostClaim();
                     return withdrawal === null;
                 };

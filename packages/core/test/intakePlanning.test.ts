@@ -579,7 +579,7 @@ test('repository intake persists the reviewed specification, replays approvals a
                     occurrence: 'before-rename', explicitRetry: true, retryRequestedAt: renamed - 1,
                     save: async () => assert.fail('Retry predates title change'),
                 });
-                await assert.rejects(staleTitle, /Issue requirements changed/);
+                await assert.rejects(staleTitle, { name: 'UnrecoverableError', message: /Issue requirements changed/ });
                 // A delayed poll sees the new title even though the trigger came first.
                 issue.title = 'New objective';
                 await staleTitle();
@@ -613,7 +613,12 @@ test('repository intake persists the reviewed specification, replays approvals a
             if (scenario === 'body-answer' || scenario === 'body-scope') {
                 const previous = state!;
                 editedAt = new Date(previous.heldAt! + 1).toISOString();
+                issue.issueBodySnapshot = { body: previous.issueBody! };
+                await assert.rejects(retry, { name: 'UnrecoverableError', message: /new trigger/ });
+                assert.equal(spent.length, 4);
+                issue.issueBodySnapshot = { body: previous.issueBody + ' Include a policy check.' };
                 await retry();
+                delete issue.issueBodySnapshot;
                 assert.deepEqual(spent.slice(4), ['synthesis']);
                 assert.equal(state!.pr, previous.pr);
                 assert.equal(opened, 1);

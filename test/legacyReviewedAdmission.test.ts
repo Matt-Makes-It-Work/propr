@@ -161,7 +161,7 @@ for (const durable of [false, true]) {
                 ...(durable && { durableDispatchId: id, durableTriggerEventId: eventId }),
                 intakePlanning: { issue: source, triggers, strategy } },
                 async updateData(next: typeof this.data) { this.data = next; } };
-            return prepareIntakeDispatch(parent as never, durable ? async () => true : undefined, {
+            return prepareIntakeDispatch(parent as never, durable ? async check => check === 'lease-only' || labels.includes(application.label.name) : undefined, {
                 getAllCustomLabels: async () => [], verifyReviewedCoder: assert.fail,
                 queue: { client: Promise.resolve(redis), toKey: (key: string) => key } as never,
                 planIssueIntake: (detected, names, _deps, current, context) => {
@@ -171,7 +171,7 @@ for (const durable of [false, true]) {
                         reviewedModels: async () => { selections++; return { planner: 'planner', peers: ['only-one'] }; },
                     } as never, current, context);
                 },
-            }, async () => ({ request: null }));
+            });
         };
         await dispatch(newer);
         assert.deepEqual(labels, ['AI', 'reviewed-plan', 'base-main']);
@@ -192,8 +192,36 @@ for (const durable of [false, true]) {
         assert.equal(await dispatch(reapplied, 'skip-plan'), true);
         labels.pop();
         await dispatch(reapplied);
-        assert.equal((await checkpoint()).occurrence, '603');
+        const nextHold = await checkpoint();
+        assert.equal(nextHold.occurrence, '603');
         assert.equal(selections, 2);
+
+        labels.push('AI');
+        const target = { ...issue, number };
+        const retry = async (id: number, requestedAt: number) => {
+            const afterEventId = String(timeline.at(-1)!.id);
+            const reservation = await core.reserveIssueRetryRequest(core.db, target, {
+                requesterId: String(actor.id), requestedAt, afterEventId,
+            }, { events: timeline, now: requestedAt });
+            assert.ok('reserved' in reservation);
+            const request = await core.beginIssueRetryPublication(core.db, reservation.reserved,
+                { commentId: number * 1000 + id, actorId: actor.id, afterEventId }, requestedAt);
+            assert.ok(request);
+            await core.recordIssueRetryPublication(core.db, request, 'possible');
+            const application = event(id, 'AI', requestedAt);
+            timeline.push(application);
+            return { application, request };
+        };
+        // A request made before the hold cannot authorize work, but must release its slot.
+        const staleRetry = await retry(607, nextHold.heldAt - 1);
+        assert.equal(await dispatch(staleRetry.application), false);
+        assert.deepEqual(await checkpoint(), nextHold);
+        const { application, request } = await retry(608, nextHold.heldAt + 2000);
+        assert.equal(await dispatch(application), false);
+        assert.equal((await checkpoint()).occurrence, '608:retry:' + request.id);
+        assert.match((await checkpoint()).hold, /two eligible/);
+        assert.deepEqual(await core.findIssueRetryRequests(core.db, target), []);
+        assert.equal(selections, 3);
 
         const closeTime = held.heldAt + 5000;
         closedPr = { state: 'closed', closed_at: new Date(closeTime).toISOString(), user: { login: 'app[bot]' },
@@ -230,7 +258,7 @@ for (const durable of [false, true]) {
         assert.equal(replacement.occurrence, '606');
         assert.equal(replacement.superseded[11].occurrence, newer.id.toString());
         assert.notDeepEqual(replacement.costBudgetTaskIds, held.costBudgetTaskIds);
-        assert.equal(selections, 3);
+        assert.equal(selections, 4);
 
         // The draft POST succeeded, but neither the queue nor the index received its number.
         const unbound = { ...closed, stage: 'draft', pr: undefined, commit: 'published' };

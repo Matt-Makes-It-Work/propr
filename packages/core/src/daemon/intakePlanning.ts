@@ -313,8 +313,11 @@ async function reviewedSource(issue: DetectedIssue, github: Awaited<ReturnType<t
         if (await isAuthorizedIssueUpdateComment(issue, { actor: user.login, actorType: user.type, text: comment.body },
             'reviewed-plan-' + issue.id, { ...permissions, mayWrite })) discussion.push(comment);
     }
-    if (data.state !== 'open' || data.title !== issue.title || (issue.issueBodySnapshot && issue.issueBodySnapshot.body !== (data.body ?? null)))
-        throw new Error('Issue requirements changed or issue closed');
+    if (data.state !== 'open' || data.title !== issue.title || (issue.issueBodySnapshot && issue.issueBodySnapshot.body !== (data.body ?? null))) {
+        // Retrying the same job would replay the frozen snapshot. Only a fresh application can authorize the edit.
+        const { UnrecoverableError } = await import('bullmq');
+        throw new UnrecoverableError('Issue requirements changed or issue closed. Apply a new trigger to the open issue after confirming the changes.');
+    }
     const requirements = [data.title, data.body, ...discussion.map(c => c.body)].filter(Boolean).join('\n\n');
     const revision = createHash('sha256').update(JSON.stringify([
         base, data.title, data.body, discussion.map(comment => [comment.id, comment.user?.id, comment.body]),
@@ -343,6 +346,8 @@ async function unboundPlanHead(repository: string, pr: number, getClient: typeof
     const [owner, repo] = repository.split('/');
     const github = await getClient();
     const { data: pull } = await github.request('GET /repos/{owner}/{repo}/pulls/{pull_number}', { owner, repo, pull_number: pr });
+    // A deleted fork cannot own a same-repository plan, even when its last SHA matches.
+    if (pull.number === pr && pull.head.repo === null) return;
     if (pull.number !== pr || !pull.head.repo?.full_name || !pull.head.ref || !pull.head.sha)
         throw new Error('Cannot verify the PR head during reviewed-plan publication');
     if (pull.head.repo.full_name.toLowerCase() === key) return pull.head;

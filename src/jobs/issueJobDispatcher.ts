@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { Job } from 'bullmq';
+import { Job, UnrecoverableError } from 'bullmq';
 import type { Logger } from 'pino';
 import {
     planIssueIntake, verifyReviewedCoder, db, hasReviewedPlanOwner, findIssueSubmission, resolveTaskSubmissionRetry, admittedSubmissionTriggers, logger, selectRetryRun, consumeIssueRetryRequest,
@@ -168,7 +168,7 @@ async function mayStartOrdinaryIntake(data: IssueJobData, request: NonNullable<I
     return reviewedTriggerAppliedAfter(issue, triggers, github, trigger, Math.max(prior.heldAt ?? 0, prior.reviewStartedAt ?? 0, closedAt));
 }
 
-export async function prepareIntakeDispatch(job: Job<IssueJobData>, isCurrent?: () => Promise<boolean>,
+export async function prepareIntakeDispatch(job: Job<IssueJobData>, isCurrent?: (check?: 'lease-only') => Promise<boolean>,
     reviewed: {
         planIssueIntake: typeof planIssueIntake; verifyReviewedCoder: typeof verifyReviewedCoder; queue: typeof issueQueue;
         getAllCustomLabels?: typeof getAllCustomLabels;
@@ -205,6 +205,17 @@ export async function prepareIntakeDispatch(job: Job<IssueJobData>, isCurrent?: 
             const { claimLegacyPoll } = await import('@propr/core');
             if (!await claimLegacyPoll(redisClient, job.data)) return false;
         }
+        // A hold removes its own trigger. Only the job lease must still be live
+        // to release the retry slot when planning ends without a coder.
+        const settle = async (result: false | 'coder-queued'): Promise<false | 'coder-queued'> => {
+            if ((result || selectedRetry) && !await owns(result ? undefined : 'lease-only')) return false;
+            if (selectedRetry) await consumeIssueRetryRequest({ database: db, evidence: redisRetryOutcomeEvidence(() => queue.client) }, selectedRetry);
+            return result;
+        };
+        const onPlanningError = async (error: unknown): Promise<never> => {
+            if (error instanceof UnrecoverableError) await settle(false);
+            throw error;
+        };
         const retryPrefix = triggerEvent + ':retry:';
         const checkpoint = job.data.reviewedPlan;
         const occurrence = selectedRetry ? retryPrefix + selectedRetry.id
@@ -235,9 +246,9 @@ export async function prepareIntakeDispatch(job: Job<IssueJobData>, isCurrent?: 
             if (closed) {
                 const after = Math.max(Date.parse(data.closed_at ?? ''), previous.heldAt ?? 0);
                 if ((selectedRetry && !(selectedRetry.requestedAt > after))
-                    || !await reviewedTriggerAppliedAfter(request.issue, request.triggers, github, occurrence, after)) return false;
+                    || !await reviewedTriggerAppliedAfter(request.issue, request.triggers, github, occurrence, after)) return settle(false);
             }
-        } else if (unrecorded?.state === 'closed') return false;
+        } else if (unrecorded?.state === 'closed') return settle(false);
         const prior = new Set(closed ? [] : job.data.costBudgetTaskIds);
         if (previous && !closed && !previous.implementationHead && previous.stage !== 'code-review'
             && (previous.occurrence === occurrence || explicitRetry) && (!activeCheckpoint?.pr || activeCheckpoint.pr === previous.pr)) {
@@ -280,11 +291,11 @@ export async function prepareIntakeDispatch(job: Job<IssueJobData>, isCurrent?: 
                     return !(handoff.status === HANDOFF_ACTIVE && handoff.agent_completed === 1 && handoff.phase === 'committed');
                 },
                 save: state => saveData({ ...job.data, reviewedPlan: state }),
-            });
+            }).catch(onPlanningError);
         });
         const state = job.data.reviewedPlan;
         if (state?.occurrence !== occurrence || state.hold || state.stage !== 'coding'
-            || !state.pr || !state.commit || !state.blob) return false;
+            || !state.pr || !state.commit || !state.blob) return settle(false);
         const key = reviewedCoderKey(state);
         const coder = {
             repoOwner: job.data.repoOwner, repoName: job.data.repoName, pullRequestNumber: state.pr,
@@ -299,12 +310,12 @@ export async function prepareIntakeDispatch(job: Job<IssueJobData>, isCurrent?: 
         const jobId = 'reviewed-coder-' + key;
         let receipt = await queue.getJob(jobId);
         if (!receipt) {
-            await reviewed.verifyReviewedCoder(coder);
+            await reviewed.verifyReviewedCoder(coder).catch(onPlanningError);
             if (!await owns()) return false;
             await queue.add('processPullRequestComment', coder, { jobId, removeOnComplete: false, removeOnFail: false });
             receipt = await queue.getJob(jobId);
         }
-        if (await receipt?.getState?.() === 'failed') return false;
+        if (await receipt?.getState?.() === 'failed') return settle(false);
         if (!receipt || receipt.name !== 'processPullRequestComment' || !('reviewedCoder' in receipt.data)
             || receipt.data.reviewedCoder?.commit !== state.commit || receipt.data.reviewedCoder.occurrence !== occurrence
             || receipt.data.reviewedCoder.blob !== state.blob || receipt.data.reviewedCoder.revision !== state.revision
@@ -318,9 +329,7 @@ export async function prepareIntakeDispatch(job: Job<IssueJobData>, isCurrent?: 
             || JSON.stringify(receipt.data.costBudgetTaskIds) !== JSON.stringify(coder.costBudgetTaskIds)
             || receipt.data.userId !== coder.userId || receipt.data.maxCostUsd !== coder.maxCostUsd
             || receipt.data.reviewedCoder.issue.id !== request.issue.id || receipt.data.branchName !== state.branch || receipt.data.pullRequestNumber !== state.pr) throw new Error('Missing reviewed coder receipt');
-        if (!await owns()) return false;
-        if (selectedRetry) await consumeIssueRetryRequest({ database: db, evidence: redisRetryOutcomeEvidence(() => queue.client) }, selectedRetry);
-        return 'coder-queued';
+        return settle('coder-queued');
     }
     if (isCurrent && !await isCurrent()) return false;
     if (!await mayStartOrdinaryIntake(job.data, request)) return false;
