@@ -77,8 +77,9 @@ export async function autoUltrafixOnOpen(params: StartParams, createdByPropr = f
         await octokit.request('POST /repos/{owner}/{repo}/issues/{issue_number}/labels', { owner, repo, issue_number: pr, labels: ['ultrafix'] });
         try {
             await assertStartupCurrent();
-            if (!pending || !previous?.active) await startLoop(redisClient, { owner, repo, pr, ...settings }, false);
-            await enqueueNextStep({ ...params, ...(reviewed && { reviewedImplementationHead: data.head.sha }), completedAction: 'review', ultrafixMeta: { mode: 'ultrafix', instructions: '', ...settings } }, 'review', 0, 1, assertStartupCurrent);
+            const pin = reviewed ? { reviewedImplementationHead: data.head.sha } : {};
+            if (!pending || !previous?.active) await startLoop(redisClient, { owner, repo, pr, ...settings, ...pin }, false);
+            await enqueueNextStep({ ...params, ...pin, completedAction: 'review', ultrafixMeta: { mode: 'ultrafix', instructions: '', ...settings } }, 'review', 0, 1, assertStartupCurrent);
         } catch (error) {
             if (reviewed) throw error; // Recovery resumes the same epoch and first-step job.
             if (await clearUltrafixStateIfCurrent(redisClient, { owner, repo, pr }, workEpoch)) {

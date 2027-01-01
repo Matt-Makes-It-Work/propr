@@ -167,6 +167,7 @@ export interface ReviewedPlanDispatch {
     requirements: string;
     issueBody?: string;
     issueTitle?: string;
+    discussionIds?: number[];
     clarification?: { original: string; question: string };
     base: string;
     baseHead: string;
@@ -176,6 +177,7 @@ export interface ReviewedPlanDispatch {
     plan?: string;
     implementationHead?: string;
     reviewStarted?: boolean;
+    reviewStartedAt?: number;
     publishParent?: string;
     commit?: string;
     blob?: string;
@@ -186,6 +188,7 @@ export interface ReviewedPlanDispatch {
     reviews?: Record<string, string[]>;
     dispositions?: string[];
     hold?: string;
+    heldAt?: number;
 }
 
 export type SystemAction = 'auto_resolve_merge_conflicts';

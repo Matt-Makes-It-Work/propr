@@ -130,6 +130,7 @@ await mock.module('../packages/core/src/utils/retryHandler.js', {
     namedExports: { ...retryHandlerNamedExports, withRetry: mock.fn(async (fn: () => Promise<unknown>) => fn()), retryConfigs: { githubApi: {} } },
 });
 
+await mock.module('../packages/core/src/daemon/intakePlanning.js', { namedExports: { reviewedPlanForPr: async () => undefined } });
 const { processCommentEvent, setUltrafixDeps } = await import('../packages/core/src/webhook/commentEventHandler.js');
 const { closeConnection } = await import('../packages/core/src/db/connection.js');
 const { shutdownQueue } = await import('../packages/core/src/queue/taskQueue.js');

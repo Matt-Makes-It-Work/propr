@@ -3,7 +3,7 @@ import type { ReviewedPlanDispatch } from '../queue/taskQueue.types.js';
 export const planFormat = 'Use Markdown headings Scope, Approach, Risks and Tests. Under Scope list intended repository-relative implementation paths (including tests, new files and both sides of renames) on one line: "Files: src/example.ts, test/example.test.ts". All changed files must be listed. Do not list the plan itself. Report missing context, do not invent file contents.';
 
 function targets(plan: string) {
-    return (/^(?:[-*] )?(?:\*\*)?Files:(?:\*\*)?[ \t]*(.+)$/im.exec(plan)?.[1] ?? '').split(',').map(path => path.replaceAll('`', '').trim().replace(/^\.\//, '')).filter(Boolean);
+    return (/^(?:[-*] )?(?:Files:|\*\*Files(?::\*\*|\*\*:))[ \t]*(.+)$/im.exec(plan)?.[1] ?? '').split(',').map(path => path.replaceAll('`', '').trim().replace(/^\.\//, '')).filter(Boolean);
 }
 
 export function validPlan(plan: string) {

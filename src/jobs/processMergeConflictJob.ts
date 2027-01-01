@@ -2,7 +2,7 @@ import { stripStatusSlot } from '@propr/shared';
 import { startPRProcessingLockHeartbeat, releasePRProcessingLock } from './prProcessingLock.js';
 import { Job } from 'bullmq';
 import type { Logger } from 'pino';
-import { logger, getAuthenticatedOctokit } from '@propr/core';
+import { logger, getAuthenticatedOctokit, reviewedPlanForPr } from '@propr/core';
 import { withRetry, retryConfigs } from '@propr/core';
 import { getStateManager, TaskStates } from '@propr/core';
 import type { WorkerStateManager } from '@propr/core';
@@ -372,6 +372,17 @@ async function processAdmittedMergeConflictJob(job: Job<MergeConflictJobData>): 
 
         try {
             octokit = await withRetry(() => getAuthenticatedOctokit(), { ...retryConfigs.githubApi, correlationId }, 'get_authenticated_octokit');
+            const head = await resolveMergeJobHead({
+                octokit, pullRequestNumber, repoOwner, repoName, headBranch, headSha, correlationId, correlatedLogger,
+            });
+            ({ target, headSha: processedHeadSha } = head);
+            const plan = !target.isFork && await reviewedPlanForPr(
+                repoOwner + '/' + repoName, pullRequestNumber, target.branchName, processedHeadSha);
+            if (plan && (plan.hold || plan.pr !== pullRequestNumber || plan.stage !== 'code-review'
+                || !plan.implementationHead || plan.reviewStarted !== true)) {
+                await stateManager.updateTaskState(taskId, TaskStates.COMPLETED, { reason: 'Skipped merge while the reviewed plan is pending' });
+                return { status: 'skipped', reason: 'plan_under_review', pullRequestNumber };
+            }
             const githubToken = await octokit.auth({ type: "installation" }) as GitHubToken;
 
             const startingComment = await octokit.request('POST /repos/{owner}/{repo}/issues/{issue_number}/comments', {
@@ -380,10 +391,6 @@ async function processAdmittedMergeConflictJob(job: Job<MergeConflictJobData>): 
             });
             startingCommentId = (startingComment as { data: { id: number } }).data.id;
 
-            const head = await resolveMergeJobHead({
-                octokit, pullRequestNumber, repoOwner, repoName, headBranch, headSha, correlationId, correlatedLogger,
-            });
-            ({ target, headSha: processedHeadSha } = head);
             publication = new PullRequestPublication(octokit, { repoOwner, repoName, pullRequestNumber }, head.prData);
 
             ({ prInfo, prDescription, recentComments } = await fetchMergeTitleContextInfo({

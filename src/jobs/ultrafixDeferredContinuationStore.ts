@@ -24,6 +24,8 @@ export interface UltrafixDeferredContinuation {
     savedAt: string;
     reason: string;
     userId?: string;
+    reviewedImplementationHead?: string;
+    deferredJobId?: string;
     ultrafixMeta?: UltrafixCommandMeta;
     workEpoch?: number;
 }

@@ -198,6 +198,9 @@ await mock.module('../packages/core/src/utils/retryHandler.js', {
 });
 
 // Import module under test AFTER mocks
+await mock.module('../packages/core/src/daemon/intakePlanning.js', { namedExports: {
+    ...await import('../packages/core/src/daemon/intakePlanning.js'), reviewedPlanForPr: async () => undefined,
+} });
 const { processCommentEvent, handleCommentDeleted, handleCommentEdited, setUltrafixDeps } = await import(
     '../packages/core/src/webhook/commentEventHandler.js'
 );

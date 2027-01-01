@@ -25,7 +25,7 @@ export async function finishReviewedImplementation(job: CommentJobData, head: st
         await assertCurrent();
         if (state.stage !== 'code-review' || !await db('reviewed_plan_dispatches')
             .where({ repository, issue: issue.number, checkpoint: JSON.stringify(state) })
-            .update({ checkpoint: JSON.stringify({ ...state, reviewStarted: true }) }))
+            .update({ checkpoint: JSON.stringify({ ...state, reviewStarted: true, reviewStartedAt: Date.now() }) }))
             throw new Error('Reviewed implementation changed before issue completion');
     } else if (plan.stage !== 'code-review' || plan.implementationHead !== head || plan.issue !== issue.number
         || plan.branch !== job.branchName || plan.occurrence !== occurrence || plan.revision !== revision

@@ -576,6 +576,8 @@ test('a failed post-push promotion resumes with the recorded SHA and starts the 
 test('reviewed completion retries failed label writes from the pushed handoff without requeuing review', async () => {
     const { h } = await pushedReviewedImplementation();
     labels.add('AI-processing');
+    const beforeStartup = Date.now();
+    let startedAt: number | undefined;
     for (const [failed, successful] of [
         ['AI-done', []],
         ['AI-processing', ['AI-done']],
@@ -586,7 +588,11 @@ test('reviewed completion retries failed label writes from the pushed handoff wi
         assert.equal(summary.errors, 1);
         assert.equal(summary.published, 0);
         assert.equal((await loadFollowupHandoff({ database }, KEY))?.phase, 'pushed');
-        assert.equal((await loadPlan()).reviewStarted, true);
+        const plan = await loadPlan();
+        assert.equal(plan.reviewStarted, true);
+        assert.ok(plan.reviewStartedAt >= beforeStartup && plan.reviewStartedAt <= Date.now());
+        startedAt ??= plan.reviewStartedAt;
+        assert.equal(plan.reviewStartedAt, startedAt, 'retrying labels must preserve the command cutoff');
         assert.deepEqual(writes, successful);
         assert.deepEqual(h.octokit.mutations, []);
         assert.deepEqual(h.stateManager.transitions, []);

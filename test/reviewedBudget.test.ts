@@ -14,9 +14,12 @@ test('reviewed planning charges prior work and hands off the same budget to the 
     const redis = new Redis();
     const checkedPrs: number[] = [];
     const github = { request: async (endpoint: string, params: { pull_number: number }) => {
+        if (endpoint.endsWith('/timeline')) return { headers: {}, data: [{
+            id: 48, event: 'labeled', label: { name: 'AI' }, actor: { id: 99, login: 'author' }, created_at: '2026-02-02T10:01:00Z',
+        }] };
         assert.equal(endpoint, 'GET /repos/{owner}/{repo}/pulls/{pull_number}');
         checkedPrs.push(params.pull_number);
-        return { data: { state: params.pull_number === 46 ? 'open' : 'closed' } };
+        return { data: { state: params.pull_number === 46 ? 'open' : 'closed', closed_at: '2026-02-02T10:00:00Z' } };
     } };
     t.mock.module('../packages/core/src/auth/githubAuth.js', { namedExports: {
         getAuthenticatedOctokit: async () => github, getGitHubInstallationToken: async () => 'token',
@@ -145,7 +148,7 @@ test('reviewed planning charges prior work and hands off the same budget to the 
 
     await t.test('new legacy application after PR closure starts a fresh budget despite a reused issue job ID', async () => {
         const id = 'issue-org-repo-43';
-        const issue = { repoOwner: 'org', repoName: 'repo', number: 43, id: 53, triggeredById: 'user', labels: ['AI'] };
+        const issue = { repoOwner: 'org', repoName: 'repo', number: 43, id: 53, triggeredById: '99', labels: ['AI'] };
         const receipts = new Map<string, { name: string; data: CommentJobData }>();
         const queue = {
             client: Promise.resolve(redis), toKey: (key: string) => key, getJob: async (key: string) => receipts.get(key),

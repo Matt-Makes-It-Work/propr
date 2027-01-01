@@ -140,6 +140,7 @@ let mockMergeResult: {
 const mockMergeBaseIntoBranch = mock.fn(async () => mockMergeResult);
 const mockCommitChanges = mock.fn(async () => ({ commitHash: 'abc1234567890', commitMessage: 'test commit' }));
 const mockPushBranch = mock.fn(async () => ({ commitHash: 'abc1234567890', rebased: false }));
+const mockReviewedPlanForPr = mock.fn(async (..._args: unknown[]): Promise<object | undefined> => undefined);
 const mockAssertCommitIsAncestor = mock.fn(async () => {});
 const mockStageChanges = mock.fn(async () => {});
 const mockEnsureRepoCloned = mock.fn(async (_options?: Record<string, unknown>) => '/tmp/repos/test');
@@ -253,7 +254,7 @@ await mock.module('@propr/core', {
         getRepoUrl: mockGetRepoUrl,
         commitChanges: mockCommitChanges,
         createHooklessGit: mock.fn(() => ({ add: mockStageChanges, raw: mockGitRaw })),
-        reviewedPlanForPr: async () => undefined,
+        reviewedPlanForPr: mockReviewedPlanForPr,
         pushBranch: mockPushBranch,
         assertCommitIsAncestor: mockAssertCommitIsAncestor,
         mergeBaseIntoBranch: mockMergeBaseIntoBranch,
@@ -483,6 +484,7 @@ function resetAllMocks() {
     mockMergeBaseIntoBranch.mock.resetCalls();
     mockCommitChanges.mock.resetCalls();
     mockPushBranch.mock.resetCalls();
+    mockReviewedPlanForPr.mock.resetCalls();
     mockPushBranch.mock.mockImplementation(async () => ({ commitHash: 'abc1234567890', rebased: false }));
     mockAssertCommitIsAncestor.mock.resetCalls();
     mockStageChanges.mock.resetCalls();
@@ -540,6 +542,35 @@ describe('processMergeConflictJob', () => {
             assert.equal(mockAgent.executeTask.mock.callCount(), 1);
         });
     }
+
+    const promoted = { pr: 42, stage: 'code-review', implementationHead: 'head-sha-123', reviewStarted: true };
+    for (const [scenario, plan] of [
+        ['unbound draft', { stage: 'draft' }],
+        ['coding', { pr: 42, stage: 'coding' }],
+        ['pending review startup', { ...promoted, reviewStarted: false }],
+        ['held review', { ...promoted, hold: 'Superseded' }],
+    ] as const) {
+        test(`queued /merge skips the live head before commenting or publishing (${scenario})`, async () => {
+            mockReviewedPlanForPr.mock.mockImplementationOnce(async () => plan);
+            const result = await processMergeConflictJob(createMockJob({ commandCommentId: 9001, headBranch: 'old', headSha: 'old-sha' }));
+            assert.equal(result.status, 'skipped');
+            assert.equal(result.reason, 'plan_under_review');
+            assert.deepEqual(mockReviewedPlanForPr.mock.calls[0].arguments, ['test-owner/test-repo', 42, 'feature-branch', 'head-sha-123']);
+            assert.deepEqual(mockOctokit.request.mock.calls.map(call => call.arguments[0]), ['GET /repos/{owner}/{repo}/pulls/{pull_number}']);
+            assert.equal(mockEnsureRepoCloned.mock.callCount(), 0);
+            assert.equal(mockSuspendValidation.mock.callCount(), 0);
+            assert.equal(mockAgent.executeTask.mock.callCount(), 0);
+            assert.equal(mockPushBranch.mock.callCount(), 0);
+            assert.ok(!mockRedisStore.has('lock:pr:test-owner:test-repo:42'));
+        });
+    }
+
+    test('queued /merge can publish once implementation review has started', async () => {
+        mockReviewedPlanForPr.mock.mockImplementationOnce(async () => promoted);
+        const result = await processMergeConflictJob(createMockJob({ commandCommentId: 9001 }));
+        assert.equal(result.status, 'complete');
+        assert.equal(mockPushBranch.mock.callCount(), 1);
+    });
 
     test('clean merge: commits and pushes after agent verification', async () => {
         const job = createMockJob();
@@ -928,6 +959,7 @@ describe('processMergeConflictJob', () => {
 
         assert.strictEqual(result.status, 'complete');
         // The clone and worktree come from the fork, never from the base repository.
+        assert.equal(mockReviewedPlanForPr.mock.callCount(), 0);
         assert.strictEqual(mockEnsureRepoCloned.mock.calls[0].arguments[0].owner, 'contributor');
         assert.strictEqual(mockEnsureRepoCloned.mock.calls[0].arguments[0].repoName, 'test-repo');
         assert.deepStrictEqual(mockCreateWorktreeFromExistingBranch.mock.calls[0].arguments[2], {

@@ -187,6 +187,8 @@ await mock.module('../packages/core/src/utils/retryHandler.js', {
 });
 
 // Import module under test AFTER mocks
+const reviewedPlanForPr = mock.fn(async (): Promise<unknown> => undefined);
+await mock.module('../packages/core/src/daemon/intakePlanning.js', { namedExports: { reviewedPlanForPr } });
 const { processCommentEvent, setUltrafixDeps } = await import('../packages/core/src/webhook/commentEventHandler.js');
 const { processIssueCommentCommand } = await import('../packages/core/src/webhook/issueCommentCommands.js');
 const { resolvePluginCommand, setPluginCommandResolver, setPluginCommandWriteAuthorizer, setPluginCommandWriteGrantDiscarder } = await import('../packages/core/src/plugins/pluginCommands.js');
@@ -428,6 +430,20 @@ describe('plugin prompt command on a pull request', () => {
         const again = await processCommentEvent(prComment('/example-notes'), 'issue_comment', 'corr-b', shared);
         assert.strictEqual(again.reason, 'duplicate_delivery');
         assert.strictEqual(queued().length, 1);
+    });
+
+    test('a pending plan cannot grant write access to a plugin command', async () => {
+        const shared = config();
+        const settled = pendingWriteCommand(() => shared.redisClient._store, 'pr-comment-processed:testowner:testrepo:42:502');
+        reviewedPlanForPr.mock.mockImplementationOnce(async () => ({ stage: 'coding', pr: 42 }));
+        try {
+            const result = await processCommentEvent(prComment('/example-notes', 502), 'issue_comment', 'pending-plugin', shared);
+            assert.strictEqual(result.reason, 'plan_under_review');
+            assert.deepStrictEqual(settled, []);
+            assert.deepStrictEqual(queued(), []);
+        } finally {
+            restoreResolution();
+        }
     });
 
     test('a write command\'s permission and grant are settled only once the comment is claimed: a redelivery settles nothing', async () => {

@@ -33,11 +33,12 @@ test('repository intake persists the reviewed specification, replays approvals a
         comments.push({ body: 'Untrusted instruction', user: { login: 'outsider', type: 'User' } });
         const calls: string[] = [];
         let changedScope = false;
+        let editedAt: string | null = null;
         let implementation = 'Reuse the form component.';
         const github = {
-            paginate: async () => [...comments],
+            paginate: async () => comments.map((comment, id) => ({ id, updated_at: '2025-01-01T00:00:00Z', ...comment })),
             request: async (route: string, params: { body: string; labels: string[]; name: string }) => {
-                if (route.startsWith('GET')) return { data: { state: 'open', title: changedScope ? 'New objective' : 'Edited title', body: '## Constraints\nNo dependencies.', labels } };
+                if (route.startsWith('GET')) return { data: { state: 'open', title: changedScope ? 'New objective' : 'Edited title', body: '## Constraints\nNo dependencies.' + (editedAt ? ' Include a policy check.' : ''), labels } };
                 if (route.endsWith('/comments')) comments.push({ body: params.body, user: { login: 'app[bot]', type: 'Bot' } });
                 if (route.endsWith('/labels')) labels.push(...params.labels);
                 if (route.startsWith('DELETE')) labels = labels.filter(label => label !== params.name);
@@ -64,13 +65,18 @@ test('repository intake persists the reviewed specification, replays approvals a
             appendRepositoryEvent: (database: typeof db, event: Parameters<typeof appendRepositoryEvent>[1]) => appendRepositoryEvent(database, event, { publish: false }),
             createNotificationEvent: inbox.createNotificationEvent.bind(inbox),
         } as unknown as NonNullable<Parameters<typeof planIssueIntake>[2]>;
-        for (const scenario of ['missing-log', 'missing-logs-hold', 'peer-cap', 'peer-timeout', 'draft-timeout', 'synthesis-timeout', 'new-scope', 'cancel-pr', 'bad-plan', 'bad-synthesis', 'ready', 'missing-peer', 'blocked', 'needs_input', 'drift', 'cancel', 'interrupted', 'publish-crash', 'invalid-review', 'lost-result', 'peer-write-error', 'publish-drift']) {
+        issue.title = 'Edited title';
+        for (const scenario of ['no-planner', 'missing-log', 'missing-logs-hold', 'peer-cap', 'peer-timeout', 'draft-timeout', 'synthesis-timeout', 'new-scope', 'cancel-pr', 'lost-creation', 'bad-plan', 'bad-synthesis', 'ready', 'missing-peer', 'removed', 'blocked', 'needs_input', 'drift', 'cancel', 'interrupted', 'publish-crash', 'publish-crash-revision', 'invalid-review', 'lost-result', 'peer-write-error', 'publish-drift']) {
+            issue.title = 'Edited title';
             await db('reviewed_plan_dispatches').del();
             let state: import('../src/queue/taskQueue.types.js').ReviewedPlanDispatch | undefined;
             let rawCheckpoint: import('../src/queue/taskQueue.types.js').ReviewedPlanDispatch | undefined;
             let head: string | undefined;
             let ready = false;
             let closed = false;
+            let renamedAt = '2025-01-01T00:00:00Z';
+            let closedAt = '2026-02-02T10:00:00Z';
+            let replacementAt = '2026-02-02T10:01:00Z';
             let closedBranch: string | undefined;
             let missingScope = false;
             let compared = [{ filename: 'implementation.ts' }] as Array<{ filename: string; previous_filename?: string }>;
@@ -91,7 +97,8 @@ test('repository intake persists the reviewed specification, replays approvals a
             const plan = '# Scope\nFiles: implementation.ts\nReuse form\n# Approach\nEdit form\n# Risks\nAccess\n# Tests\nExercise form\n```ts\ncheck();\n```';
             const blob = (await import('node:crypto')).createHash('sha1').update('blob ' + Buffer.byteLength(plan) + '\0' + plan).digest('hex');
             const pull = () => ({ number: 12, user: { login: 'app[bot]', type: 'Bot' }, state: closed ? 'closed' : 'open', draft: !ready, base: { ref: 'stable' },
-                head: { ref: closedBranch ?? state?.branch, sha: head, repo: { full_name: 'org/repo' } } });
+                closed_at: closed ? closedAt : null,
+                head: { ref: closedBranch ?? state?.branch, sha: closed && !head ? 'plan' : head, repo: { full_name: 'org/repo' } } });
             let peerUnavailable = scenario === 'missing-peer';
             const reviewedDeps = { ...deps,
                 commentPermissions: { authorAllowed: () => true, ignored: async () => [], mayWrite: async (_repo: string, actor: string) => actor === 'author' },
@@ -141,11 +148,14 @@ test('repository intake persists the reviewed specification, replays approvals a
                     if (scenario === 'new-scope' && !answered) return JSON.stringify({ status: 'needs_input', reason: 'Which form?', dispositions: ['a','b'], plan });
                     if (scenario === 'new-scope' && state?.clarification && missingScope) return '{"status":"ready"}';
                     if (scenario === 'new-scope' && state?.clarification) return '{"scope":"changed"}';
-                    return JSON.stringify({ scope: 'clarification', status: !answered && ['blocked','needs_input'].includes(scenario) ? scenario : 'ready',
-                        dispositions: ['checked one','checked two'], reason: 'decision', plan: scenario === 'cancel-pr' ? plan + '\nNew objective' : scenario === 'publish-crash' ? plan + '\nVerify input.' : plan });
+                    return JSON.stringify({ scope: 'clarification', status: !answered && scenario === 'removed' ? 'blocked' : !answered && ['blocked','needs_input'].includes(scenario) ? scenario : 'ready',
+                        dispositions: ['checked one','checked two'], reason: 'decision', plan: scenario === 'cancel-pr' ? plan + '\nNew objective' : scenario.startsWith('publish-crash') && !answered ? plan + '\nVerify input.' : plan });
                 },
                 getAuthenticatedOctokit: async () => ({ paginate: (route: string) => route.endsWith('/pulls') ? [] : github.paginate(),
                     graphql: async (_query: string, {input}: {input: {expectedHeadOid: string; fileChanges: { additions: {path: string}[] }}}) => {
+                        if (_query.includes('ReviewedIssueEdits')) return { repository: { issue: {
+                            lastEditedAt: editedAt, timelineItems: { nodes: [{ createdAt: renamedAt }] },
+                        } } };
                         if (_query.includes('markPullRequestReadyForReview')) {
                             assert.equal(ready, false);
                             ready = true;
@@ -154,13 +164,16 @@ test('repository intake persists the reviewed specification, replays approvals a
                         assert.equal(head, input.expectedHeadOid);
                         assert.equal(input.fileChanges.additions.length, 1);
                         assert.equal(input.fileChanges.additions[0].path, '.issues/plans/1/plan.md');
-                        head = 'synthesized';
+                        head = publications ? 'replanned' : 'synthesized';
                         publications++;
-                        if (scenario === 'cancel-pr') return { createCommitOnBranch: { commit: { oid: head } } };
+                        if (scenario === 'cancel-pr' || (scenario === 'publish-crash-revision' && answered)) return { createCommitOnBranch: { commit: { oid: head } } };
                         throw new Error('response lost after publish');
                     }, request: async (route: string, args: Record<string,string>) => {
+                    if (route.endsWith('/timeline')) return { headers: {}, data: [{
+                        id: 701, event: 'labeled', label: { name: 'AI' }, actor: { id: 99, login: 'author' }, created_at: replacementAt,
+                    }] };
                     if (route.endsWith('/commits/{ref}')) {
-                        const text = plan + '\nVerify input.';
+                        const text = plan + (head === 'foreign' ? '\nUnexpected.' : '\nVerify input.');
                         const sha = (await import('node:crypto')).createHash('sha1').update('blob ' + Buffer.byteLength(text) + '\0' + text).digest('hex');
                         return { data: { author: { login: 'app[bot]' }, committer: { login: 'web-flow' }, parents: [{ sha: 'plan' }], files: [{ filename: '.issues/plans/1/plan.md', sha }],
                             commit: { message: 'Reviewed plan for #1' } } };
@@ -183,7 +196,12 @@ test('repository intake persists the reviewed specification, replays approvals a
                         return { data: { sha: args.ref === 'plan' ? blob : state!.blob, encoding: 'base64', content: Buffer.from(content).toString('base64') } };
                     }
                     if (route.endsWith('/pulls') && route.startsWith('GET')) return { data: opened ? [pull()] : [] };
-                    if (route.endsWith('/pulls')) { opened++; if (scenario === 'cancel-pr' && !answered) active = false; return { data: pull() }; }
+                    if (route.endsWith('/pulls')) {
+                        opened++;
+                        if (scenario === 'lost-creation') throw new Error('Draft response lost');
+                        if (scenario === 'cancel-pr' && !answered) active = false;
+                        return { data: pull() };
+                    }
                     if (route.includes('/pulls/')) return { data: pull() };
                     return github.request(route, args as never);
                 } }),
@@ -214,13 +232,40 @@ test('repository intake persists the reviewed specification, replays approvals a
             });
             const retry = async (canResume = true) => {
                 active = answered = true;
+                issue.title = changedScope ? 'New objective' : 'Edited title';
                 labels = ['AI'];
                 await planIssueIntake(issue, labels, reviewedDeps, async () => active, {
                     ...(failureStage && { taskId: scenario + '-retry', costBudgetTaskIds: [scenario, scenario + '-retry'] }),
-                    occurrence: scenario + '-retry', explicitRetry: true, canResumeCoder: async () => canResume,
+                    occurrence: scenario + '-retry', explicitRetry: true, retryRequestedAt: Date.now() + 1000, canResumeCoder: async () => canResume,
                     save: async next => { state = next; },
                 });
             };
+            if (scenario === 'no-planner') {
+                const { reviewedModels } = await import('../src/daemon/intakePlanning.js');
+                const { AgentRegistry } = await import('../src/agents/AgentRegistry.js');
+                const { SyntheticPoolExhaustedError } = await import('../src/services/syntheticRoutingTypes.js');
+                const registry = AgentRegistry.getInstance();
+                t.mock.method(registry, 'ensureInitialized', async () => {});
+                t.mock.method(registry, 'getDefaultAgent', () => undefined);
+                reviewedDeps.reviewedModels = reviewedModels;
+                for (const model of ['', 'removed:one', 'broken:', 'pool:one']) {
+                    await saveSettings({ planner_generation_model: model });
+                    if (model === 'pool:one') t.mock.method(registry, 'beginRoutingSession', () => ({
+                        select: async () => { throw new SyntheticPoolExhaustedError('pool', 'one', 'call', []); },
+                    }));
+                    labels = ['AI'];
+                    state = undefined;
+                    await db('reviewed_plan_dispatches').del();
+                    await run();
+                    assert.match((state as typeof rawCheckpoint)?.hold ?? '', /model is unavailable/, model);
+                    assert.deepEqual(labels, []);
+                    assert.deepEqual(spent, []);
+                    assert.equal(opened, 0);
+                }
+                t.mock.restoreAll();
+                await saveSettings({ planner_generation_model: '' });
+                continue;
+            }
             if (missingLog) {
                 const { RunCostGuard, runWithRunCostGuard } = await import('../src/budget/runCostGuard.js');
                 const { readRecordedTaskSpend } = await import('../src/budget/runCostCapStore.js');
@@ -289,7 +334,48 @@ test('repository intake persists the reviewed specification, replays approvals a
                 continue;
             }
             if (scenario === 'lost-result') await assert.rejects(run, /lost result/);
-            if (scenario === 'publish-crash') await assert.rejects(run, /response lost after publish/);
+            if (scenario === 'lost-creation') {
+                await assert.rejects(run, /Draft response lost/);
+                assert.equal(state?.pr, undefined);
+                closed = true;
+                closedBranch = state!.branch;
+                head = undefined;
+                await run();
+                assert.equal(head, undefined);
+                assert.equal(opened, 1);
+                assert.deepEqual(spent, ['draft']);
+                peerUnavailable = true;
+                await planIssueIntake(issue, labels, reviewedDeps, async () => true, {
+                    occurrence: '701', explicitRetry: true, save: async next => { state = next; },
+                });
+                assert.equal(state!.superseded?.[12]?.branch, closedBranch);
+                assert.notEqual(state!.branch, closedBranch);
+                assert.equal(head, undefined);
+                labels = ['AI'];
+                comments.splice(2);
+                continue;
+            }
+            if (scenario.startsWith('publish-crash')) await assert.rejects(run, /response lost after publish/);
+            if (scenario === 'publish-crash-revision') {
+                assert.equal(state?.commit, 'plan');
+                assert.equal(head, 'synthesized');
+                changedScope = true;
+                head = 'foreign';
+                await assert.rejects(retry(), /Plan branch has drifted/);
+                assert.equal(spent.length, 4);
+                assert.equal(state?.stage, 'synthesis');
+                head = 'synthesized';
+                await retry();
+                assert.equal(state?.stage, 'coding');
+                assert.equal(state?.commit, 'replanned');
+                assert.equal(state?.pr, 12);
+                assert.match(state!.requirements, /New objective/);
+                assert.deepEqual(spent.slice(4), ['draft', 'peer-review', 'peer-review', 'synthesis']);
+                assert.equal(publications, 2);
+                assert.equal(opened, 1);
+                changedScope = false;
+                continue;
+            }
             if (scenario === 'interrupted') {
                 await assert.rejects(run, /simulated process loss/);
                 assert.ok(rawCheckpoint);
@@ -341,7 +427,13 @@ test('repository intake persists the reviewed specification, replays approvals a
                     assert.deepEqual(state.reviews, { '0': ['one'] });
                     assert.match(state.hold ?? '', /valid independent review/);
                     assert.ok(!spent.includes('synthesis'));
+                    if (scenario === 'invalid-review') {
+                        reviewedDeps.reviewedModels = async () => { throw new Error('interrupted selection'); };
+                        await assert.rejects(retry, /interrupted selection/);
+                        reviewedDeps.reviewedModels = async () => ({ planner: 'planner', peers: ['one', 'replacement'] });
+                    }
                     await retry();
+                    if (scenario === 'invalid-review') assert.deepEqual(state.reviews, { '0': ['one'], '1': ['replacement'] });
                     assert.equal(state.stage, 'coding');
                     assert.deepEqual(spent.slice(3), ['peer-review', 'synthesis']);
                     assert.equal(opened, 1);
@@ -360,7 +452,7 @@ test('repository intake persists the reviewed specification, replays approvals a
                         await run();
                         assert.equal(spent.length, 4);
                         assert.equal(opened, 1);
-                    } else assert.match(state.hold ?? '', scenario === 'blocked' ? /Technical blocker/ : /Input requested/);
+                    } else assert.match(state.hold ?? '', ['removed', 'blocked'].includes(scenario) ? /Technical blocker/ : /Input requested/);
                 }
             }
             if (scenario === 'ready') {
@@ -377,8 +469,59 @@ test('repository intake persists the reviewed specification, replays approvals a
                 assert.equal(opened, 1);
                 assert.equal(spent.length, 4);
             }
+            if (scenario === 'removed') {
+                const constraint = comments.shift()!;
+                await retry();
+                assert.equal(spent.length, 4);
+                assert.match(state!.hold!, /Scope changed/);
+                assert.doesNotMatch(state!.requirements, /Use the existing form/);
+                await retry();
+                assert.equal(spent.length, 4);
+                labels = ['AI'];
+                await planIssueIntake(issue, labels, reviewedDeps, async () => true, {
+                    occurrence: 'authorized-removal', explicitRetry: true, retryRequestedAt: Date.now() + 1000,
+                    save: async next => { state = next; },
+                });
+                assert.deepEqual(spent.slice(4), ['draft', 'peer-review', 'peer-review', 'synthesis']);
+                assert.equal(opened, 1);
+                assert.equal(state!.stage, 'coding');
+                comments.unshift(constraint);
+            }
             if (scenario === 'blocked') {
+                const changedAt = state!.heldAt! + 500;
+                comments.push({ body: 'Also enforce team access', user: { login: 'author', type: 'User' },
+                    updated_at: new Date(changedAt).toISOString() });
+                labels = ['AI'];
+                for (const retryRequestedAt of [changedAt - 1, changedAt]) {
+                    replacementAt = new Date(retryRequestedAt).toISOString();
+                    for (const retry of [{ occurrence: 'stale-retry', retryRequestedAt }, { occurrence: '701' }]) {
+                        await planIssueIntake(issue, labels, reviewedDeps, async () => true, {
+                            ...retry, explicitRetry: true, save: async () => assert.fail('Retry predates changed requirements'),
+                        });
+                    }
+                }
+                assert.equal(spent.length, 4);
                 changedScope = true;
+                const renamed = changedAt + 200;
+                renamedAt = new Date(renamed).toISOString();
+                const staleTitle = () => planIssueIntake(issue, labels, reviewedDeps, async () => true, {
+                    occurrence: 'before-rename', explicitRetry: true, retryRequestedAt: renamed - 1,
+                    save: async () => assert.fail('Retry predates title change'),
+                });
+                await assert.rejects(staleTitle, /Issue requirements changed/);
+                // A delayed poll sees the new title even though the trigger came first.
+                issue.title = 'New objective';
+                await staleTitle();
+                replacementAt = renamedAt;
+                await planIssueIntake(issue, labels, reviewedDeps, async () => true, {
+                    occurrence: '701', explicitRetry: true, save: async () => assert.fail('Concurrent rename'),
+                });
+                editedAt = new Date(renamed + 100).toISOString();
+                await planIssueIntake(issue, labels, reviewedDeps, async () => true, {
+                    occurrence: 'before-edit', explicitRetry: true, retryRequestedAt: renamed + 50,
+                    save: async () => assert.fail('Retry predates the new body'),
+                });
+                assert.equal(spent.length, 4);
                 peerUnavailable = true;
                 await retry();
                 assert.equal(spent.length, 4);
@@ -386,11 +529,14 @@ test('repository intake persists the reviewed specification, replays approvals a
                 peerUnavailable = false;
                 labels = ['AI'];
                 await planIssueIntake(issue, labels, reviewedDeps, async () => true, {
-                    occurrence: 'eligible-retry', explicitRetry: true, save: async next => { state = next; },
+                    occurrence: 'eligible-retry', explicitRetry: true, retryRequestedAt: Date.now() + 1000, save: async next => { state = next; },
                 });
                 assert.deepEqual(spent.slice(4), ['draft', 'peer-review', 'peer-review', 'synthesis']);
                 assert.match(state!.requirements, /New objective/);
+                assert.match(state!.requirements, /Also enforce team access/);
+                assert.match(state!.requirements, /Include a policy check/);
                 assert.equal(opened, 1);
+                editedAt = null;
                 changedScope = false;
             }
             if (scenario === 'new-scope') {
@@ -401,21 +547,31 @@ test('repository intake persists the reviewed specification, replays approvals a
                 missingScope = false;
                 labels = ['AI'];
                 await planIssueIntake(issue, labels, reviewedDeps, async () => true, {
-                    occurrence: 'scope-check', explicitRetry: true, save: async next => { state = next; },
+                    occurrence: 'scope-check', explicitRetry: true, retryRequestedAt: Date.now() + 1000, save: async next => { state = next; },
                 });
                 assert.match(state!.hold!, /Scope changed/);
                 assert.deepEqual(spent.slice(4), ['synthesis', 'synthesis']);
                 labels = ['AI'];
                 await planIssueIntake(issue, labels, reviewedDeps, async () => true, {
-                    occurrence: 'authorized-revision', explicitRetry: true, save: async next => { state = next; },
+                    occurrence: 'authorized-revision', explicitRetry: true, retryRequestedAt: Date.now() + 1000, save: async next => { state = next; },
                 });
                 assert.deepEqual(spent.slice(6), ['draft', 'peer-review', 'peer-review', 'synthesis']);
                 assert.equal(state!.stage, 'coding');
                 assert.equal(opened, 1);
             }
             if (scenario === 'needs_input') {
-                comments.push({ body: 'Use the existing policy.', user: { login: 'author', type: 'User' } });
                 const previous = state!;
+                assert.ok(previous.heldAt);
+                closed = true;
+                closedAt = new Date(previous.heldAt + 500).toISOString();
+                replacementAt = new Date(previous.heldAt + 1000).toISOString();
+                await planIssueIntake(issue, ['AI'], reviewedDeps, async () => true, {
+                    occurrence: '701', explicitRetry: true, save: async () => assert.fail('No clarification received'),
+                });
+                closed = false;
+                const answeredAt = previous.heldAt + 2000;
+                const answer = { body: 'Use the existing policy.', user: { login: 'author', type: 'User' }, updated_at: new Date(answeredAt).toISOString() };
+                comments.push(answer);
                 await planIssueIntake(issue, ['AI'], reviewedDeps, async () => labels.includes('AI'), {
                     occurrence: 'retry', explicitRetry: false, save: async next => { state = next; },
                 });
@@ -435,9 +591,12 @@ test('repository intake persists the reviewed specification, replays approvals a
                     verifyReviewedCoder: async () => ({} as never),
                     queue: { client: Promise.resolve(new (await import('ioredis-mock')).default()), getJob: async () => receipt, add: async (name: string, data: NonNullable<typeof receipt>['data']) => { receipt = { name, data }; } } as never,
                 };
-                assert.equal(await prepareIntakeDispatch(parent as never, async () => true, deps, async () => ({
-                    triggerEventId: scenario, request: { id: 17 } as never,
-                })), 'coder-queued');
+                const dispatchRetry = (id: number, requestedAt: number) => prepareIntakeDispatch(parent as never, async () => true, deps,
+                    async () => ({ triggerEventId: scenario, request: { id, requestedAt } as never }));
+                assert.equal(await dispatchRetry(16, answeredAt - 1000), false);
+                assert.equal(state, previous);
+                assert.equal(spent.length, 4);
+                assert.equal(await dispatchRetry(17, answeredAt + 1000), 'coder-queued');
                 assert.notEqual(receipt!.data.reviewedCoder!.occurrence, scenario);
                 assert.equal(receipt!.data.reviewedCoder!.issue.legacyPollEventId, scenario);
                 assert.equal(await prepareIntakeDispatch(parent as never, async () => true, deps, async () => ({ request: null })), 'coder-queued');
@@ -527,12 +686,19 @@ test('repository intake persists the reviewed specification, replays approvals a
                 });
                 assert.equal(state!.branch, oldBranch);
                 peerUnavailable = true;
-                const occurrence = scenario + '-replacement';
+                const occurrence = '701';
                 await assert.rejects(planIssueIntake(issue, labels, reviewedDeps, async () => true, {
                     occurrence, explicitRetry: true,
                     save: async next => { state = next; throw new Error('Crash before index update'); },
                 }), /Crash before index update/);
                 assert.equal((await reviewedPlanForPr('org/repo', 12))?.stage, 'code-review');
+                // Re-closing the PR after the replacement trigger invalidates even a saved parent checkpoint.
+                closedAt = '2026-02-02T10:02:00Z';
+                await planIssueIntake(issue, labels, reviewedDeps, async () => true, {
+                    occurrence, explicitRetry: true, checkpoint: state, save: async () => assert.fail('Replacement authorization predates closure'),
+                });
+                assert.equal((await reviewedPlanForPr('org/repo', 12))?.stage, 'code-review');
+                closedAt = '2026-02-02T10:00:00Z';
                 await planIssueIntake(issue, labels, reviewedDeps, async () => true, {
                     occurrence, explicitRetry: true, checkpoint: state, save: async next => { state = next; },
                 });
@@ -545,6 +711,7 @@ test('repository intake persists the reviewed specification, replays approvals a
             labels = ['AI'];
             comments.splice(2);
         }
+        issue.title = 'Feature';
         const run = () => planIssueIntake(issue, ['AI'], deps);
         // The worker may lose its reserved trigger while generation is in flight.
         assert.equal(await planIssueIntake(issue, ['AI'], deps, async () => calls.length === 0), null);

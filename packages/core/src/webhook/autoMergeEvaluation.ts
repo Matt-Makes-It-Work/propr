@@ -157,9 +157,24 @@ async function verifyMergePlan(ctx: AutoMergeEligibilityContext): Promise<AutoMe
             owner, repo: repoName, tree_sha: prInfo.headSha, recursive: '1',
         });
         const path = '.issues/plans/' + plan.issue + '/plan.md';
-        const entry = data.tree.find((item: { path?: string }) => item.path === path);
+        let entry = data.tree.find((item: { path?: string }) => item.path === path);
+        if (!entry && data.truncated) {
+            // A recursive listing can omit the plan. Walk only its directories,
+            // starting at the same candidate SHA and never following symlinks.
+            let tree = prInfo.headSha;
+            for (const part of path.split('/')) {
+                const { data: level } = await github.request('GET /repos/{owner}/{repo}/git/trees/{tree_sha}', {
+                    owner, repo: repoName, tree_sha: tree,
+                });
+                entry = level.tree.find((item: { path?: string }) => item.path === part);
+                if (!entry && level.truncated) return { eligibility: 'transient', reason: 'reviewed_plan_unavailable' };
+                if (part === 'plan.md') break;
+                if (entry?.type !== 'tree' || !entry.sha) return { eligibility: 'ineligible', reason: 'reviewed_plan_changed' };
+                tree = entry.sha;
+            }
+        }
         if (plan.blob && entry?.type === 'blob' && entry.mode === '100644' && entry.sha === plan.blob) return;
-        if (entry || !data.truncated) return { eligibility: 'ineligible', reason: 'reviewed_plan_changed' };
+        return { eligibility: 'ineligible', reason: 'reviewed_plan_changed' };
     } catch (error) {
         ctx.log.warn({ owner, repoName, headSha: prInfo.headSha, error }, 'Could not verify the reviewed plan on the merge candidate');
     }

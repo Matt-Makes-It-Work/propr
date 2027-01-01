@@ -25,6 +25,7 @@ export interface TriggerEvidence {
     appliedLabel?: string;
     /** ID of the latest still-applied timeline event; absent if unknown. */
     activeApplicationId?: string;
+    activeApplicationAt?: string;
     staleSinceApplied: boolean;
     staleMarkedAt?: string;
     orderingUnverified?: boolean;
@@ -73,6 +74,7 @@ interface TimelineScan {
     actor: TriggerActor | null;
     appliedLabel?: string;
     activeApplicationId?: string;
+    activeApplicationAt?: string;
     laterTriggerChanges: Set<string>;
     staleSinceApplied: boolean;
     staleMarkedAt?: string;
@@ -87,6 +89,7 @@ function recordTrigger(scan: TimelineScan, name: string, event: TimelineEvent): 
     scan.appliedLabel = name;
     if (typeof event.id === 'number' && Number.isSafeInteger(event.id) && event.id > 0 && !scan.laterTriggerChanges.has(name)) {
         scan.activeApplicationId = String(event.id);
+        scan.activeApplicationAt = event.created_at;
     }
 }
 
@@ -128,6 +131,7 @@ function evidenceFromScan(scan: TimelineScan, orderingUnverified: boolean): Trig
         actor: scan.actor,
         ...(scan.appliedLabel ? { appliedLabel: scan.appliedLabel } : {}),
         ...(scan.activeApplicationId && !orderingUnverified ? { activeApplicationId: scan.activeApplicationId } : {}),
+        ...(scan.activeApplicationAt && !orderingUnverified ? { activeApplicationAt: scan.activeApplicationAt } : {}),
         staleSinceApplied: scan.staleSinceApplied,
         ...(scan.staleMarkedAt ? { staleMarkedAt: scan.staleMarkedAt } : {}),
         ...(scan.actor && orderingUnverified ? { orderingUnverified: true } : {}),

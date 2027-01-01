@@ -13,6 +13,7 @@ import {
     clearDeferredContinuationIfCurrent,
     clearUltrafixStateIfUnchanged,
     getUltrafixAutomaticWorkEpoch,
+    restoreDeferredContinuationIfUnchanged,
 } from './ultrafixAutomaticWorkEpoch.js';
 import {
     loadDeferredContinuation,
@@ -20,6 +21,7 @@ import {
     saveDeferredContinuation,
     type UltrafixReadinessResult,
 } from './ultrafixOrchestrationService.js';
+import { indexUltrafixResumeCandidate } from './ultrafixResumeIndex.js';
 import { applyUltrafixCiDeferral } from './ultrafixCiWait.js';
 import {
     enqueueNextStep,
@@ -27,6 +29,7 @@ import {
     findOutstandingUltrafixWork,
     finishUltrafixLoop,
     getUltrafixLabelState,
+    removeUltrafixLabel,
 } from './ultrafixLoopContinuationHelpers.js';
 import type { CheckRunDeps, ContinuationResult, UltrafixContinuationParams } from './ultrafixLoopContinuation.js';
 import {
@@ -204,7 +207,7 @@ async function rearmFromSnapshot(
     const label = await getUltrafixLabelState(owner, repo, pr, correlatedLogger);
     // A failed lookup is not a removed label: keep the loop and retry later.
     if (label === 'unverified') return { continued: false, reason: `rearm_not_ready: ${LABEL_UNVERIFIED_REASON}` };
-    if (label === 'absent') return clearUnlabelledLoop(attempt);
+    if (label === 'absent') return await clearStoppedLoop(prId, ctx, snapshot, currentEpoch, 'label_removed') ?? STATE_CHANGED;
     if (decision.action === 'complete') return completeStrandedLoop(attempt, decision);
     return enqueueRearmReview(attempt);
 }
@@ -253,6 +256,7 @@ function buildRearmParams({ prId, ctx, snapshot }: RearmAttempt, workEpoch: numb
         repo: prId.repo,
         pullRequestNumber: prId.pr,
         completedAction: state.lastAction ?? 'review',
+        reviewedImplementationHead: state.reviewedImplementationHead,
         ...(state.userId ? { userId: state.userId } : {}),
         ultrafixMeta: {
             mode: 'ultrafix',
@@ -275,22 +279,45 @@ function buildRearmParams({ prId, ctx, snapshot }: RearmAttempt, workEpoch: numb
     };
 }
 
-async function clearUnlabelledLoop({ prId, ctx, snapshot, currentEpoch }: RearmAttempt): Promise<RearmAttemptResult> {
-    const { redisClient } = ctx;
+/** Persist only the cleanup, never another review, before attempting a label DELETE. */
+export async function deferImplementationCleanup(
+    redisClient: Redis, prId: UltrafixPrId, snapshot: UltrafixStateSnapshot, workEpoch: number,
+): Promise<boolean> {
+    const cleanup = { ...prId, nextAction: 'review', reason: 'implementation_head_changed', workEpoch,
+        reviewedImplementationHead: snapshot.state.reviewedImplementationHead, savedAt: new Date().toISOString() };
+    const saved = await restoreDeferredContinuationIfUnchanged(redisClient, prId, { workEpoch, rawState: snapshot.raw }, JSON.stringify(cleanup));
+    if (saved) await indexUltrafixResumeCandidate(redisClient, prId);
+    return saved;
+}
+
+/** Null means the snapshot was superseded while waiting for the label lease. */
+export async function clearStoppedLoop(
+    prId: UltrafixPrId,
+    ctx: Pick<StrandedLoopRearmContext, 'redisClient' | 'claim' | 'correlatedLogger'>,
+    snapshot: UltrafixStateSnapshot,
+    currentEpoch: number,
+    reason: 'label_removed' | 'implementation_head_changed',
+): Promise<ContinuationResult | null> {
+    const { redisClient, correlatedLogger, claim } = ctx;
     const { state } = snapshot;
-    ctx.correlatedLogger.info({ pr: prId.pr }, 'Ultrafix re-arm: label removed, clearing stranded loop');
-    const cleared = await withUltrafixLabelTransition(
-        redisClient,
-        prId,
-        async () => (await ctx.claim.confirm()
-            ? clearUltrafixStateIfUnchanged(redisClient, prId, { workEpoch: currentEpoch, rawState: snapshot.raw })
-            : CLAIM_LOST),
-    );
+    correlatedLogger.info({ pr: prId.pr, reason }, 'Ultrafix resume: clearing stopped loop');
+    const cleared = await withUltrafixLabelTransition(redisClient, prId, async () => {
+        if (!await claim.confirm()) return CLAIM_LOST;
+        const expected = { workEpoch: currentEpoch, rawState: snapshot.raw };
+        if (reason === 'implementation_head_changed') {
+            if (!await deferImplementationCleanup(redisClient, prId, snapshot, currentEpoch)) return false;
+            if (!await removeUltrafixLabel(prId.owner, prId.repo, prId.pr, correlatedLogger)
+                && await getUltrafixLabelState(prId.owner, prId.repo, prId.pr, correlatedLogger) !== 'absent') return 'label_removal_failed';
+            if (!await claim.confirm()) return CLAIM_LOST;
+        }
+        if (!await clearUltrafixStateIfUnchanged(redisClient, prId, expected)) return false;
+        return clearDeferredContinuationIfCurrent(redisClient, prId, currentEpoch);
+    });
     if (cleared === CLAIM_LOST) return claimLost();
-    if (!cleared) return STATE_CHANGED;
-    await clearDeferredContinuationIfCurrent(redisClient, prId, currentEpoch);
+    if (cleared === 'label_removal_failed') return { continued: false, reason: 'rearm_not_ready: label_removal_failed' };
+    if (!cleared) return null;
     return {
-        continued: false, reason: 'label_removed', outcome: 'stopped',
+        continued: false, reason, outcome: 'stopped',
         cycleCount: state.cycleCount, goal: state.goal, maxCycles: state.maxCycles,
     };
 }
@@ -339,6 +366,9 @@ async function enqueueRearmReview(attempt: RearmAttempt): Promise<RearmAttemptRe
         'Ultrafix re-arm: readiness check for stranded loop',
     );
     if (!readiness.ready) {
+        if (readiness.reasons.includes('implementation_head_changed')) {
+            return await clearStoppedLoop(attempt.prId, ctx, snapshot, currentEpoch, 'implementation_head_changed') ?? STATE_CHANGED;
+        }
         if (readiness.reasons.every(reason => reason === 'checks_not_passing')) {
             return deferRearmedReview(attempt, readiness);
         }

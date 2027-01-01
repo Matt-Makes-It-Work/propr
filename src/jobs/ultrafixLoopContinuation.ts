@@ -55,6 +55,7 @@ import {
 
 export interface UltrafixContinuationParams {
     reviewedImplementationHead?: string;
+    deferredJobId?: string;
     owner: string;
     repo: string;
     pullRequestNumber: number;

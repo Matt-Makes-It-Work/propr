@@ -229,3 +229,36 @@ test('a reviewed-plan opening and early ready event cannot start code review', a
         await db('reviewed_plan_dispatches').where(identity).delete();
     }
 });
+
+test('an authorized /review cannot reach command handling before the new draft number is saved', async t => {
+    const { db, runMigrations } = await import('../packages/core/src/db/connection.js');
+    await runMigrations();
+    const options = handlerOptions();
+    await initializeWebhookHandler({ ...options, redisClient: { set: async () => 'OK' } as never });
+    const repository = { full_name: 'Owner/Allowed' };
+    const identity = { repository: 'owner/allowed', issue: 50 };
+    const branch = '50/reviewed-plan-feature';
+    const live = { number: 14, draft: true, head: { ref: branch, sha: 'plan', repo: repository } };
+    const deliver = () => processWebhookEvent({
+        action: 'created', repository, issue: { number: 14, pull_request: {} },
+        comment: { id: 34, body: '/review', author_association: 'OWNER', user: { login: 'owner' } }, sender: { login: 'owner' },
+    }, 'issue_comment', 'unbound-plan');
+    const before = readPull.mock.callCount();
+    await deliver();
+    assert.equal(options.commentProcessor.mock.callCount(), 1);
+    assert.equal(readPull.mock.callCount(), before, 'ordinary requests do not need another GitHub call');
+
+    t.after(async () => { await db('reviewed_plan_dispatches').where(identity).delete(); });
+    await db('reviewed_plan_dispatches').insert({ ...identity, branch, pr: null,
+        checkpoint: JSON.stringify({ ...identity, stage: 'draft', branch, commit: 'plan' }) });
+    for (const head of [live.head, { ...live.head, sha: 'later' }, { ...live.head, ref: 'renamed' }]) {
+        readPull.mock.mockImplementationOnce(async () => ({ ...live, head }));
+        assert.deepEqual(await deliver(), { status: 'ignored', reason: 'plan_under_review' });
+    }
+    readPull.mock.mockImplementationOnce(async () => { throw new Error('GitHub unavailable'); });
+    await assert.rejects(deliver, /GitHub unavailable/);
+    assert.equal(options.commentProcessor.mock.callCount(), 1);
+    readPull.mock.mockImplementationOnce(async () => ({ ...live, head: { ...live.head, repo: { full_name: 'fork/allowed' } } }));
+    await deliver();
+    assert.equal(options.commentProcessor.mock.callCount(), 2, 'a fork with the same branch and SHA does not own the plan');
+});

@@ -6,6 +6,8 @@ import { parseRepositoryWorkflow, WORKFLOW_PATH } from '../workflow/repositoryWo
 import { issueWorkBranch, openIssuePullRequest } from '../git/repoManager.js';
 import type { CommentJobData, ReviewedPlanDispatch } from '../queue/taskQueue.types.js';
 import { loadSettings, loadMonitoredReposRaw } from '../config/configManager.js';
+import { NoDefaultModelConfiguredError } from '../config/modelAliases.js';
+import { SyntheticPoolExhaustedError } from '../services/syntheticRoutingTypes.js';
 import { resolveConfiguredModel } from '../config/configuredModel.js';
 import { AgentRegistry } from '../agents/AgentRegistry.js';
 import type { isAuthorizedIssueUpdateComment } from '../webhook/issueUpdates.js';
@@ -53,11 +55,24 @@ interface ReviewedDispatchContext {
     occurrence: string;
     checkpoint?: ReviewedPlanDispatch;
     explicitRetry?: boolean;
+    retryRequestedAt?: number;
     taskId?: string;
     costBudgetTaskIds?: string[];
     canResumeCoder?: (previous: ReviewedPlanDispatch) => Promise<boolean>;
     owns?: () => Promise<boolean>;
     save: (state: ReviewedPlanDispatch) => Promise<void>;
+}
+
+// A poll can uncover a different, older label when the winning trigger is removed.
+// Bind the timestamp to the exact active application, including on retry deliveries.
+export async function reviewedTriggerAppliedAfter(issue: DetectedIssue, triggers: string[],
+    octokit: Awaited<ReturnType<typeof getAuthenticatedOctokit>>, occurrence: string, after: number): Promise<boolean> {
+    const trigger = issue.renewedTrigger ?? triggers.find(label => issue.labels.includes(label));
+    if (!trigger || !Number.isFinite(after)) return false;
+    const evidence = await readTriggerApplicationEvidence({ owner: issue.repoOwner, repo: issue.repoName,
+        issueNumber: issue.number, octokit, targetLabels: [trigger], staleMarkers: excludeLabelsFor(triggers) });
+    return evidence.activeApplicationId === occurrence.split(':retry:')[0] && evidence.actor?.userId === issue.triggeredById
+        && !evidence.staleSinceApplied && Date.parse(evidence.activeApplicationAt ?? '') > after;
 }
 
 export async function planIssueIntake(issue: DetectedIssue, triggers: string[], deps = services, isCurrent?: () => Promise<boolean>, reviewed?: ReviewedDispatchContext): Promise<DetectedIssue | null> {
@@ -226,19 +241,26 @@ function planBlobId(plan: string): string {
     return createHash('sha1').update('blob ' + bytes.length + '\0').update(bytes).digest('hex');
 }
 
-async function reviewedModels(previous?: ReviewedPlanDispatch) {
+export async function reviewedModels(previous?: ReviewedPlanDispatch) {
     const settings = await loadSettings();
     const registry = AgentRegistry.getInstance();
     await registry.ensureInitialized();
     const { eligibleReviewedModel, reviewedModelIdentity } = await import('./reviewedAnalysis.js');
     let planner = previous?.planner;
     if (!planner) {
-        const requested = await resolveConfiguredModel(settings.planner_generation_model);
-        const separator = requested.indexOf(':');
-        if (separator <= 0 || separator === requested.length - 1) throw new Error('Invalid planner route');
-        const author = await registry.beginRoutingSession({ requestedAgentAlias: requested.slice(0, separator),
-            requestedModel: requested.slice(separator + 1) }).select();
-        planner = author.physicalAgentAlias + ':' + author.physicalModel;
+        const unavailable = { planner: '', peers: [], unavailable: true };
+        try {
+            const requested = await resolveConfiguredModel(settings.planner_generation_model);
+            const separator = requested.indexOf(':');
+            if (separator <= 0 || separator === requested.length - 1) return unavailable;
+            const author = await registry.beginRoutingSession({ requestedAgentAlias: requested.slice(0, separator),
+                requestedModel: requested.slice(separator + 1) }).select();
+            planner = author.physicalAgentAlias + ':' + author.physicalModel;
+        } catch (error) {
+            if (error instanceof NoDefaultModelConfiguredError || error instanceof SyntheticPoolExhaustedError
+                || (error instanceof Error && error.message.startsWith('Agent not found: '))) return unavailable;
+            throw error;
+        }
     }
     if (!eligibleReviewedModel(planner)) return { planner, peers: [], unavailable: true };
     const { loadReviewerCandidates, selectReviewerModels } = await import('../services/taskPlanningService.js');
@@ -291,13 +313,14 @@ async function reviewedSource(issue: DetectedIssue, github: Awaited<ReturnType<t
         if (await isAuthorizedIssueUpdateComment(issue, { actor: user.login, actorType: user.type, text: comment.body },
             'reviewed-plan-' + issue.id, { ...permissions, mayWrite })) discussion.push(comment);
     }
-    if (data.state !== 'open' || (issue.issueBodySnapshot && issue.issueBodySnapshot.body !== (data.body ?? null)))
+    if (data.state !== 'open' || data.title !== issue.title || (issue.issueBodySnapshot && issue.issueBodySnapshot.body !== (data.body ?? null)))
         throw new Error('Issue requirements changed or issue closed');
     const requirements = [data.title, data.body, ...discussion.map(c => c.body)].filter(Boolean).join('\n\n');
     const revision = createHash('sha256').update(JSON.stringify([
         base, data.title, data.body, discussion.map(comment => [comment.id, comment.user?.id, comment.body]),
     ])).digest('hex');
-    return { base, requirements, revision, issueTitle: data.title, issueBody: data.body ?? '' };
+    const discussionUpdatedAt = discussion.reduce((latest, c) => Math.max(latest, Date.parse(c.updated_at ?? c.created_at)), 0);
+    return { base, requirements, revision, issueTitle: data.title, issueBody: data.body ?? '', discussionIds: discussion.map(c => c.id), discussionUpdatedAt };
 }
 
 export async function reviewedIssueAwaitingImplementation(owner: string, repo: string, issue: number, occurrence?: string, branch?: string): Promise<boolean> {
@@ -310,7 +333,29 @@ export async function reviewedIssueAwaitingImplementation(owner: string, repo: s
     return Boolean(pending);
 }
 
-export async function reviewedPlanForPr(repository: string, pr: number, branch?: string, head?: string): Promise<ReviewedPlanDispatch | undefined> {
+// A comment can arrive after GitHub created the draft but before we saved its number.
+// Only fetch a live head when an unbound plan could already have a PR.
+async function unboundPlanHead(repository: string, pr: number, getClient: typeof getAuthenticatedOctokit) {
+    const key = repository.toLowerCase();
+    const unbound = await db('reviewed_plan_dispatches').where({ repository: key, pr: null })
+        .whereRaw("json_extract(checkpoint, '$.commit') IS NOT NULL").first('issue');
+    if (!unbound) return;
+    const [owner, repo] = repository.split('/');
+    const github = await getClient();
+    const { data: pull } = await github.request('GET /repos/{owner}/{repo}/pulls/{pull_number}', { owner, repo, pull_number: pr });
+    if (pull.number !== pr || !pull.head.repo?.full_name || !pull.head.ref || !pull.head.sha)
+        throw new Error('Cannot verify the PR head during reviewed-plan publication');
+    if (pull.head.repo.full_name.toLowerCase() === key) return pull.head;
+}
+
+export async function reviewedPlanForPr(
+    repository: string, pr: number, branch?: string | { getAuthenticatedOctokit: typeof getAuthenticatedOctokit }, head?: string,
+): Promise<ReviewedPlanDispatch | undefined> {
+    if (typeof branch === 'object') {
+        const live = await unboundPlanHead(repository, pr, branch.getAuthenticatedOctokit);
+        branch = live?.ref;
+        head = live?.sha;
+    }
     const row = await db('reviewed_plan_dispatches').where({ repository: repository.toLowerCase() })
         .andWhere(builder => {
             builder.where({ pr });
@@ -401,6 +446,25 @@ function parseReviewedResult(raw: string) {
 
 class InterruptedAnalysis extends Error {}
 
+// A successful draft creation can outlive its response. Look up closed drafts too,
+// before choosing a budget or recreating a branch that the maintainer deleted.
+export async function findUnrecordedPlanPr(issue: DetectedIssue, state?: ReviewedPlanDispatch,
+    github?: Awaited<ReturnType<typeof getAuthenticatedOctokit>>, bot?: string) {
+    if (!state?.commit || state.pr) return;
+    const owner = issue.repoOwner;
+    const repo = issue.repoName;
+    const { data } = await (github ?? await getAuthenticatedOctokit()).request('GET /repos/{owner}/{repo}/pulls', {
+        owner, repo, state: 'all', head: owner + ':' + state.branch,
+    });
+    if (data.length === 0) return;
+    const [pr] = data;
+    if (data.length !== 1 || !pr.number || pr.user?.login.toLowerCase() !== (bot ?? await detectVerifiedBotUsername()).toLowerCase()
+        || pr.head.repo?.full_name.toLowerCase() !== (owner + '/' + repo).toLowerCase() || pr.head.ref !== state.branch
+        || pr.base.ref !== state.base || pr.head.sha !== state.commit || (pr.state !== 'closed' && !(pr.state === 'open' && pr.draft)))
+        throw new Error('Plan PR changed');
+    return pr;
+}
+
 async function runReviewedDispatch(issue: DetectedIssue, triggers: string[], context: ReviewedDispatchContext,
     deps: typeof services, verify?: () => Promise<boolean>): Promise<null> {
     const release = await acquireDispatchLock(db, 'intake-' + issue.id);
@@ -414,31 +478,66 @@ async function runReviewedDispatch(issue: DetectedIssue, triggers: string[], con
         const current = verify ?? intakeLiveness(issue, triggers, github);
         const bot = (await deps.detectVerifiedBotUsername()).toLowerCase();
         const source = () => reviewedSource(issue, github, bot, deps.commentPermissions);
-        const snapshot = await source();
+        const { discussionUpdatedAt, ...snapshot } = await source();
         const ref = async (branch: string) => (await github.request('GET /repos/{owner}/{repo}/git/ref/{ref}',
             { ...params, ref: 'heads/' + branch })).data.object.sha;
         const occurrence = context.occurrence;
         const identity = { repository, issue: issue.number };
         const row = await db('reviewed_plan_dispatches').where(identity).first('checkpoint');
-        const prior: ReviewedPlanDispatch | undefined = row && JSON.parse(row.checkpoint);
-        let closed = false;
+        const stored: ReviewedPlanDispatch | undefined = row && JSON.parse(row.checkpoint);
+        const unrecorded = await findUnrecordedPlanPr(issue, stored, github, bot);
+        const prior = stored && unrecorded ? { ...stored, pr: unrecorded.number } : stored;
+        let closedAt: number | undefined;
         // Only a fresh authorized label application can replace a closed PR. A retry
         // of the same trigger must never open another PR, even after closure.
         if (prior?.pr && context.explicitRetry && (!context.checkpoint || context.checkpoint.superseded?.[prior.pr])
             && prior.occurrence.split(':retry:')[0] !== occurrence.split(':retry:')[0]) {
-            const { data } = await github.request('GET /repos/{owner}/{repo}/pulls/{pull_number}', { ...params, pull_number: prior.pr });
-            if (data.state === 'closed' && data.user?.login.toLowerCase() === bot && data.head.ref === prior.branch
-                && data.head.repo?.full_name.toLowerCase() === repository) closed = true;
-        }
+            const data = unrecorded ?? (await github.request('GET /repos/{owner}/{repo}/pulls/{pull_number}', { ...params, pull_number: prior.pr })).data;
+            if (data.state === 'closed') {
+                if (data.user?.login.toLowerCase() !== bot || data.head.ref !== prior.branch
+                    || data.head.repo?.full_name.toLowerCase() !== repository || !data.closed_at) return null;
+                closedAt = Date.parse(data.closed_at);
+            }
+        } else if (unrecorded?.state === 'closed') return null;
+        const closed = closedAt !== undefined;
         if (prior?.pr && context.checkpoint?.superseded?.[prior.pr] && !closed)
             throw new Error('Superseded plan PR is no longer closed');
+        if (prior && prior.occurrence !== occurrence && (prior.hold || closed || prior.revision !== snapshot.revision)) {
+            if (!context.explicitRetry || (prior.hold && !prior.heldAt)) return null;
+            if (prior.hold?.startsWith('Input requested:') && prior.revision === snapshot.revision) return null;
+            // A queued retry cannot authorize a scope change made after the request,
+            // even if the original hold was technical or the run was interrupted.
+            let after = Math.max(closedAt ?? 0, prior.heldAt ?? 0, discussionUpdatedAt);
+            // Polling may have captured the edited title/body after the label was
+            // applied. Issue updated_at also moves on label changes and bot replies.
+            const renamed = prior.issueTitle !== snapshot.issueTitle;
+            const edited = prior.issueBody !== snapshot.issueBody;
+            if (renamed || edited) {
+                const { repository: { issue: edits } } = await github.graphql<{
+                    repository: { issue: { lastEditedAt: string | null; timelineItems: { nodes: { createdAt: string }[] } } };
+                }>(`query ReviewedIssueEdits($owner:String!, $repo:String!, $number:Int!) {
+                    repository(owner:$owner, name:$repo) {
+                        issue(number:$number) {
+                            lastEditedAt
+                            timelineItems(last:1, itemTypes:[RENAMED_TITLE_EVENT]) { nodes { ... on RenamedTitleEvent { createdAt } } }
+                        }
+                    }
+                }`, { ...params, number: issue.number });
+                if (renamed) after = Math.max(after, Date.parse(edits.timelineItems.nodes[0]?.createdAt ?? ''));
+                if (edited) after = Math.max(after, Date.parse(edits.lastEditedAt ?? ''));
+            }
+            if (context.retryRequestedAt !== undefined && !(context.retryRequestedAt > after)) return null;
+            // A retry receipt can resume an open hold. Replacing a closed PR always
+            // requires a distinct post-closure application, even during recovery.
+            if ((closed || context.retryRequestedAt === undefined)
+                && !await reviewedTriggerAppliedAfter(issue, triggers, github, occurrence, after)) return null;
+        }
         const previous = closed ? undefined : prior;
         const resumed = previous && previous.occurrence !== occurrence;
         if (previous?.implementationHead || previous?.stage === 'code-review') return null;
         if (resumed) {
             if (!context.explicitRetry || (context.checkpoint && context.checkpoint.occurrence !== occurrence)) return null;
             if (previous.base !== snapshot.base) throw new Error('Plan base changed');
-            if (previous.hold?.startsWith('Input requested:') && previous.revision === snapshot.revision) return null;
             if (previous.stage === 'coding') {
                 if (!previous.pr || !await context.canResumeCoder?.(previous)) return null;
                 const { data } = await github.request('GET /repos/{owner}/{repo}/pulls/{pull_number}', { ...params, pull_number: previous.pr });
@@ -447,18 +546,37 @@ async function runReviewedDispatch(issue: DetectedIssue, triggers: string[], con
                     || data.user?.login.toLowerCase() !== bot) return null;
             }
         }
-        // A response to a pending question is clarification only if the issue itself
-        // is unchanged. Any other changed revision requires a newly authorized panel.
-        const clarification = resumed && previous.hold?.startsWith('Input requested:')
+        // A deleted or newly excluded comment has no trustworthy removal time.
+        // Checkpoint the reduced scope on hold before allowing any new spend.
+        const currentIds = new Set(snapshot.discussionIds);
+        const removedRequirement = prior && prior.occurrence !== occurrence && prior.revision !== snapshot.revision
+            && (!prior.discussionIds || prior.discussionIds.some(id => !currentIds.has(id)));
+        const clarification = resumed && !removedRequirement && previous.hold?.startsWith('Input requested:')
             && previous.issueTitle === snapshot.issueTitle && previous.issueBody === snapshot.issueBody
             && snapshot.requirements.startsWith(previous.requirements + '\n\n');
+        const message = 'Reviewed plan for #' + issue.number;
+        // A successful append may outlive its response. Verify it against the
+        // original checkpoint before a replan discards the expected plan bytes.
+        const recoverAppend = async (checkpoint: ReviewedPlanDispatch) => {
+            if (!checkpoint.commit || !checkpoint.plan || checkpoint.publishParent !== checkpoint.commit) return;
+            const actual = await ref(checkpoint.branch);
+            if (actual === checkpoint.commit) return;
+            const { data } = await github.request('GET /repos/{owner}/{repo}/commits/{ref}', { ...params, ref: actual });
+            const blob = planBlobId(checkpoint.plan);
+            if (data.author?.login?.toLowerCase() !== bot || data.parents.length !== 1
+                || data.parents[0].sha !== checkpoint.commit || data.files?.length !== 1 || data.files[0].filename !== path
+                || data.files[0].previous_filename || data.files[0].status === 'removed'
+                || data.files[0].sha !== blob || data.commit.message !== message) throw new Error('Plan branch has drifted');
+            return { commit: actual, blob };
+        };
         const replan = resumed && (!!previous.hold?.startsWith('Scope changed:') || (previous.revision !== snapshot.revision && !clarification));
+        const recovered = replan ? await recoverAppend(previous) : undefined;
         let state: ReviewedPlanDispatch = resumed
-            ? { ...previous, ...snapshot, occurrence, hold: undefined,
+            ? { ...previous, ...snapshot, occurrence, hold: undefined, heldAt: undefined,
                 ...(previous.hold ? { dispositions: undefined } : {}),
                 ...(clarification ? { clarification: { original: previous.requirements, question: previous.hold! } } : {}),
-                ...(replan ? { stage: 'draft', planner: undefined, peers: undefined, plan: undefined, clarification: undefined, reviews: undefined, dispositions: undefined, publishParent: previous.commit } : {}) }
-            : context.checkpoint ?? previous ?? { ...snapshot, ...identity, occurrence, stage: 'draft',
+                ...(replan ? { ...recovered, stage: 'draft', planner: undefined, peers: undefined, plan: undefined, clarification: undefined, reviews: undefined, dispositions: undefined, publishParent: recovered?.commit ?? previous.commit } : {}) }
+            : (unrecorded && previous ? previous : context.checkpoint ?? previous) ?? { ...snapshot, ...identity, occurrence, stage: 'draft',
                 baseHead: await ref(snapshot.base), branch: issueWorkBranch(issue.number, issue.title, 'reviewed-plan').branchName };
         if (closed && prior?.pr) {
             const { repository, issue, occurrence, branch, base, baseHead, revision, commit, blob, pr, stage } = prior;
@@ -488,7 +606,7 @@ async function runReviewedDispatch(issue: DetectedIssue, triggers: string[], con
                 if (patch.stage && stages.indexOf(patch.stage) !== stages.indexOf(state.stage) + 1)
                     throw new Error('Invalid reviewed-plan stage transition');
                 if (patch.stage === 'coding') await verifyPr();
-                const next = { ...state, ...patch };
+                const next = { ...state, ...patch, ...(patch.hold && { heldAt: Date.now() }) };
                 await context.save(next);
                 const values = { branch: next.branch, pr: next.pr ?? null, checkpoint: JSON.stringify(next) };
                 const indexedRows = indexed === undefined
@@ -500,7 +618,9 @@ async function runReviewedDispatch(issue: DetectedIssue, triggers: string[], con
             });
             return writing;
         };
-        if (!context.checkpoint || resumed || row?.checkpoint !== JSON.stringify(state)) await save({});
+        const replacePeer = resumed && state.stage === 'peer-review' && (!state.reviews?.['0'] || !state.reviews?.['1']);
+        if (removedRequirement) await save({ hold: 'Scope changed: a requirement was removed. Retry explicitly to approve the revised scope.' });
+        else if (!replacePeer && (!context.checkpoint || resumed || row?.checkpoint !== JSON.stringify(state))) await save({});
         const hold = async (reason: string) => {
             if (state.hold && !await current()) return null;
             if (!state.hold) await save({ hold: reason });
@@ -525,12 +645,13 @@ async function runReviewedDispatch(issue: DetectedIssue, triggers: string[], con
         };
         if (state.hold) return await hold(state.hold);
         if (state.stage === 'coding' || state.stage === 'code-review') return null;
-        const missingPeer = state.stage === 'peer-review' && (!state.reviews?.['0'] || !state.reviews?.['1']);
         // A worker replay may have a cached response for a slot whose parsed
         // findings were not saved. Only a new occurrence may replace that slot.
-        if (state.stage === 'draft' || (resumed && missingPeer)) {
+        if (state.stage === 'draft' || replacePeer) {
             const models = await deps.reviewedModels(state);
             if (models.unavailable) return await hold('A required planner or independent review model is unavailable.');
+            // Save a renewed occurrence and its replacement routes together. A
+            // crash during selection must leave the old hold eligible for retry.
             await save({ planner: models.planner, peers: models.peers });
         }
         if (state.peers?.length !== 2) return await hold('Planning requires two eligible peer models distinct from the planner and each other.');
@@ -587,19 +708,9 @@ async function runReviewedDispatch(issue: DetectedIssue, triggers: string[], con
                 if (!validPlan(plan)) return await hold('Incomplete implementation plan. Retry explicitly.');
                 await save({ plan, publishParent: state.commit ?? state.baseHead });
             }
-            const message = 'Reviewed plan for #' + issue.number;
             const appendPlan = async () => {
-                if (state.publishParent === state.commit) {
-                    const actual = await ref(state.branch);
-                    if (actual !== state.commit) {
-                        const { data } = await github.request('GET /repos/{owner}/{repo}/commits/{ref}', { ...params, ref: actual });
-                        const blob = planBlobId(state.plan!);
-                        if (data.author?.login?.toLowerCase() !== bot || data.parents.length !== 1
-                            || data.parents[0].sha !== state.commit || data.files?.length !== 1 || data.files[0].filename !== path
-                            || data.files[0].sha !== blob || data.commit.message !== message) throw new Error('Plan branch has drifted');
-                        await save({ commit: actual, blob });
-                    }
-                }
+                const recovered = await recoverAppend(state);
+                if (recovered) await save(recovered);
                 const expected = Buffer.from(state.plan!);
                 const blob = planBlobId(state.plan!);
                 if (blob !== state.blob) {
@@ -628,17 +739,17 @@ async function runReviewedDispatch(issue: DetectedIssue, triggers: string[], con
                 await save({ commit: commit.sha, blob: file.sha });
             }
             if (state.stage === 'draft' && !state.pr) {
-                try {
-                    if (await ref(state.branch) !== state.commit) throw new Error('Plan branch has drifted');
-                } catch (error) {
-                    if ((error as { status?: number }).status !== 404) throw error;
-                    await guard();
-                    await github.request('POST /repos/{owner}/{repo}/git/refs', { ...params, ref: 'refs/heads/' + state.branch, sha: state.commit! });
-                }
-                const { data: existing } = await github.request('GET /repos/{owner}/{repo}/pulls', { ...params, state: 'all', head: params.owner + ':' + state.branch });
-                type PlanPull = Pick<typeof existing[number], 'number' | 'state' | 'draft' | 'base' | 'head' | 'user'>;
-                let pr: PlanPull | undefined = existing[0];
+                type PlanPull = NonNullable<Awaited<ReturnType<typeof findUnrecordedPlanPr>>>;
+                let pr: PlanPull | undefined = await findUnrecordedPlanPr(issue, state, github, bot);
+                if (pr?.state === 'closed') return null;
                 if (!pr) {
+                    try {
+                        if (await ref(state.branch) !== state.commit) throw new Error('Plan branch has drifted');
+                    } catch (error) {
+                        if ((error as { status?: number }).status !== 404) throw error;
+                        await guard();
+                        await github.request('POST /repos/{owner}/{repo}/git/refs', { ...params, ref: 'refs/heads/' + state.branch, sha: state.commit! });
+                    }
                     // Also fence PRs created before issue-scoped checkpoints existed.
                     const open = await github.paginate('GET /repos/{owner}/{repo}/pulls', { ...params, state: 'open' });
                     if (open.some(other => other.head.repo?.full_name.toLowerCase() === repository

@@ -66,6 +66,7 @@ await mock.module('ioredis', {
 const mockQueueAdd = mock.fn(async () => {});
 await mock.module('bullmq', {
     namedExports: {
+        UnrecoverableError: class UnrecoverableError extends Error {},
         DelayedError: class DelayedError extends Error {},
         ErrorCode: { JobNotExist: -1, JobNotInState: -3 },
         Queue: function Queue() {
@@ -74,6 +75,7 @@ await mock.module('bullmq', {
                 close: mock.fn(),
                 on: mock.fn(),
                 getActive: mock.fn(async () => []),
+                getJobs: mock.fn(async () => []),
                 getWaiting: mock.fn(async () => []),
                 getDelayed: mock.fn(async () => []),
             };
@@ -181,8 +183,11 @@ const { loadSettingsFromConfig } = await import('../packages/core/src/daemon/con
 const { shutdownQueue, getIssueQueue } = await import('../packages/core/src/queue/taskQueue.js');
 const gate = await import('../packages/core/src/webhook/followupAssignmentGate.js');
 const { loadTaskAssignees } = await import('../packages/core/src/services/taskAssignmentService.js');
-const { processCommentEvent, setUltrafixDeps } = await import('../packages/core/src/webhook/commentEventHandler.js');
+const reviewedPlanForPr = mock.fn(async (): Promise<unknown> => undefined);
+await mock.module('../packages/core/src/daemon/intakePlanning.js', { namedExports: { reviewedPlanForPr } });
+const { handleCommentEdited, processCommentEvent, setUltrafixDeps } = await import('../packages/core/src/webhook/commentEventHandler.js');
 // Enough of the ultrafix wiring for an accepted manual /fix or /review to dispatch.
+const reserveAutomaticWork = mock.fn(async () => 1);
 setUltrafixDeps({
     loadUltrafixRatingGoal: async () => 7,
     loadUltrafixMaxCycles: async () => 5,
@@ -191,7 +196,7 @@ setUltrafixDeps({
     startLoop: async () => ({ state: {}, initialAction: 'review' as const }),
     clearStateIfCurrent: async () => true,
     hasAutomaticWork: async () => false,
-    reserveAutomaticWork: async () => 1,
+    reserveAutomaticWork,
     invalidateAutomaticWork: async () => ({ workEpoch: 1, hadAutomaticWork: false }),
     getPendingReviewState: async () => ({ hasPendingReview: false }),
 });
@@ -317,6 +322,7 @@ beforeEach(() => {
     mockQueueAdd.mock.resetCalls();
     mockHandleMergeCommand.mock.resetCalls();
     changeLabels.mock.resetCalls();
+    reserveAutomaticWork.mock.resetCalls();
     mockLoggerInstance.info.mock.resetCalls();
     mockLoadFollowupRequiresAssignment.mock.resetCalls();
 });
@@ -778,11 +784,76 @@ describe('pollForPullRequestComments with the assignment gate', () => {
         assert.ok(options.jobId.startsWith(`pr-comments-batch-${OWNER}-${REPO}-${PR}-`));
     });
 
+    for (const type of ['issue_comment', 'pull_request_review_comment'] as const) {
+        test(`a draft ${type} /ultrafix cannot take over after promotion, but a new edit can`, async () => {
+            const { initializeWebhookHandler, processWebhookEvent } = await import('../packages/core/src/webhook/webhookHandler.js');
+            const redis = createMockRedis();
+            const config = { redisClient: redis as never, PR_FOLLOWUP_TRIGGER_KEYWORDS: [], processCommentEvent };
+            await initializeWebhookHandler({
+                redisClient: config.redisClient,
+                commentProcessor: (payload, event, id) => processCommentEvent(payload, event, id, config),
+                commentEditedHandler: (payload, event, id) => handleCommentEdited(payload, event, id, config),
+                issueProcessor: async () => {},
+                commentDeletedHandler: async () => {},
+            });
+            const event = type === 'issue_comment' ? prCommentEvent('/ultrafix', ALICE) :
+                createWebhookPRReviewCommentCreatedEvent({ comment: { body: '/ultrafix', user: ALICE }, pullRequest: { number: PR } });
+            Object.assign(event.sender, ALICE);
+            event.comment.created_at = event.comment.updated_at = '2026-10-09T10:00:00Z';
+            reviewedPlanForPr.mock.mockImplementationOnce(async () => ({ stage: 'coding', pr: PR }));
+            assert.equal((await processWebhookEvent(event, type, 'draft')).reason, 'plan_under_review');
+            // Legacy checkpoint without a timestamp: only the webhook receipt prevents replay.
+            const promoted = { stage: 'code-review', pr: PR, implementationHead: 'impl', reviewStarted: true };
+            reviewedPlanForPr.mock.mockImplementationOnce(async () => promoted);
+            assert.equal((await processWebhookEvent(event, type, 'redelivery')).reason, 'duplicate_delivery');
+            assert.equal(reserveAutomaticWork.mock.callCount(), 0);
+            assert.equal(mockQueueAdd.mock.callCount(), 0);
+            assert.equal(changeLabels.mock.callCount(), 0);
+            const live = { ...promoted, reviewStartedAt: Date.parse('2026-10-09T10:01:00Z') };
+            reviewedPlanForPr.mock.mockImplementationOnce(async () => live);
+            reviewedPlanForPr.mock.mockImplementationOnce(async () => live);
+            await processWebhookEvent({ ...event, action: 'edited', comment: { ...event.comment, updated_at: '2026-10-09T10:02:00Z' } }, type, 'new-edit');
+            assert.equal(reserveAutomaticWork.mock.callCount(), 1);
+            assert.equal(mockQueueAdd.mock.callCount(), 1);
+        });
+    }
+
+    test('first poll after promotion skips draft commands through the initial review timestamp', async () => {
+        const redis = createMockRedis();
+        const plan = { stage: 'code-review', pr: PR, implementationHead: 'impl', reviewStarted: true, reviewStartedAt: Date.parse(comments[1].created_at) };
+        for (const comment of comments) {
+            reviewedPlanForPr.mock.mockImplementationOnce(async () => plan);
+            const eligible = Date.parse(comment.created_at) > plan.reviewStartedAt;
+            assert.deepEqual(await poll(redis, [{ ...comment, body: '/ultrafix' }]), eligible ? [comment.id] : []);
+            assert.equal(reserveAutomaticWork.mock.callCount(), eligible ? 1 : 0);
+        }
+    });
+
     for (const [command, body, expectedMode] of [
         ['review', '/review', 'review'], ['fix', '/fix tidy', 'fix'], ['validate', '/validate F1', 'validate'],
         ['use', '/use gpt-6.2-astra\nhelp', 'use'], ['switch', '/switch gpt-6.2-astra', null],
         ['merge', '/merge', null], ['scope', '/scope keep logging', null], ['ultrafix', '/ultrafix', 'review'],
     ] as const) {
+        test(`polling ${body} leaves a coding draft alone, and retries an unavailable lookup`, async () => {
+            const redis = createMockRedis();
+            const polled = [{ ...prCommentEvent(body, ALICE).comment, user: ALICE }];
+            reviewedPlanForPr.mock.resetCalls();
+            reviewedPlanForPr.mock.mockImplementationOnce(async () => { throw new Error('PR head unavailable'); });
+            assert.deepEqual(await poll(redis, polled), []);
+            reviewedPlanForPr.mock.mockImplementationOnce(async () => ({ stage: 'coding', pr: PR }));
+            assert.deepEqual(await poll(redis, polled), []);
+            assert.equal(reviewedPlanForPr.mock.callCount(), 2);
+            assert.equal(changeLabels.mock.callCount(), 0);
+            assert.equal(mockHandleMergeCommand.mock.callCount(), 0);
+            assert.deepEqual(github.posted, []);
+            const next = { ...polled[0], id: polled[0].id + 1 };
+            reviewedPlanForPr.mock.mockImplementationOnce(async () => ({ stage: 'code-review', pr: PR, implementationHead: 'impl', reviewStarted: true }));
+            assert.deepEqual(await poll(redis, [next]), expectedMode === null ? [] : [next.id]);
+            assert.equal(mockHandleMergeCommand.mock.callCount(), command === 'merge' ? 1 : 0);
+            if (command === 'switch') assert.equal(changeLabels.mock.callCount(), 1);
+            if (command === 'scope') assert.equal(github.posted.length, 1);
+        });
+
         for (const transport of ['polling', 'webhook'] as const) {
             test(`${transport} dispatches /${command} as its dedicated operation and deduplicates the other transport`, async () => {
                 const redis = createMockRedis();

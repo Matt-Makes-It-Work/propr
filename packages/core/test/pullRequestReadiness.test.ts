@@ -30,6 +30,7 @@ interface Fixture {
     prAfterFirstRead?: Record<string, unknown>;
     workflow?: string;
     planBlob?: string | null;
+    truncatedTree?: boolean;
     files: Array<{ filename: string }>;
 }
 
@@ -75,6 +76,16 @@ function fakeGitHub(state: Fixture) {
                     if (state.issueError) throw Object.assign(new Error('issues down'), { status: 502 });
                     return { data: { labels: (state.issueLabels[Number(params.issue_number)] ?? []).map(name => ({ name })) } };
                 case 'GET /repos/{owner}/{repo}/git/trees/{tree_sha}':
+                    if (state.truncatedTree) {
+                        if (params.recursive) {
+                            assert.equal(params.tree_sha, HEAD);
+                            return { data: { truncated: true, tree: [] } };
+                        }
+                        const next = new Map([[HEAD, '.issues'], ['.issues', 'plans'], ['plans', '42']]).get(String(params.tree_sha));
+                        if (next) return { data: { tree: [{ type: 'tree', path: next, sha: next }] } };
+                        assert.equal(params.tree_sha, '42');
+                        return { data: { tree: [{ path: 'plan.md', type: 'blob', mode: '100644', sha: state.planBlob }] } };
+                    }
                     assert.equal(params.tree_sha, HEAD);
                     if (state.planBlob === undefined) throw new Error('Tree unavailable');
                     if (state.planBlob === null) return { data: { tree: [] } };
@@ -362,6 +373,11 @@ test('manual readiness verifies the reviewed plan without requesting auto-merge 
     };
     const approved = async () => ({ issue: 42, blob: 'approved' });
     assert.equal((await run('approved', approved, 1)).verdict, 'ready');
+    for (const planBlob of ['approved', 'changed']) {
+        const { result, github } = await evaluate(fixture({ planBlob, truncatedTree: true }), { loadReviewedPlan: approved });
+        assert.equal(result.verdict, planBlob === 'approved' ? 'ready' : 'blocked');
+        assert.equal(github.calls.filter(call => call.includes('/git/trees/')).length, 5);
+    }
     for (const blob of [null, 'changed']) {
         const changed = await run(blob, approved, 1);
         assert.equal(changed.verdict, 'blocked');

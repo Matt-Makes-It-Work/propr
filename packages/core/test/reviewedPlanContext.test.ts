@@ -8,7 +8,9 @@ test('reviewed diff requires an intended file and leaves planning artifacts alon
         assert.throws(() => assertReviewedDiff(state, paths), /implementation changes/);
     }
     assertReviewedDiff(state, ['app/Form.php', 'tests/FormTest.php']);
-    assertReviewedDiff({ plan: 'Files: docs/setup.md' }, ['docs/setup.md']);
+    for (const label of ['Files:', '**Files:**', '**Files**:']) {
+        assertReviewedDiff({ plan: label + ' docs/setup.md' }, ['docs/setup.md']);
+    }
 });
 
 test('pinned context prioritizes explicit paths, related callers, tests and instructions within budget', async () => {

@@ -541,7 +541,7 @@ export {
     reloadConfigs
 } from './daemon/configLoader.js';
 export { assertReviewedDiff } from './daemon/reviewedPlanContext.js';
-export { reviewedIssueAwaitingImplementation, reviewedPlanForPr, verifyReviewedCoder, promoteReviewedImplementation, planIssueIntake, hasReviewedPlanOwner } from './daemon/intakePlanning.js';
+export { reviewedIssueAwaitingImplementation, reviewedPlanForPr, verifyReviewedCoder, promoteReviewedImplementation, planIssueIntake, hasReviewedPlanOwner, reviewedTriggerAppliedAfter, findUnrecordedPlanPr } from './daemon/intakePlanning.js';
 export { processDetectedIssue, fetchIssuesForRepo } from './daemon/issueDetection.js';
 export { claimLegacyPoll } from './daemon/pollingTriggerEvidence.js';
 

@@ -205,10 +205,14 @@ export function getUltrafixStepJobId(
     owner: string,
     repo: string,
     pullRequestNumber: number,
-    step: { action: UltrafixAction; workEpoch: number; stepNumber: number },
+    step: { action: UltrafixAction; workEpoch: number; stepNumber: number; deferredJobId?: string },
 ): string {
+    // A collision replacement can be the job that waited on CI. Keep its
+    // resume distinct from the retained startup receipt and stable on replay.
+    const key = [owner, repo, pullRequestNumber, step.action, step.workEpoch, step.stepNumber];
+    if (step.deferredJobId) key.push(step.deferredJobId);
     const identity = createHash('sha256')
-        .update(JSON.stringify([owner, repo, pullRequestNumber, step.action, step.workEpoch, step.stepNumber]))
+        .update(JSON.stringify(key))
         .digest('hex')
         .slice(0, 32);
     return `pr-comments-batch-${owner}-${repo}-${pullRequestNumber}-ultrafix-${step.action}-${step.workEpoch}-${step.stepNumber}-${identity}`;
@@ -265,6 +269,7 @@ export async function enqueueNextStep(
         action: nextAction,
         workEpoch: ultrafixMeta?.workEpoch ?? 0,
         stepNumber,
+        deferredJobId: params.deferredJobId,
     });
     const commandMode = nextAction;
     const requestedModels = nextAction === 'review' && ultrafixMeta?.reviewModel
@@ -357,13 +362,14 @@ export async function enqueueNextStep(
 }
 
 export interface UltrafixCIEvaluation {
+    implementationHeadChanged?: true;
     passing: boolean;
     /** Present when an exact-head check status was read and blocking checks are not passing. */
     ci?: UltrafixCiObservation;
 }
 
 export async function evaluateCIChecks(
-    params: Pick<UltrafixContinuationParams, 'owner' | 'repo' | 'pullRequestNumber' | 'completedAction' | 'correlatedLogger'> & {
+    params: Pick<UltrafixContinuationParams, 'owner' | 'repo' | 'pullRequestNumber' | 'completedAction' | 'correlatedLogger' | 'reviewedImplementationHead'> & {
         nextAction: UltrafixAction;
     },
     deps: {
@@ -388,6 +394,8 @@ export async function evaluateCIChecks(
     try {
         const headSha = await deps.getCurrentPRHead(owner, repo, pullRequestNumber);
         if (!headSha) return { passing: false };
+        if (params.reviewedImplementationHead && headSha !== params.reviewedImplementationHead)
+            return { passing: false, implementationHeadChanged: true };
         if (deps.getCheckRunsStatus) {
             // Wired to getCheckRunsStatusForRepo: nonBlockingChecks never gate the loop.
             const status = await deps.getCheckRunsStatus(owner, repo, headSha);
@@ -473,10 +481,11 @@ export async function evaluateReadiness(
 ): Promise<UltrafixReadinessResult> {
     const { owner, repo, pullRequestNumber, redisClient, correlatedLogger, currentJobId, completedAction } = params;
     const ciEvaluation = await evaluateCIChecks(
-        { owner, repo, pullRequestNumber, completedAction, nextAction, correlatedLogger },
+        { owner, repo, pullRequestNumber, completedAction, nextAction, correlatedLogger, reviewedImplementationHead: params.reviewedImplementationHead },
         deps,
     );
 
+    if (ciEvaluation.implementationHeadChanged) return { ready: false, reasons: ['implementation_head_changed'] };
     let followUpJobsExist = false;
     try {
         followUpJobsExist = await hasFollowUpJobsForPR(owner, repo, pullRequestNumber, async () => {

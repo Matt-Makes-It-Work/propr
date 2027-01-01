@@ -10,6 +10,7 @@ import { parentExecutionMarker, parentScopeFromCommentJob, parentScopeFromIssueB
 
 import { afterEach, beforeEach, describe, mock, test } from 'node:test';
 import assert from 'node:assert/strict';
+import { withUltrafixLabelTransition } from '../packages/core/src/utils/ultrafixLabelTransition.js';
 import { worktreeDiskPressureDetails } from '../packages/core/src/storage/diskPressure.js';
 import { createUltrafixRedis, withResumeIndex, type UltrafixRedisDouble } from './fixtures/ultrafixRedisDouble.js';
 
@@ -20,6 +21,7 @@ interface FakeJob {
     name: string;
     data: Record<string, any>;
     opts: Record<string, any>;
+    returnvalue?: { status: string; reason: string };
     state: 'waiting' | 'active' | 'delayed' | 'prioritized' | 'completed' | 'failed';
 }
 
@@ -34,7 +36,7 @@ function fakeJobHandle(job: FakeJob) {
 }
 
 async function addToFakeQueue(name: string, data: Record<string, any>, opts: Record<string, any> = {}) {
-    const id = String(opts.jobId);
+    const id = String(opts.jobId ?? queuedJobs.size + 1);
     // BullMQ silently ignores an add whose job ID is already retained.
     if (queuedJobs.has(id)) return fakeJobHandle(queuedJobs.get(id)!);
     const job: FakeJob = { id, name, data, opts, state: opts.delay ? 'delayed' : 'waiting' };
@@ -70,7 +72,7 @@ let prHead = 'red-head-sha';
 const mockGetCheckRunsStatus = mock.fn(async () => ciStatus);
 const mockAreAllChecksPassing = mock.fn(async () => ciStatus.allPassing);
 const mockGetCurrentPRHead = mock.fn(async () => prHead);
-const mockSafeRemoveLabel = mock.fn(async (_target: unknown, _label: string) => undefined);
+const mockSafeRemoveLabel = mock.fn(async (_target: unknown, _label: string) => true);
 
 // Epic finalization has its own tests (test/epicPrFinalization.test.ts).
 await mock.module('../src/jobs/epicPrFinalization.js', { namedExports: { finalizeEpicPullRequest: async () => null } });
@@ -95,12 +97,18 @@ await mock.module('@propr/core', {
         generateCorrelationId: () => 'recovery-correlation-id',
         getAuthenticatedOctokit: async () => ({ request: mockOctokitRequest }),
         getIssueQueue: mockGetIssueQueue,
+        issueQueue: { add: mockQueueAdd },
+        inspectLegacyDockerContainerLivenessForTask: mock.fn(),
+        inspectTaskContainerLivenessForTask: mock.fn(),
+        TaskStates: { CANCELLED: 'cancelled' },
+        getCheckRunsStatusForRepo: mockGetCheckRunsStatus,
+        getCurrentPRHead: mockGetCurrentPRHead,
         isWorktreeDiskPressureError: (error: unknown) => error instanceof Error && error.name === 'WorktreeDiskPressureError',
         worktreeDiskPressureDetails,
         getPendingPrCommentsKey: (owner: string, repo: string, pr: number) => `pending:${owner}:${repo}:${pr}`,
         retryConfigs: { githubApi: {} },
         safeRemoveLabel: mockSafeRemoveLabel,
-        withUltrafixLabelTransition: async (_redis: unknown, _identity: unknown, operation: () => Promise<unknown>) => operation(),
+        withUltrafixLabelTransition,
         withRetry: async (operation: () => Promise<unknown>) => operation(),
     },
 });
@@ -138,10 +146,14 @@ const {
     loadDeferredContinuation,
     loadRearmRetry,
     loadState,
+    recordAction,
     saveDeferredContinuation,
     saveState,
     startLoop,
 } = await import('../src/jobs/ultrafixOrchestrationService.js');
+const { evaluatePRCommentPreExecutionRecovery } = await import('../src/jobs/prCommentCollisionRecovery.js');
+const { stopSkippedImplementationReview } = await import('../src/jobs/ultrafixDeferredResume.js');
+const { evaluateUltrafixReviewExecution } = await import('../src/jobs/ultrafixReviewExecutionGate.js');
 const { enqueueNextStep, getUltrafixStepJobId } = await import('../src/jobs/ultrafixLoopContinuationHelpers.js');
 const { getUltrafixCiWaitKey, ULTRAFIX_CI_TIMEOUT_REASON } = await import('../src/jobs/ultrafixCiWait.js');
 const {
@@ -261,11 +273,12 @@ function captureAfterDeferredClaim(redis: FakeRedis, pr: number): () => Map<stri
     return () => captured;
 }
 
-/** A fresh process over the captured Redis contents; the dead holder's claim has expired. */
+/** A fresh process over the captured Redis contents; the dead holder's claims have expired. */
 function restartFrom(captured: Map<string, string>, pr: number): FakeRedis {
     const redis = createRedis();
     for (const [key, value] of captured) {
-        if (key !== getUltrafixResumeClaimKey(OWNER, REPO, pr)) redis.store.set(key, value);
+        if (key === getUltrafixResumeClaimKey(OWNER, REPO, pr) || key === `ultrafix:label-transition:${OWNER}:${REPO}:${pr}`) continue;
+        redis.store.set(key, value);
     }
     queuedJobs.clear();
     return redis;
@@ -296,6 +309,192 @@ describe('Ultrafix recovery after a CI failure', () => {
             getCurrentPRHead: mockGetCurrentPRHead,
             getCheckRunsStatus: mockGetCheckRunsStatus,
         });
+    });
+
+    async function deferImplementationReview(pr: number, collision = false) {
+        const redis = createRedis();
+        const identity = { owner: OWNER, repo: REPO, pr };
+        const reviewedImplementationHead = prHead;
+        const { state } = await startLoop(redis as never, { ...identity, reviewedImplementationHead }, false);
+        const params = {
+            owner: OWNER, repo: REPO, pullRequestNumber: pr, reviewedImplementationHead, completedAction: 'review' as const,
+            ultrafixMeta: { mode: 'ultrafix' as const, instructions: '', workEpoch: state.workEpoch },
+            redisClient: redis as never, correlatedLogger: logger as never, correlationId: 'implementation-review',
+        };
+        await enqueueNextStep(params, 'review', 0, 1);
+        const [first] = reviewJobs(pr);
+        let worker = first;
+        if (collision) {
+            const { result } = await evaluatePRCommentPreExecutionRecovery({
+                job: first as never, taskId: first.id, redisClient: redis as never, correlatedLogger: logger as never, pickedUpComments: [],
+                stateManager: { getTaskState: async () => null, createTaskStateIfAbsent: async () => null } as never,
+                getRuntime: async () => ({ kind: 'fly', inspectTaskLiveness: async () => 'running' }) as never,
+            });
+            assert.equal(result?.reason, 'agent_container_already_running');
+            first.state = 'completed';
+            first.returnvalue = result;
+            worker = queuedJobs.get(result.replacementTaskId!)!;
+            assert.notEqual(worker.id, first.id);
+        }
+        const wait = await evaluateUltrafixReviewExecution(worker as never, params);
+        assert.equal(wait?.reason, 'pre_execution_checks_not_passing');
+        assert.equal((await loadDeferredContinuation(redis as never, OWNER, REPO, pr))?.reviewedImplementationHead, prHead);
+        worker.state = 'completed';
+        worker.returnvalue = { status: 'deferred', reason: 'ultrafix_waiting_for_exact_head_checks' };
+        assert.equal(await enqueueNextStep(params, 'review', 0, 1), false, 'startup replay keeps the deferred receipt');
+        return { redis, first, identity };
+    }
+
+    test('resumes the pinned implementation after CI and releases the pin for subsequent fixes', async () => {
+        const { redis, first, identity } = await deferImplementationReview(401);
+        assert.equal((await checksTurnGreen(redis, identity.pr)).continued, true);
+        const [resumed] = reviewJobs(identity.pr).filter(job => job.state === 'delayed');
+        assert.equal(queuedJobs.get(first.id), first, 'the original receipt remains available for startup recovery');
+        assert.equal(resumed.state, 'delayed');
+        assert.notEqual(resumed, first);
+        assert.equal(resumed.data.reviewedImplementationHead, prHead);
+        assert.equal(await evaluateUltrafixReviewExecution(resumed as never, { redisClient: redis as never, correlatedLogger: logger as never }), null);
+        drainQueue();
+        await recordAction(redis as never, { ...identity, action: 'review', reviewedHead: prHead });
+        prHead = 'fix-commit';
+        await recordAction(redis as never, { ...identity, action: 'fix', publishedFixCommit: prHead });
+        await invalidateUltrafixAutomaticWork(redis as never, OWNER, REPO, identity.pr);
+        assert.equal((await checksTurnGreen(redis, identity.pr)).continued, true);
+        const followUp = reviewJobs(identity.pr).find(job => job.state === 'delayed');
+        assert.ok(followUp);
+        assert.equal(followUp.data.reviewedImplementationHead, undefined);
+    });
+
+    test('a collision replacement that waits on CI resumes once after restart, even if its receipt expired', async () => {
+        const { redis, first, identity } = await deferImplementationReview(404, true);
+        const restarted = restartFrom(redis.store, identity.pr);
+        queuedJobs.set(first.id, first);
+        const interrupted = captureAfterDeferredClaim(restarted, identity.pr);
+        assert.equal((await checksTurnGreen(restarted, identity.pr)).continued, true);
+        const [resumed] = reviewJobs(identity.pr).filter(job => job.state === 'delayed');
+        assert.equal(resumed.data.reviewedImplementationHead, prHead);
+        assert.notEqual(resumed.id, first.id);
+        const replay = restartFrom(interrupted()!, identity.pr);
+        queuedJobs.set(first.id, first);
+        queuedJobs.set(resumed.id, resumed);
+        hideQueueScan = true;
+        assert.equal((await checksTurnGreen(replay, identity.pr)).reason, 'next_step_already_queued');
+        assert.deepEqual(reviewJobs(identity.pr), [first, resumed]);
+    });
+
+    for (const invalidated of [false, true]) {
+        test('a new head cannot inherit the first review after restart' + (invalidated ? ' and epoch invalidation' : ''), async () => {
+            const { redis, identity } = await deferImplementationReview(invalidated ? 402 : 403);
+            if (invalidated) await invalidateUltrafixAutomaticWork(redis as never, OWNER, REPO, identity.pr);
+            const restarted = restartFrom(redis.store, identity.pr);
+            prHead = 'unrelated-push';
+            let labelLeaseHeld = false;
+            mockSafeRemoveLabel.mock.mockImplementationOnce(async () => {
+                labelLeaseHeld = restarted.store.has(`ultrafix:label-transition:${OWNER}:${REPO}:${identity.pr}`);
+                return true;
+            });
+            const result = await checksTurnGreen(restarted, identity.pr);
+            assert.equal(result.reason, 'implementation_head_changed');
+            assert.equal(labelLeaseHeld, true);
+            assert.deepEqual(mockSafeRemoveLabel.mock.calls.map(call => call.arguments[1]), ['ultrafix']);
+            assert.equal(reviewJobs(identity.pr).length, 0);
+            assert.equal(await loadState(restarted as never, OWNER, REPO, identity.pr), null);
+        });
+
+        test('a failed drift cleanup survives restart without rearming a review during ' + (invalidated ? 're-arm' : 'deferred resume'), async () => {
+            const { redis, identity: { pr } } = await deferImplementationReview(invalidated ? 407 : 408);
+            if (invalidated) await invalidateUltrafixAutomaticWork(redis as never, OWNER, REPO, pr);
+            mockSafeRemoveLabel.mock.mockImplementationOnce(async () => {
+                if (invalidated) throw new Error('GitHub unavailable');
+                return false;
+            });
+            const original = prHead;
+            prHead = 'other-head';
+            const waiting = await checksTurnGreen(redis, pr);
+            assert.equal(waiting.reason, 'rearm_not_ready: label_removal_failed');
+            assert.ok(await loadState(redis as never, OWNER, REPO, pr));
+            assert.ok(await loadRearmRetry(redis as never, OWNER, REPO, pr));
+            const restarted = restartFrom(redis.store, pr);
+            prHead = original;
+            const results = await sweepUltrafixResumeCandidates(restarted as never, () => logger as never);
+            assert.deepEqual(results.map(entry => entry.result.reason), ['implementation_head_changed']);
+            assert.equal(mockSafeRemoveLabel.mock.callCount(), 2);
+            assert.equal(await loadState(restarted as never, OWNER, REPO, pr), null);
+            assert.equal(await loadDeferredContinuation(restarted as never, OWNER, REPO, pr), null);
+            assert.equal(await loadRearmRetry(restarted as never, OWNER, REPO, pr), null);
+            assert.equal(reviewJobs(pr).length, 0);
+        });
+
+        test('a superseding loop keeps its label during ' + (invalidated ? 're-arm' : 'deferred resume'), async () => {
+            const { redis, identity } = await deferImplementationReview(invalidated ? 405 : 406, true);
+            if (invalidated) await invalidateUltrafixAutomaticWork(redis as never, OWNER, REPO, identity.pr);
+            const restarted = restartFrom(redis.store, identity.pr);
+            mockGetCurrentPRHead.mock.mockImplementationOnce(async () => {
+                const workEpoch = await invalidateUltrafixAutomaticWork(restarted as never, OWNER, REPO, identity.pr);
+                await startLoop(restarted as never, { ...identity, workEpoch, reviewedImplementationHead: 'next-head' }, false);
+                return 'next-head';
+            });
+            assert.equal((await checksTurnGreen(restarted, identity.pr)).continued, false);
+            assert.equal((await loadState(restarted as never, OWNER, REPO, identity.pr))?.reviewedImplementationHead, 'next-head');
+            assert.equal(mockSafeRemoveLabel.mock.callCount(), 0);
+            assert.equal(reviewJobs(identity.pr).length, 0);
+        });
+    }
+
+    test('observed label absence settles drift cleanup even if the DELETE response was lost', async () => {
+        const { redis, identity: { pr } } = await deferImplementationReview(409);
+        prHead = 'other-head';
+        mockSafeRemoveLabel.mock.mockImplementationOnce(async () => { prLabels = []; return false; });
+        assert.equal((await checksTurnGreen(redis, pr)).outcome, 'stopped');
+        assert.equal(await loadState(redis as never, OWNER, REPO, pr), null);
+        assert.equal(await hasUltrafixResumeCandidate(redis as never, { owner: OWNER, repo: REPO, pr }), false);
+        assert.equal(await loadRearmRetry(redis as never, OWNER, REPO, pr), null);
+    });
+
+    test('an outstanding drift cleanup cannot remove a superseding loop label', async () => {
+        const { redis, identity } = await deferImplementationReview(410);
+        prHead = 'other-head';
+        mockSafeRemoveLabel.mock.mockImplementationOnce(async () => false);
+        await checksTurnGreen(redis, identity.pr);
+        const workEpoch = await invalidateUltrafixAutomaticWork(redis as never, OWNER, REPO, identity.pr);
+        await startLoop(redis as never, { ...identity, workEpoch, reviewedImplementationHead: prHead }, false);
+        await sweepUltrafixResumeCandidates(redis as never, () => logger as never);
+        assert.equal(mockSafeRemoveLabel.mock.callCount(), 1);
+        assert.equal((await loadState(redis as never, OWNER, REPO, identity.pr))?.workEpoch, workEpoch);
+        assert.equal(reviewJobs(identity.pr).filter(job => job.state !== 'completed').length, 0);
+    });
+
+    test('a skipped queued review leaves cleanup for a busy resume claim and survives a failed DELETE', async () => {
+        const { redis, identity } = await deferImplementationReview(411);
+        await checksTurnGreen(redis, identity.pr);
+        const resumed = reviewJobs(identity.pr).find(job => job.state === 'delayed')!;
+        const claim = getUltrafixResumeClaimKey(OWNER, REPO, identity.pr);
+        redis.store.set(claim, 'busy');
+        await stopSkippedImplementationReview(resumed.data as never, redis as never, logger as never);
+        assert.equal(mockSafeRemoveLabel.mock.callCount(), 0);
+        assert.ok(await hasUltrafixResumeCandidate(redis as never, identity));
+        const restarted = restartFrom(redis.store, identity.pr);
+        mockSafeRemoveLabel.mock.mockImplementationOnce(async () => false);
+        await sweepUltrafixResumeCandidates(restarted as never, () => logger as never);
+        assert.ok(await hasUltrafixResumeCandidate(restarted as never, identity));
+        await sweepUltrafixResumeCandidates(restarted as never, () => logger as never);
+        assert.equal(mockSafeRemoveLabel.mock.callCount(), 2);
+        assert.equal(await loadState(restarted as never, OWNER, REPO, identity.pr), null);
+        assert.equal(reviewJobs(identity.pr).length, 0);
+    });
+
+    test('a stale skip after completion or manual takeover does not clean up the next step', async () => {
+        const { redis, identity, first } = await deferImplementationReview(412);
+        await checksTurnGreen(redis, identity.pr);
+        await recordAction(redis as never, { ...identity, action: 'review', reviewedHead: prHead });
+        await stopSkippedImplementationReview(first.data as never, redis as never, logger as never);
+        assert.equal((await loadState(redis as never, OWNER, REPO, identity.pr))?.reviewCount, 1);
+        const workEpoch = await invalidateUltrafixAutomaticWork(redis as never, OWNER, REPO, identity.pr);
+        await startLoop(redis as never, { ...identity, workEpoch, reviewedImplementationHead: prHead }, false);
+        await stopSkippedImplementationReview(first.data as never, redis as never, logger as never);
+        assert.equal((await loadState(redis as never, OWNER, REPO, identity.pr))?.workEpoch, workEpoch);
+        assert.equal(mockSafeRemoveLabel.mock.callCount(), 0);
+        assert.equal(await hasUltrafixResumeCandidate(redis as never, identity), false);
     });
 
     test('recovers a stranded loop once checks turn green', async () => {

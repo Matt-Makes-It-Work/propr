@@ -185,6 +185,9 @@ await mock.module('../packages/core/src/utils/retryHandler.js', {
     },
 });
 
+const reviewedPlanForPr = mock.fn(async (_repository: string, _pr: number): Promise<unknown> => undefined);
+await mock.module('../packages/core/src/daemon/intakePlanning.js', { namedExports: { reviewedPlanForPr } });
+
 // Import module under test AFTER mocks
 const { processCommentEvent, setUltrafixDeps } = await import(
     '../packages/core/src/webhook/commentEventHandler.js'
@@ -596,6 +599,44 @@ describe('commentEventHandler — /ultrafix command', () => {
     const postedCommentBodies = (): string[] => mockOctokit.request.mock.calls
         .filter((c: { arguments: unknown[] }) => (c.arguments[0] as string).includes('POST') && (c.arguments[0] as string).includes('comments'))
         .map((c: { arguments: unknown[] }) => (c.arguments[1] as Record<string, unknown>).body as string);
+
+    for (const command of ['/ultrafix', '/review', '/fix']) {
+        test(`${command} cannot take over a promoted plan while initial review startup is pending`, async () => {
+            const event = createPRCommentEvent(command);
+            const config = createTestConfig();
+            reviewedPlanForPr.mock.mockImplementationOnce(async () => ({ pr: 42, stage: 'code-review', implementationHead: 'promoted' }));
+            const run = () => processCommentEvent(event, 'issue_comment', 'pending-start', config);
+            assert.deepEqual(await run(), { status: 'ignored', reason: 'plan_under_review' });
+            assert.equal((await run()).reason, 'duplicate_delivery');
+            assert.equal(mockInvalidateAutomaticWork.mock.callCount(), 0);
+            assert.equal(mockReserveAutomaticWork.mock.callCount(), 0);
+            assert.equal(mockSafeUpdateLabels.mock.callCount(), 0);
+            assert.equal(mockStartLoop.mock.callCount(), 0);
+            assert.equal(mockQueueAdd.mock.callCount(), 0);
+            assert.deepEqual(postedCommentBodies(), []);
+        });
+    }
+
+    for (const [command, expected] of [['/ultrafix', 8], ['/ultrafix goal=7 strict', 8], ['/ultrafix goal=9', 9]] as const) {
+        test(`reviewed implementation ${command} persists and announces a goal of ${expected}`, async () => {
+            const { createUltrafixRedis } = await import('./fixtures/ultrafixRedisDouble.js');
+            const { startLoop, loadState, invalidateUltrafixAutomaticWork, determineNextAction } = await import('../src/jobs/ultrafixOrchestrationService.js');
+            const event = createPRCommentEvent(command);
+            reviewedPlanForPr.mock.mockImplementationOnce(async () => ({ stage: 'code-review', pr: 42, reviewStarted: true, implementationHead: 'earlier-head' }));
+            mockStartLoop.mock.mockImplementationOnce(startLoop);
+            mockReserveAutomaticWork.mock.mockImplementationOnce(invalidateUltrafixAutomaticWork);
+            const redisClient = createUltrafixRedis();
+            await processCommentEvent(event, 'issue_comment', 'reviewed-loop', createTestConfig({ redisClient }));
+            const [owner, repo] = event.repository.full_name.split('/');
+            assert.deepEqual(reviewedPlanForPr.mock.calls.at(-1)?.arguments.slice(0, 2), [event.repository.full_name, 42]);
+            const state = await loadState(redisClient as never, owner, repo, 42);
+            assert.equal(state?.goal, expected);
+            assert.match(determineNextAction(state!, 7, 'valid_clean').reason, /below goal/);
+            const job = mockQueueAdd.mock.calls[0].arguments[1] as { ultrafixMeta: { goal: number } };
+            assert.equal(job.ultrafixMeta.goal, expected);
+            assert.ok(postedCommentBodies().at(-1)?.includes(`goal: ${expected}/10`));
+        });
+    }
 
     /** Runs `body` with the instance `ultrafix_validation` set to `mode`. */
     async function withInstanceValidation(mode: 'off' | 'static' | 'on_stall', body: () => Promise<void>) {

@@ -141,7 +141,7 @@ const request = mock.fn(async (route: string, options: { body?: string; issue_nu
     id: state.nextCommentId++, body: options.body, user: { id: APP_ACTOR_ID, login: 'propr-dev[bot]', type: 'Bot' },
     created_at: '2026-10-13T00:00:00Z', updated_at: '2026-10-13T00:00:00Z',
   } };
-  if (route.startsWith('GET') && route.includes('/pulls/')) return { data: { state: state.prState, head: { ref: 'acceptance' }, labels: [] } };
+  if (route.startsWith('GET') && route.includes('/pulls/')) return { data: { number: 7, state: state.prState, head: { ref: 'acceptance', sha: 'plan', repo: { full_name: 'integry/propr' } }, labels: [] } };
   if (route === 'GET /repos/{owner}/{repo}/issues/{issue_number}') {
     await state.onIssueRead?.();
     return { data: { id: 1014, state: state.issueState, labels: state.issueLabels.map(name => ({ name })) } };
@@ -210,6 +210,7 @@ await mock.module('../../core/src/agents/AgentRegistry.js', {
 const { setUltrafixDeps, processCommentEvent } = await import('../../core/src/webhook/commentEventHandler.js');
 const invalidate = mock.fn(async () => ({ workEpoch: 8, hadAutomaticWork: true }));
 const clearState = mock.fn(async () => true);
+export const reserveAutomaticWork = mock.fn(async () => 8);
 const startLoop = mock.fn(async (_redis: unknown, _options: Parameters<UltrafixDeps['startLoop']>[1], pending: boolean) => {
   if (state.startLoopFails) throw new Error('startLoop failed');
   return { state: {}, initialAction: pending ? 'fix' as const : 'review' as const };
@@ -218,7 +219,7 @@ setUltrafixDeps({
   loadUltrafixRatingGoal: async () => 9, loadUltrafixMaxCycles: async () => 5,
   loadUltrafixPauseSeconds: async () => 60, loadPrReviewModel: async () => 'gpt-5',
   startLoop, clearStateIfCurrent: clearState, hasAutomaticWork: async () => false,
-  reserveAutomaticWork: async () => 8, invalidateAutomaticWork: invalidate,
+  reserveAutomaticWork, invalidateAutomaticWork: invalidate,
   getPendingReviewState: async () => ({ hasPendingReview: state.pendingReview }),
 });
 beforeEach(async () => {
@@ -233,7 +234,7 @@ beforeEach(async () => {
   state.now = Date.parse('2026-10-15T10:00:00.700Z'); state.sleeps = []; state.processingLabels = ['AI'];
   state.timeline = [{ id: 1, event: 'labeled', created_at: '2026-10-15T09:59:00Z', label: { name: 'AI' }, actor: { id: HUMAN_ACTOR_ID } }];
   claims.clear(); hashes.clear(); state.existingJobs = []; state.queueFails = false; state.pendingReview = false; state.webhookFirst = false; state.acceptBeforeFailure = false; acceptedJobs.clear();
-  for (const fn of [add, request, invalidate, startLoop, clearState, updateLabels, redis.rpush]) fn.mock.resetCalls();
+  for (const fn of [add, request, invalidate, reserveAutomaticWork, startLoop, clearState, updateLabels, redis.rpush]) fn.mock.resetCalls();
 });
 
 const { closeConnection, db: daemonDb } = await import('@propr/core');
@@ -262,6 +263,8 @@ await database.schema.createTable('task_history', table => {
 const { up: dispatchSchema } = await import('../../core/src/db/migrations/20261211000000_create_issue_dispatch_ledger.js');
 await dispatchSchema(database);
 await dispatchSchema(daemonDb);
+const { up: reviewedPlans } = await import('../../core/src/db/migrations/20261231000000_reviewed_plan_dispatches.js');
+await reviewedPlans(daemonDb);
 await submissionsTable(database);
 await submissionIdentity(database);
 await retryRequestStates(database);

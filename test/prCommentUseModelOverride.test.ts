@@ -6,6 +6,7 @@ import { after, beforeEach, describe, mock, test } from 'node:test';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { evalUltrafixScript } from './fixtures/ultrafixRedisDouble.js';
 import { setPersistedConfig } from './fixtures/persistedConfig.js';
 
 /**
@@ -43,7 +44,10 @@ function FakeRedis() {
             redisValues.set(key, value);
             return 'OK';
         },
-        eval: async (_script: string, _keys: number, key: string, expected: string, _ttl: string, next: string) => {
+        getdel: async (key: string) => { const value = redisValues.get(key); redisValues.delete(key); return value ?? null; },
+        eval: async (script: string, _keys: number, key: string, ...args: string[]) => {
+            if (key.startsWith('ultrafix:')) return evalUltrafixScript(redisValues, script, [key, ...args]);
+            const [expected, , next] = args;
             if (redisValues.get(key) !== expected) return 0;
             redisValues.set(key, next);
             return 1;
@@ -157,11 +161,15 @@ await setPersistedConfig(db, 'primary_processing_labels', ['AI']);
 await setPersistedConfig(db, 'followup_keywords', ['@propr']);
 await setPersistedConfig(db, 'settings', { pr_review_context_enabled: false, pr_review_repository_access: 'off' });
 await core.loadSettingsFromConfig();
+const reviewHead = mock.fn(async () => '4b79523');
+const reviewChecks = mock.fn(async () => ({ count: 1, allPassing: true, anyFailed: false, anyPending: false }));
 const runtimeLookups: Array<string | undefined> = [];
 let runtimeEvidenceFixture = false;
 await mock.module('@propr/core', { namedExports: {
     ...core,
     getStateManager: () => stateManager,
+    getCurrentPRHead: reviewHead,
+    getCheckRunsStatusForRepo: reviewChecks,
     getAgentRuntime: (config?: { runtime?: string }) => {
         runtimeLookups.push(config?.runtime);
         if (!runtimeEvidenceFixture) return core.getAgentRuntime(config);
@@ -511,6 +519,88 @@ for (const explicit of [true, false]) {
         assert.deepEqual(runtimeLookups, []);
         assert.deepEqual(reviewLaunches, [explicit ? { agent: 'claude', model: sonnet } : CODEX]);
         assert.deepEqual(launched(), [], 'the review never runs the implementation path');
+    });
+}
+
+test('a queued /review cannot launch on the live draft while its plan PR number is unbound', async t => {
+    const job = jobFor(postComment('/review'));
+    job.data.commandMode = 'review';
+    const identity = { repository: 'acme/web', issue: 10 };
+    const branch = '10/reviewed-plan-feature';
+    t.after(async () => { await db('reviewed_plan_dispatches').where(identity).delete(); });
+    await db('reviewed_plan_dispatches').insert({ ...identity, branch, pr: null,
+        checkpoint: JSON.stringify({ ...identity, stage: 'draft', branch, commit: 'plan' }) });
+    // The queued branch can be stale. The live branch, even on a later push, still belongs to this plan.
+    const request = octokit.request;
+    const reads = t.mock.method(octokit, 'request', async (route, params) => {
+        const response = await request(route, params);
+        if (!route.endsWith('/pulls/{pull_number}')) return response;
+        return { data: { ...response.data, draft: true, head: { ref: branch, sha: 'later', repo: { full_name: 'Acme/Web' } } } };
+    });
+    assert.deepEqual(await run(job), { status: 'skipped', reason: 'plan_under_review' });
+    assert.equal(reads.mock.callCount(), 1);
+    assert.deepEqual(reviewLaunches, []);
+    assert.deepEqual(github.writes, []);
+});
+
+for (const drift of ['queued resume', 'initial validation', 'before launch']) {
+    test('skipping a pinned UltraFix review clears the stale loop on drift at ' + drift, async t => {
+        const { startLoop, loadState } = await import('../src/jobs/ultrafixOrchestrationService.js');
+        const { resumeDeferredContinuation, setCheckRunDeps } = await import('../src/jobs/ultrafixLoopContinuation.js');
+        const redis = FakeRedis() as never;
+        const identity = { owner: 'acme', repo: 'web', pr: 42 };
+        const reviewedImplementationHead = '4b79523';
+        const repository = 'acme/web';
+        t.after(async () => { await db('reviewed_plan_dispatches').where({ repository, pr: 42 }).delete(); });
+        await db('reviewed_plan_dispatches').insert({ repository, pr: 42, issue: 10, branch: 'feature',
+            checkpoint: JSON.stringify({ stage: 'code-review', branch: 'feature', implementationHead: reviewedImplementationHead }) });
+        github.pr.labels.push({ name: 'ultrafix' });
+        const request = octokit.request;
+        t.mock.method(octokit, 'request', async (route, params) => {
+            if (route.startsWith('DELETE') && params.name === 'ultrafix') {
+                github.pr.labels = github.pr.labels.filter(label => label.name !== 'ultrafix');
+                return { data: [] };
+            }
+            const reply = await request(route, params);
+            if (route.endsWith('/pulls/{pull_number}') && (drift === 'initial validation' || github.writes.length > 0)) {
+                return { data: { ...reply.data, head: { ref: 'feature', sha: 'new-head' } } };
+            }
+            return reply;
+        });
+        t.mock.method(registry, 'beginRoutingSession', ({ requestedAgentAlias, requestedModel }) => ({
+            select: async () => ({ physicalAgentAlias: requestedAgentAlias, physicalModel: requestedModel }),
+            analyze: agents[0].analyze,
+        }));
+        await startLoop(redis, { ...identity, reviewedImplementationHead }, false);
+        let job = jobFor(postComment('/review'));
+        Object.assign(job.data, { commandMode: 'review', reviewedImplementationHead, requestedModels: ['sonnet'],
+            ultrafixMeta: { mode: 'ultrafix', workEpoch: 0, instructions: '', reviewModel: 'sonnet' } });
+        if (drift === 'queued resume') {
+            reviewChecks.mock.mockImplementationOnce(async () => ({ count: 1, allPassing: false, anyFailed: false, anyPending: true }));
+            assert.equal((await run(job)).status, 'deferred');
+            setCheckRunDeps({ getCurrentPRHead: reviewHead, getCheckRunsStatus: reviewChecks, areAllChecksPassing: async () => true });
+            assert.equal((await resumeDeferredContinuation(identity, redis, core.logger.withCorrelation(job.id))).continued, true);
+            job = [...queued.values()].find(item => item.data.reviewedImplementationHead === reviewedImplementationHead)!;
+            assert.equal(job.state, 'delayed');
+            reviewHead.mock.mockImplementationOnce(async () => 'new-head');
+        }
+        const pending = postComment('Please keep this request for the next job');
+        pendingList.push({ ...pending });
+        const result = await run(job);
+        assert.equal(result.reason, 'implementation_head_changed');
+        assert.equal(result.status, 'skipped');
+        const { attachPRCommentTaskStateFinalizers } = await import('../src/jobs/prCommentTaskStateFinalizers.js');
+        const worker = new EventEmitter();
+        const finalizer = attachPRCommentTaskStateFinalizers(worker as never, stateManager);
+        worker.emit('completed', job, result);
+        await finalizer.close();
+        assert.equal((await stateManager.getTaskState(job.id))?.state, TaskStates.COMPLETED);
+        assert.deepEqual(pendingList, [pending]);
+        assert.equal([...queued.values()].filter(item => item.state === 'delayed' && !item.data.ultrafixMeta).length, 1);
+        if (drift === 'before launch') assert.ok(github.writes.length > 0, 'review preparation reached the late head check');
+        assert.deepEqual(reviewLaunches, []);
+        assert.equal(await loadState(redis, 'acme', 'web', 42), null);
+        assert.ok(!github.pr.labels.some(label => label.name === 'ultrafix'));
     });
 }
 

@@ -69,6 +69,8 @@ export interface UltrafixLoopState extends StoredUltrafixRoles, UltrafixLoopWait
     reviewModel: string; reviewPanelSize?: number;
     /** Current cycle number (starts at 0, incremented after each fix) */
     cycleCount: number;
+    /** Keep the first review pinned even when a new epoch discards its deferred step. */
+    reviewedImplementationHead?: string;
     /** Number of completed review steps in this loop */
     reviewCount: number;
     /** A published fix exhausted the review budget; exactly one read-only verification remains. */
@@ -172,6 +174,7 @@ export interface ReviewDecisionInput {
 }
 
 export interface StartLoopOptions extends StoredUltrafixRoles {
+    reviewedImplementationHead?: string;
     owner: string; repo: string; pr: number;
     goal?: number; maxCycles?: number; pauseSeconds?: number;
     reviewModel?: string; reviewPanelSize?: number;
@@ -232,6 +235,7 @@ export function createDefaultState(options: StartLoopOptions): UltrafixLoopState
         reviewModel: options.reviewModel ?? '', ...(options.reviewPanelSize !== undefined && { reviewPanelSize: options.reviewPanelSize }),
         ...(options.validation && options.validation !== 'off' ? { validationMode: options.validation } : {}),
         ...(options.fixModel && { fixModel: options.fixModel }), ...(options.pins && { pins: options.pins }),
+        ...(options.reviewedImplementationHead && { reviewedImplementationHead: options.reviewedImplementationHead }),
         cycleCount: 0, reviewCount: 0, fixCount: 0,
         lastAction: null,
         lastActionTimestamp: null,
@@ -439,6 +443,7 @@ export async function recordAction(redis: Redis, params: {
     state.lastActionTimestamp = new Date().toISOString();
 
     state.reviewCount = reviewCount + (action === 'review' ? 1 : 0);
+    if (action === 'review') delete state.reviewedImplementationHead;
     if (action === 'fix') delete state.pendingInstructionFix;
     state.fixCount = fixCount + (action === 'fix' ? 1 : 0);
     state.cycleCount = Math.min(state.reviewCount, state.fixCount);

@@ -559,7 +559,14 @@ async function strictLoopInactive(job: Job<CommentJobData>, redis: typeof redisC
 }
 
 async function runLockedCommentCommand(params: ExecuteProcessingParams & { context: Awaited<ReturnType<typeof initializePRJobContext>> }, executionSignal: AbortSignal): Promise<JobResult> {
-    if (params.job.data.commandMode === 'review') return runReviewCommandMode(params, executionSignal);
+    if (params.job.data.commandMode === 'review') {
+        const result = await runReviewCommandMode(params, executionSignal);
+        if (result.status === 'skipped' && result.reason === 'implementation_head_changed' && params.job.data.ultrafixMeta) {
+            const { stopSkippedImplementationReview } = await import('./ultrafixDeferredResume.js');
+            await stopSkippedImplementationReview(params.job.data, redisClient, params.context.correlatedLogger);
+        }
+        return result;
+    }
     if (params.job.data.commandMode === 'validate') {
         const { executeValidationProcessing } = await import('./prCommentValidateJob.js');
         return runWithExecutionAbortSignal(executionSignal, () => executeValidationProcessing({ ...params, redisClient, validatePRAndComments }), hashTaskAttemptToken(params.lockToken));
@@ -574,6 +581,7 @@ async function runReviewCommandMode(
     const { job, context, taskId, stateManager, llm, state, lockToken } = params;
     // Recovery can advance the continuation HEAD; gate its checks only after publication completes.
     const ultrafixDeferral = await shouldDeferUltrafixReview(job, redisClient, context.correlatedLogger);
+    if (ultrafixDeferral?.reason === 'implementation_head_changed') return { status: 'skipped', reason: ultrafixDeferral.reason };
     if (ultrafixDeferral) {
         await restorePendingComments(context.pickedUpComments, { ...context, redisClient });
         await stateManager.updateTaskState(taskId, TaskStates.COMPLETED, ultrafixReviewDeferralUpdate(ultrafixDeferral));
@@ -583,8 +591,9 @@ async function runReviewCommandMode(
 }
 
 async function processAdmittedPRCommentJob(job: Job<CommentJobData>): Promise<JobResult> {
-    const plan = job.data.reviewedCoder ? undefined : await reviewedPlanForPr(job.data.repoOwner + '/' + job.data.repoName, job.data.pullRequestNumber);
-    if (plan && plan.stage !== 'code-review') return { status: 'skipped', reason: 'plan_under_review' };
+    const plan = job.data.reviewedCoder ? undefined : await reviewedPlanForPr(
+        job.data.repoOwner + '/' + job.data.repoName, job.data.pullRequestNumber, { getAuthenticatedOctokit });
+    if (plan && (plan.hold || plan.stage !== 'code-review')) return { status: 'skipped', reason: 'plan_under_review' };
     const context = await initializePRJobContext(job);
     // The review goal follows the PR, including manual reviews after a later push.
     context.reviewedImplementation = Boolean(plan);

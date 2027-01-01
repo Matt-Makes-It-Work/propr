@@ -8,7 +8,7 @@ import { restoredUltrafixRoles } from '@propr/shared';
 
 import type { Logger } from 'pino';
 import type { Redis } from 'ioredis';
-import { generateCorrelationId } from '@propr/core';
+import { generateCorrelationId, type CommentJobData } from '@propr/core';
 import {
     saveDeferredContinuation,
     getUltrafixAutomaticWorkEpoch,
@@ -24,7 +24,7 @@ import {
 import type { UltrafixDeferredContinuation, UltrafixLoopState } from './ultrafixOrchestrationService.js';
 import { enqueueNextStep, evaluateReadiness } from './ultrafixLoopContinuationHelpers.js';
 import { applyUltrafixCiDeferral } from './ultrafixCiWait.js';
-import { rearmStrandedUltrafixLoop } from './ultrafixStrandedLoopRearm.js';
+import { clearStoppedLoop, deferImplementationCleanup, rearmStrandedUltrafixLoop } from './ultrafixStrandedLoopRearm.js';
 import { restoreDeferredContinuationIfUnchanged } from './ultrafixAutomaticWorkEpoch.js';
 import { getCheckRunDeps } from './ultrafixCheckRunDeps.js';
 import { claimDeferredStep, findPendingClaimedStep, restoreInterruptedClaim } from './ultrafixDeferredClaim.js';
@@ -51,6 +51,19 @@ const DEFERRED_CLAIM_CONTENDED_REASON = 'deferred_claim_contended';
 
 /** The step this continuation would enqueue is already queued or running; that job owns the loop. */
 export const NEXT_STEP_ALREADY_QUEUED_REASON = 'next_step_already_queued';
+
+/** A queued review owns a healthy loop, so skipped work must explicitly wake the resume claim. */
+export async function stopSkippedImplementationReview(data: CommentJobData, redisClient: Redis, correlatedLogger: Logger): Promise<void> {
+    const { repoOwner: owner, repoName: repo, pullRequestNumber: pr, reviewedImplementationHead, ultrafixMeta } = data;
+    if (!reviewedImplementationHead || !ultrafixMeta || data.commandMode !== 'review') return;
+    const snapshot = await loadStateSnapshot(redisClient, owner, repo, pr);
+    const workEpoch = ultrafixMeta.workEpoch ?? 0;
+    if (!snapshot?.state.active || snapshot.state.workEpoch !== workEpoch || snapshot.state.reviewedImplementationHead !== reviewedImplementationHead) return;
+    const prId = { owner, repo, pr };
+    if (await deferImplementationCleanup(redisClient, prId, snapshot, workEpoch)) {
+        await resumeDeferredContinuation(prId, redisClient, correlatedLogger);
+    }
+}
 
 /**
  * Resume a deferred ultrafix continuation. Called when a check_run event
@@ -305,7 +318,7 @@ async function resumeClaimedContinuation(
     const snapshot = await loadStateSnapshot(redisClient, owner, repo, pr);
     let result: ContinuationResult;
     try {
-        result = await resumeClaimedDeferredStep(prId, claimed, { redisClient, correlatedLogger, claim, state: snapshot?.state ?? null });
+        result = await resumeClaimedDeferredStep(prId, claimed, { redisClient, correlatedLogger, claim, snapshot });
     } catch (err) {
         await restoreClaimedDeferred(prId, claimed, snapshot, { redisClient, correlatedLogger });
         throw err;
@@ -373,15 +386,21 @@ function buildDeferredUltrafixMeta(
 async function resumeClaimedDeferredStep(
     prId: { owner: string; repo: string; pr: number },
     deferred: UltrafixDeferredContinuation,
-    ctx: { redisClient: Redis; correlatedLogger: Logger; claim: ResumeClaim; state: UltrafixLoopState | null },
+    ctx: { redisClient: Redis; correlatedLogger: Logger; claim: ResumeClaim; snapshot: UltrafixStateSnapshot | null },
 ): Promise<ContinuationResult> {
     const { owner, repo, pr } = prId;
-    const { redisClient, correlatedLogger, claim, state } = ctx;
+    const { redisClient, correlatedLogger, claim, snapshot } = ctx;
     const { workEpoch } = deferred;
-    if (!state || !state.active) {
+    if (!snapshot?.state.active) {
         return { continued: false, reason: 'no_active_loop' };
     }
 
+    const { state } = snapshot;
+    if (deferred.reason === 'implementation_head_changed') {
+        if (state.reviewedImplementationHead !== deferred.reviewedImplementationHead) return { continued: false, reason: 'ultrafix_superseded' };
+        return await clearStoppedLoop(prId, ctx, snapshot, workEpoch ?? 0, 'implementation_head_changed')
+            ?? { continued: false, reason: 'ultrafix_superseded' };
+    }
     const correlationId = generateCorrelationId();
     const ultrafixMeta = buildDeferredUltrafixMeta(deferred, state, workEpoch);
     const params: UltrafixContinuationParams = {
@@ -390,6 +409,8 @@ async function resumeClaimedDeferredStep(
         pullRequestNumber: pr,
         completedAction: state.lastAction ?? 'review',
         userId: deferred.userId ?? state.userId,
+        reviewedImplementationHead: deferred.reviewedImplementationHead ?? state.reviewedImplementationHead,
+        deferredJobId: deferred.deferredJobId,
         ultrafixMeta,
         redisClient,
         correlatedLogger,
@@ -403,6 +424,10 @@ async function resumeClaimedDeferredStep(
     );
 
     if (!readiness.ready) {
+        if (readiness.reasons.includes('implementation_head_changed')) {
+            return await clearStoppedLoop(prId, ctx, snapshot, workEpoch ?? 0, 'implementation_head_changed')
+                ?? { continued: false, reason: 'ultrafix_superseded' };
+        }
         // Not ready yet — re-save so a future check_run can try again
         if (!await claim.confirm()) return { continued: false, reason: RESUME_CLAIM_LOST_REASON };
         const saved = await saveDeferredContinuation(redisClient, deferred);

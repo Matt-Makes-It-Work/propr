@@ -523,10 +523,18 @@ export async function processWebhookEvent(
         ? payload.pull_request : undefined;
     const issuePull = (eventType === 'issue_comment' && isIssueCommentEvent(payload)) || (eventType === 'issues' && isIssuesEvent(payload))
         ? payload.issue.pull_request && payload.issue.number : undefined;
-    if (repository && (issuePull || (planPull && /^\d+\/reviewed-plan(?:-|$)/.test(planPull.head?.ref ?? '')))) {
+    if (repository && (issuePull || (planPull && (eventType === 'pull_request_review_comment' || /^\d+\/reviewed-plan(?:-|$)/.test(planPull.head?.ref ?? ''))))) {
         const { reviewedPlanForPr } = await import('../daemon/intakePlanning.js');
-        const state = await reviewedPlanForPr(repository, issuePull || planPull!.number, planPull?.head?.ref);
-        if (state && state.stage !== 'code-review') {
+        const sameRepo = planPull?.head?.repo?.full_name?.toLowerCase() === repository.toLowerCase();
+        const state = sameRepo && planPull?.head.ref && planPull.head.sha
+            ? await reviewedPlanForPr(repository, planPull.number, planPull.head.ref, planPull.head.sha)
+            : await reviewedPlanForPr(repository, issuePull || planPull!.number, { getAuthenticatedOctokit });
+        if (state && (state.hold || state.stage !== 'code-review')) {
+            if ((eventType === 'issue_comment' && isIssueCommentEvent(payload))
+                || (eventType === 'pull_request_review_comment' && isPullRequestReviewCommentEvent(payload))) {
+                const { rememberPendingPlanCommand } = await import('./commentEventHandler.js');
+                await rememberPendingPlanCommand(webhookRedisClient ?? getUltrafixStateRedis(), payload, eventType);
+            }
             if (eventType === 'pull_request' && isPullRequestEvent(payload) && ['ready_for_review', 'reopened'].includes(payload.action)) {
                 await restoreReviewedPlanDraft(repository, payload.pull_request, state);
             }

@@ -142,6 +142,15 @@ function commandReceiptKey(context: RepoContext, eventType: CommentEventType, co
     return `pr-command-processed:${context.owner.toLowerCase()}:${context.repo.toLowerCase()}:${context.prNumber}:${eventType}:${comment.id}:${getCommentRevisionIdentity(comment, eventType)}`;
 }
 
+// A draft webhook exits before normal command dispatch. Remember only this revision
+// so a later poll cannot replay it, while an edit after promotion is still eligible.
+export async function rememberPendingPlanCommand(redis: Redis, payload: CommentPayload, eventType: CommentEventType) {
+    if (!prCommandAttemptName(payload.comment.body)) return;
+    const [owner, repo] = payload.repository.full_name.split('/');
+    const prNumber = 'issue' in payload ? payload.issue.number : payload.pull_request.number;
+    await redis.set(commandReceiptKey({ owner, repo, prNumber }, eventType, payload.comment), '1');
+}
+
 // A poll can use a different spelling of the repository than its webhook.
 // Share the NX claim before either transport can dispatch or issue a write grant.
 // Keep the original issue-create key for in-flight API/legacy deliveries, but
@@ -327,7 +336,21 @@ export type CommentDispatchOutcome =
     | { state: 'batched' | 'handled' }
     | { state: 'refused' | 'failed' | 'unknown'; message: string };
 
-async function handleSlashCommand(opts: SlashCommandHandlerOptions): Promise<CommentDispatchOutcome> {
+// Polling and posted API commands bypass the webhook's plan gate. Wait until
+// initial review startup is durable before allowing commands on the implementation.
+async function commandPlanState({ owner, repo, prNumber }: RepoContext, comment: Pick<PRComment, 'updated_at' | 'created_at'>) {
+    const { reviewedPlanForPr } = await import('../daemon/intakePlanning.js');
+    const plan = await reviewedPlanForPr(owner + '/' + repo, prNumber, { getAuthenticatedOctokit });
+    if (!plan) return 'ordinary';
+    if (plan.hold || plan.pr !== prNumber || plan.stage !== 'code-review' || !plan.implementationHead || plan.reviewStarted !== true)
+        return 'pending';
+    // A delayed webhook or the first poll may be the first observation of a draft command.
+    if (plan.reviewStartedAt !== undefined && !(Date.parse(comment.updated_at ?? comment.created_at) > plan.reviewStartedAt))
+        return 'pending';
+    return 'reviewed';
+}
+
+async function handleSlashCommand(opts: SlashCommandHandlerOptions, reviewedImplementation: boolean): Promise<CommentDispatchOutcome> {
     const { parsedCommand, comment, commentAuthor, eventContext, payload, config, correlationId, correlatedLogger, prefetchedPRData } = opts;
     const { prNumber, owner, repo } = eventContext;
     const { redisClient } = config;
@@ -353,7 +376,7 @@ async function handleSlashCommand(opts: SlashCommandHandlerOptions): Promise<Com
     }
 
     if (commandMeta.mode === 'ultrafix') {
-        return handleUltrafixCommand({ commandMeta: commandMeta as UltrafixCommandMeta, comment, commentAuthor, eventContext, payload, config, correlationId, correlatedLogger });
+        return handleUltrafixCommand({ commandMeta, comment, commentAuthor, eventContext, payload, config, correlationId, correlatedLogger }, reviewedImplementation);
     }
 
     if (commandMeta.mode === 'merge') {
@@ -549,7 +572,7 @@ async function rejectUltrafixCommand(opts: UltrafixCommandOptions, error: string
 }
 
 /** Loads the instance's Ultrafix defaults and applies the command's overrides. */
-async function resolveUltrafixSettings(deps: UltrafixDeps, commandMeta: UltrafixCommandMeta) {
+async function resolveUltrafixSettings(deps: UltrafixDeps, commandMeta: UltrafixCommandMeta, reviewedImplementation: boolean) {
     const [dbGoal, dbMaxCycles, dbPauseSeconds, dbReviewModel, dbValidation] = await Promise.all([
         deps.loadUltrafixRatingGoal(),
         deps.loadUltrafixMaxCycles(),
@@ -558,9 +581,10 @@ async function resolveUltrafixSettings(deps: UltrafixDeps, commandMeta: Ultrafix
         deps.loadUltrafixValidation ? deps.loadUltrafixValidation() : DEFAULT_ULTRAFIX_VALIDATION_MODE,
     ]);
 
-    // Command args override DB defaults; undefined means "not provided by user".
+    // A manual restart must meet the same minimum as automatic review, including on a later head.
+    const goal = commandMeta.goal ?? dbGoal;
     return {
-        effectiveGoal: commandMeta.goal ?? dbGoal,
+        effectiveGoal: reviewedImplementation ? Math.max(8, dbGoal, goal) : goal,
         effectiveMaxCycles: commandMeta.maxCycles ?? dbMaxCycles,
         effectivePauseSeconds: commandMeta.pauseSeconds ?? dbPauseSeconds,
         effectiveReviewModel: commandMeta.reviewModel ?? dbReviewModel,
@@ -593,7 +617,7 @@ function startupFields(predecessors: string[] | undefined, mode: UltrafixInitial
     return { ultrafixPredecessorIds: predecessors, ...(mode === 'fix' && instructions && { ultrafixInstructionFix: true as const }) };
 }
 
-async function handleUltrafixCommand(opts: UltrafixCommandOptions): Promise<CommentDispatchOutcome> {
+async function handleUltrafixCommand(opts: UltrafixCommandOptions, reviewedImplementation: boolean): Promise<CommentDispatchOutcome> {
     const { commandMeta, comment, commentAuthor, eventContext, payload, config, correlationId, correlatedLogger } = opts;
     const { prNumber, owner, repo } = eventContext;
     const { redisClient } = config;
@@ -605,7 +629,7 @@ async function handleUltrafixCommand(opts: UltrafixCommandOptions): Promise<Comm
     // A value the loop cannot run with (an unknown `validate=` mode) refuses the command before any state or label changes.
     if (commandMeta.error) return rejectUltrafixCommand(opts, commandMeta.error);
     const { effectiveGoal, effectiveMaxCycles, effectivePauseSeconds, effectiveReviewModel, effectiveValidation } =
-        await resolveUltrafixSettings(deps, commandMeta);
+        await resolveUltrafixSettings(deps, commandMeta, reviewedImplementation);
 
     // Keep signed admission proofs in the original body, not in the agent request.
     const instructions = ultrafixInstructionText(commandMeta.instructions);
@@ -666,7 +690,7 @@ async function handleUltrafixCommand(opts: UltrafixCommandOptions): Promise<Comm
             // Snapshot live or deferred work before reservation invalidates it.
             const hadAutomaticWork = await deps.hasAutomaticWork(redisClient, owner, repo, prNumber);
             workEpoch = await deps.reserveAutomaticWork(redisClient, owner, repo, prNumber);
-            loopMeta = { ...loopMeta, instructions: strippedComment.body, validation: effectiveValidation, workEpoch, sourceCommentId: comment.id, sourceCommentType: isReviewComment(comment, eventContext.eventType) ? 'review' : 'issue' };
+            loopMeta = { ...loopMeta, ...(reviewedImplementation && { goal: effectiveGoal }), instructions: strippedComment.body, validation: effectiveValidation, workEpoch, sourceCommentId: comment.id, sourceCommentType: isReviewComment(comment, eventContext.eventType) ? 'review' : 'issue' };
             // Older jobs may publish or consume records. The first worker reselects under
             // the PR lease; do not make a stale snapshot a permanent review decision.
             predecessors.push(...await getExistingPRCommentJobs(prNumber, owner, repo));
@@ -889,7 +913,7 @@ interface SlashCommentOptions {
     gateCheck: FollowupGateCheck;
 }
 
-async function processSlashCommandComment(opts: SlashCommentOptions): Promise<DeliveryDisposition> {
+async function processSlashCommandComment(opts: SlashCommentOptions, reviewedImplementation: boolean): Promise<DeliveryDisposition> {
     const { parsedCommand, comment, commentAuthor, eventType, payload, config, correlationId, correlatedLogger, configuredBotUsernames, gateCheck } = opts;
     const { redisClient } = config;
     const { owner, repo, prNumber } = gateCheck.repoContext;
@@ -932,7 +956,7 @@ async function processSlashCommandComment(opts: SlashCommentOptions): Promise<De
             }
         }
 
-        const outcome = await handleSlashCommand({ parsedCommand, comment, commentAuthor, eventContext: { eventType, prNumber, owner, repo }, payload, config, correlationId, correlatedLogger, prefetchedPRData });
+        const outcome = await handleSlashCommand({ parsedCommand, comment, commentAuthor, eventContext: { eventType, prNumber, owner, repo }, payload, config, correlationId, correlatedLogger, prefetchedPRData }, reviewedImplementation);
         if (outcome.state === 'failed' || outcome.state === 'unknown') throw new Error(outcome.message);
         // The attempt completed: keep the claim like any processed command.
         if (isScope) await redisClient.set(slashCommentTrackingKey, Date.now().toString(), 'EX', COMMENT_PROCESSED_TTL_SECONDS);
@@ -1101,9 +1125,14 @@ export async function dispatchPostedFollowup(
     // The PR identity is in eventContext; issue-comment handlers only read the sender.
     const payload = { sender: { id: userId } } as unknown as IssueCommentEvent;
     const eventContext: CommentContext = { owner, repo, prNumber, eventType: 'issue_comment' };
+    const plan = (parsedCommand || prCommandAttemptName(comment.body)) && await commandPlanState(input, comment);
+    if (plan === 'pending') {
+        await config.redisClient.set(commandReceiptKey(input, 'issue_comment', comment), '1');
+        return { state: 'refused', message: 'The reviewed plan is not ready for manual commands.' };
+    }
     if (parsedCommand) {
         const result = await handleSlashCommand({ parsedCommand, comment, commentAuthor: comment.user.login,
-            eventContext, payload, config, correlationId, correlatedLogger: logger.withCorrelation(correlationId) });
+            eventContext, payload, config, correlationId, correlatedLogger: logger.withCorrelation(correlationId) }, plan === 'reviewed');
         if (parsedCommand.command !== 'scope' && result.state !== 'failed' && result.state !== 'unknown') await config.redisClient.set(commandReceiptKey({ owner, repo, prNumber }, eventContext.eventType, comment), '1');
         return result;
     }
@@ -1154,12 +1183,19 @@ async function processPrCommand(opts: Omit<SlashCommentOptions, 'parsedCommand'>
     if (!commandName) return null;
     const key = commandReceiptKey({ owner, repo, prNumber }, eventType, comment);
     if (await redisClient.get(key)) return { status: 'ignored', reason: 'duplicate_delivery' };
-    // /scope handles refusal receipts itself; decisions still reconcile against GitHub.
-    const receiptKey = commandName !== 'scope' ? key : undefined;
     if (parsedCommand) {
         const skipped = await skipIfPaused();
         if (skipped) return skipped;
-        return rememberCommandDisposition(redisClient, receiptKey, await processSlashCommandComment({ parsedCommand, comment, commentAuthor, eventType, payload, config, correlationId, correlatedLogger, configuredBotUsernames, gateCheck }));
+    }
+    const plan = await commandPlanState(gateCheck.repoContext, comment);
+    if (plan === 'pending') {
+        await redisClient.set(key, '1');
+        return { status: 'ignored', reason: 'plan_under_review' };
+    }
+    // /scope handles refusal receipts itself; decisions still reconcile against GitHub.
+    const receiptKey = commandName !== 'scope' ? key : undefined;
+    if (parsedCommand) {
+        return rememberCommandDisposition(redisClient, receiptKey, await processSlashCommandComment({ parsedCommand, comment, commentAuthor, eventType, payload, config, correlationId, correlatedLogger, configuredBotUsernames, gateCheck }, plan === 'reviewed'));
     }
 
     // Enabled plugin commands use the same path for both transports as well.

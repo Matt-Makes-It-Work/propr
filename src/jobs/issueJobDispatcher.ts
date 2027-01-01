@@ -5,7 +5,7 @@ import {
     planIssueIntake, verifyReviewedCoder, db, hasReviewedPlanOwner, findIssueSubmission, resolveTaskSubmissionRetry, admittedSubmissionTriggers, logger, selectRetryRun, consumeIssueRetryRequest,
     confirmIssueRetryPublication, redisRetryOutcomeEvidence, queueRetryRunEvidence, enqueueIssueRetryRun, recordIssueRetryRunReceipt, guardIssueQueueMode,
     submissionTriggerEvents, settleDispatchedIssueCommand, generateCorrelationId, parentScopeFromIssueBody,
-    getAuthenticatedOctokit, withRetry, retryConfigs, validateRepositoryInfo, issueQueue, AgentRegistry,
+    getAuthenticatedOctokit, reviewedTriggerAppliedAfter, findUnrecordedPlanPr, withRetry, retryConfigs, validateRepositoryInfo, issueQueue, AgentRegistry,
     getDefaultModel, resolveLlmLabel, findPlanBaseBranchForIssue, resolvePlanBaseBranch, loadSettings, resolveCustomLabel, getAllCustomLabels, NoDefaultModelConfiguredError,
     type IssueRetryRequest, type RetryPublicationOutcome, type RetryRun, type RetryRunChild, type RetryRunReceipt, type SubmissionRetry,
     type RunReceiptFence, type TriggerLabelEvent, type IssueCommandSettlement, type RepoValidationResult, type IssueJobData, type JobResult,
@@ -204,17 +204,24 @@ export async function prepareIntakeDispatch(job: Job<IssueJobData>, isCurrent?: 
         const redis = await queue.client;
         const explicitRetry = Boolean(selectedRetry || ((job.data.durableTriggerEventId || job.data.legacyPollEventId) && request.issue.triggeredById));
         const row = await db('reviewed_plan_dispatches').where(identity).first('checkpoint');
-        const previous: IssueJobData['reviewedPlan'] = row && JSON.parse(row.checkpoint);
+        const stored: IssueJobData['reviewedPlan'] = row && JSON.parse(row.checkpoint);
+        const unrecorded = await findUnrecordedPlanPr(request.issue, stored);
+        const previous = stored && unrecorded ? { ...stored, pr: unrecorded.number } : stored;
         const activeCheckpoint = selectedRetry && checkpoint?.occurrence !== occurrence ? undefined : checkpoint;
         let closed = false;
         if (previous?.pr && explicitRetry && (!activeCheckpoint || activeCheckpoint.superseded?.[previous.pr])
             && previous.occurrence.split(':retry:')[0] !== occurrence.split(':retry:')[0]) {
             const github = await getAuthenticatedOctokit();
-            const { data } = await github.request('GET /repos/{owner}/{repo}/pulls/{pull_number}', {
+            const data = unrecorded ?? (await github.request('GET /repos/{owner}/{repo}/pulls/{pull_number}', {
                 owner: job.data.repoOwner, repo: job.data.repoName, pull_number: previous.pr,
-            });
+            })).data;
             closed = data.state === 'closed';
-        }
+            if (closed) {
+                const after = Math.max(Date.parse(data.closed_at ?? ''), previous.heldAt ?? 0);
+                if ((selectedRetry && !(selectedRetry.requestedAt > after))
+                    || !await reviewedTriggerAppliedAfter(request.issue, request.triggers, github, occurrence, after)) return false;
+            }
+        } else if (unrecorded?.state === 'closed') return false;
         const prior = new Set(closed ? [] : job.data.costBudgetTaskIds);
         if (previous && !closed && !previous.implementationHead && previous.stage !== 'code-review'
             && (previous.occurrence === occurrence || explicitRetry) && (!activeCheckpoint?.pr || activeCheckpoint.pr === previous.pr)) {
@@ -228,6 +235,7 @@ export async function prepareIntakeDispatch(job: Job<IssueJobData>, isCurrent?: 
         } }, async costBudgetTaskIds => {
             await reviewed.planIssueIntake(request.issue, request.triggers, undefined, isCurrent, {
                 taskId, occurrence, explicitRetry, costBudgetTaskIds,
+                retryRequestedAt: selectedRetry?.requestedAt,
                 checkpoint: activeCheckpoint,
                 owns: isCurrent ? undefined : owns,
                 canResumeCoder: async previous => {

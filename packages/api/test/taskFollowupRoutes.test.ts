@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import type { Redis } from 'ioredis';
 import type { IssueCommentEvent } from '@octokit/webhooks-types';
 import {
-  state, redis, acceptedJobs, add, request, updateLabels, invalidate,
+  state, redis, acceptedJobs, add, request, updateLabels, invalidate, reserveAutomaticWork,
   clearState, startLoop, processCommentEvent, deliverWebhook, postFollowup, resolveFollowupThread,
 } from './taskFollowupFixture.js';
 
@@ -89,6 +89,44 @@ for (const pending of [false, true]) {
     assert.equal(invalidate.mock.callCount(), 0);
   });
 }
+
+test('API commands refuse unpublished, held and superseded plans before taking over automatic work', async t => {
+  const { db } = await import('@propr/core');
+  const identity = { repository: 'integry/propr', issue: 12 };
+  t.after(async () => { await db('reviewed_plan_dispatches').where(identity).delete(); });
+  const held = { pr: 7, stage: 'code-review', implementationHead: 'impl', reviewStarted: true, hold: 'Superseded' };
+  for (const [pr, checkpoint] of [
+    [null, { stage: 'draft', commit: 'plan' }],
+    [7, { pr: 7, stage: 'coding' }],
+    [7, held],
+    [8, { pr: 8, stage: 'draft', superseded: { 7: held } }],
+  ] as const) {
+    await db('reviewed_plan_dispatches').insert({ ...identity, branch: 'acceptance', pr, checkpoint: JSON.stringify(checkpoint) })
+      .onConflict(['repository', 'issue']).merge();
+    for (const body of ['/ultrafix', '/review', '/fix', '/merge', '/switch sonnet', '/use sonnet', '/validate F1', '/scope keep logging', '/example-notes']) {
+      const result = await postFollowup({ body, target: 'pull_request' }, 'completed-task');
+      assert.equal(result.json.state, 'refused');
+      assert.match(String(result.json.message), /reviewed plan/);
+      assert.equal(result.json.success, false);
+    }
+  }
+  for (const operation of [reserveAutomaticWork, invalidate, updateLabels, startLoop, add]) assert.equal(operation.mock.callCount(), 0);
+});
+
+test('an API /ultrafix override can lower the instance goal only on ordinary PRs', async t => {
+  const { db } = await import('@propr/core');
+  const identity = { repository: 'integry/propr', issue: 12 };
+  t.after(async () => { await db('reviewed_plan_dispatches').where(identity).delete(); });
+  const start = async () => {
+    const result = await postFollowup({ body: '/ultrafix goal=7', target: 'pull_request' }, 'completed-task');
+    assert.equal(result.json.state, 'queued');
+    return startLoop.mock.calls.at(-1)?.arguments[1].goal;
+  };
+  assert.equal(await start(), 7);
+  await db('reviewed_plan_dispatches').insert({ ...identity, branch: 'acceptance', pr: 7,
+    checkpoint: JSON.stringify({ stage: 'code-review', pr: 7, reviewStarted: true, implementationHead: 'earlier-head' }) });
+  assert.equal(await start(), 9);
+});
 
 test('ordinary prose retains the posted text and requesting user', async () => {
   await postFollowup({ body: 'Please improve the error message', target: 'pull_request' }, 'completed-task');

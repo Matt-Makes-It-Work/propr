@@ -110,6 +110,8 @@ test('reviewed plan opens review once on the promoted implementation head', asyn
     await autoUltrafixOnOpen(params, true);
     assert.equal(start.mock.callCount(), 1);
     assert.equal(enqueue.mock.callCount(), 1);
+    assert.equal(start.mock.calls[0].arguments[1].reviewedImplementationHead, 'code');
+    assert.equal(enqueue.mock.calls[0].arguments[0].reviewedImplementationHead, 'code');
     reviewed = undefined;
 });
 

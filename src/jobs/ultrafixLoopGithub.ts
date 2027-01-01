@@ -79,14 +79,14 @@ export async function removeUltrafixLabel(
     repo: string,
     pullRequestNumber: number,
     correlatedLogger: Logger,
-): Promise<void> {
+): Promise<boolean> {
     try {
         const octokit = await withRetry(
             () => getAuthenticatedOctokit(),
             { ...retryConfigs.githubApi },
             'get_authenticated_octokit_ultrafix_label_remove',
         );
-        await safeRemoveLabel(
+        return await safeRemoveLabel(
             { octokit, owner, repo, issueNumber: pullRequestNumber, logger: correlatedLogger },
             'ultrafix',
         );
@@ -95,6 +95,7 @@ export async function removeUltrafixLabel(
             { error: (err as Error).message, pullRequestNumber },
             'Failed to remove ultrafix label',
         );
+        return false;
     }
 }
 

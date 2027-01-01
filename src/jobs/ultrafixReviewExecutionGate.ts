@@ -55,6 +55,7 @@ export async function evaluateUltrafixReviewExecution(
     try {
         const headSha = await deps.getCurrentPRHead(owner, repo, pr);
         if (headSha) {
+            if (job.data.reviewedImplementationHead && headSha !== job.data.reviewedImplementationHead) return { reason: 'implementation_head_changed' };
             const status = await deps.getCheckRunsStatus(owner, repo, headSha);
             if (status.allPassing) {
                 await deps.clearCiWait?.(params.redisClient, owner, repo, pr)
@@ -85,6 +86,7 @@ export async function evaluateUltrafixReviewExecution(
         savedAt: new Date().toISOString(),
         reason,
         ...(job.data.userId ? { userId: job.data.userId } : {}),
+        ...(job.data.reviewedImplementationHead && { reviewedImplementationHead: job.data.reviewedImplementationHead, deferredJobId: job.id }),
         ultrafixMeta: job.data.ultrafixMeta,
     });
     if (!ci || saved === false || !deps.handleCiDeferral) return { reason };

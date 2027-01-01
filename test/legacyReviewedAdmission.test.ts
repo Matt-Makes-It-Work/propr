@@ -18,7 +18,13 @@ const queue = {
 const actor = { login: 'alice', id: 21 };
 const applied = { event: 'labeled', id: 501, label: { name: 'AI' }, actor };
 let timeline: typeof applied[] = [];
-const github = { request: async () => ({ data: timeline, headers: {} }) };
+let closedPr: { state: 'closed'; closed_at: string | null; user: { login: string }; head: { ref: string; repo: { full_name: string } } };
+let branchPr: object;
+const github = { request: async (route: string) => {
+    if (route === 'GET /app') return { data: { slug: 'app' } };
+    if (route.endsWith('/pulls')) return { data: [branchPr] };
+    return { data: route.endsWith('/pulls/{pull_number}') ? closedPr : timeline, headers: {} };
+} };
 const auth = mock.module('../packages/core/src/auth/githubAuth.js', { namedExports: {
     getAuthenticatedOctokit: async () => github, getGitHubInstallationToken: async () => 'token',
     validateGithubIntakePrerequisites: () => undefined,
@@ -107,3 +113,126 @@ test('reviewed webhook retries missing evidence, then one application covers pla
     assert.equal((await poll('503')).status, 'accepted');
     assert.deepEqual(parents.map(job => job.legacyPollEventId), ['503']);
 });
+
+for (const durable of [false, true]) {
+    test(`${durable ? 'durable' : 'legacy'} poll requires a new label after a missing-peer hold or PR closure`, async () => {
+        const number = durable ? 52 : 51;
+        const triggers = ['AI', 'run'];
+        let labels = [...triggers, 'reviewed-plan', 'base-main'];
+        const event = (id: number, name: string, at?: number) => ({
+            ...applied, id, label: { name }, created_at: at === undefined ? undefined : new Date(at).toISOString(),
+        });
+        const older = event(601, 'AI', Date.now() - 5000);
+        const newer = event(602, 'run', Date.now() - 3000);
+        timeline = [older, newer];
+        const client = {
+            paginate: async () => [],
+            request: async (route: string, params: { name: string }) => {
+                if (route.endsWith('/pulls/{pull_number}') || route.endsWith('/timeline') || route.endsWith('/pulls')) return github.request(route);
+                if (route.endsWith('/git/ref/{ref}')) return { data: { object: { sha: 'base' } } };
+                if (route.startsWith('DELETE')) labels = labels.filter(label => label !== params.name);
+                return { data: { state: 'open', title: issue.title, labels } };
+            },
+        };
+        let selections = 0;
+        let intakes = 0;
+        const id = 'issue-' + number;
+        await redis.set(id + ':lock', 'owned');
+        const dispatch = (application: typeof older) => {
+            const eventId = String(application.id);
+            const source = { ...issue, number, labels, source: 'polling', renewedTrigger: application.label.name,
+                ...(!durable && { legacyPollEventId: eventId }) };
+            const parent = { id, token: 'owned', data: { ...source, correlationId: eventId,
+                ...(durable && { durableDispatchId: id, durableTriggerEventId: eventId }),
+                intakePlanning: { issue: source, triggers, strategy: 'reviewed-plan' } },
+                async updateData(next: typeof this.data) { this.data = next; } };
+            return prepareIntakeDispatch(parent as never, durable ? async () => true : undefined, {
+                getAllCustomLabels: async () => [], verifyReviewedCoder: assert.fail,
+                queue: { client: Promise.resolve(redis), toKey: (key: string) => key } as never,
+                planIssueIntake: (detected, names, _deps, current, context) => {
+                    intakes++;
+                    return core.planIssueIntake(detected, names, {
+                        getAuthenticatedOctokit: async () => client, detectVerifiedBotUsername: async () => 'app[bot]',
+                        reviewedModels: async () => { selections++; return { planner: 'planner', peers: ['only-one'] }; },
+                    } as never, current, context);
+                },
+            }, async () => ({ request: null }));
+        };
+        await dispatch(newer);
+        assert.deepEqual(labels, ['AI', 'reviewed-plan', 'base-main']);
+        const checkpoint = async () => JSON.parse((await core.db('reviewed_plan_dispatches').where({ issue: number }).first()).checkpoint);
+        const held = await checkpoint();
+        assert.match(held.hold, /two eligible/);
+        assert.ok(held.heldAt);
+        await dispatch(older);
+        assert.deepEqual(await checkpoint(), held);
+        assert.equal(selections, 1);
+        const reapplied = event(603, 'AI', held.heldAt + 2000);
+        timeline.push(reapplied);
+        await dispatch(reapplied);
+        assert.equal((await checkpoint()).occurrence, '603');
+        assert.equal(selections, 2);
+
+        const closeTime = held.heldAt + 5000;
+        closedPr = { state: 'closed', closed_at: new Date(closeTime).toISOString(), user: { login: 'app[bot]' },
+            head: { ref: held.branch, repo: { full_name: 'org/repo' } } };
+        const closed = { ...held, pr: 11, stage: 'peer-review' };
+        delete closed.hold;
+        delete closed.heldAt;
+        const setClosed = (state: typeof closed) => core.db('reviewed_plan_dispatches').where({ issue: number })
+            .update({ pr: 11, checkpoint: JSON.stringify(state) });
+        await setClosed(closed);
+        labels = ['AI', 'reviewed-plan', 'base-main'];
+        timeline = [older, newer];
+        const before = intakes;
+        await dispatch(older);
+        for (const stale of [event(604, 'AI'), event(605, 'AI', closeTime)]) {
+            timeline.push(stale);
+            await dispatch(stale);
+        }
+        const fresh = event(606, 'AI', closeTime + 1000);
+        timeline.push(fresh);
+        closedPr.closed_at = null;
+        await dispatch(fresh);
+        assert.equal(intakes, before);
+        assert.deepEqual(await checkpoint(), closed);
+        closedPr.closed_at = new Date(closeTime).toISOString();
+        await setClosed({ ...held, pr: 11 });
+        await dispatch(fresh);
+        const replacement = await checkpoint();
+        assert.equal(replacement.occurrence, '606');
+        assert.equal(replacement.superseded[11].occurrence, newer.id.toString());
+        assert.notDeepEqual(replacement.costBudgetTaskIds, held.costBudgetTaskIds);
+        assert.equal(selections, 3);
+
+        // The draft POST succeeded, but neither the queue nor the index received its number.
+        const unbound = { ...closed, stage: 'draft', pr: undefined, commit: 'published' };
+        const loseResponse = () => core.db('reviewed_plan_dispatches').where({ issue: number })
+            .update({ branch: unbound.branch, pr: null, checkpoint: JSON.stringify(unbound) });
+        const draft = { ...closedPr, number: 11, draft: true, base: { ref: held.base },
+            head: { ...closedPr.head, sha: unbound.commit } };
+        await loseResponse();
+        labels = ['AI', 'reviewed-plan', 'base-main'];
+        branchPr = { ...draft, state: 'open', closed_at: null };
+        await dispatch(fresh);
+        const recovered = await checkpoint();
+        assert.equal(recovered.pr, draft.number);
+        assert.equal(recovered.branch, held.branch);
+        assert.deepEqual(recovered.costBudgetTaskIds, [...held.costBudgetTaskIds, ...replacement.costBudgetTaskIds]);
+
+        await loseResponse();
+        labels = ['AI', 'reviewed-plan', 'base-main'];
+        timeline = [older, newer];
+        branchPr = { ...draft, head: { ...draft.head, sha: 'foreign' } };
+        await assert.rejects(dispatch(older), /Plan PR changed/);
+        branchPr = draft;
+        await dispatch(older);
+        assert.equal((await checkpoint()).occurrence, unbound.occurrence);
+        timeline.push(fresh);
+        await dispatch(fresh);
+        const restarted = await checkpoint();
+        assert.equal(restarted.superseded[11].commit, unbound.commit);
+        assert.notEqual(restarted.branch, unbound.branch);
+        assert.deepEqual(restarted.costBudgetTaskIds, replacement.costBudgetTaskIds);
+    });
+}
