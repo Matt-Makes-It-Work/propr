@@ -1,6 +1,6 @@
 import {
     detectVerifiedBotUsername, getAuthenticatedOctokit, issueQueue, isAutoUltrafixOnOpenEnabledForRepository, loadPrReviewModel,
-    db, logger, promoteReviewedImplementation, verifyReviewedCoder, reviewedPlanForPr,
+    db, logger, promoteReviewedImplementation, verifyReviewedCoder, reviewedPlanForPr, verifyReviewedSource,
     readTriggerApplicationEvidence, recoverCiFailureFollowups, type CommentJobData,
 } from '@propr/core';
 import { completeIssueLabels } from './issueJobCompletionLabels.js';
@@ -33,10 +33,6 @@ export async function finishReviewedImplementation(job: CommentJobData, head: st
         || plan.branch !== job.branchName || plan.occurrence !== occurrence || plan.revision !== revision
         || plan.commit !== commit || plan.blob !== blob) throw new Error('Reviewed implementation receipt changed');
 
-    // Reconcile failures that arrived during promotion, including a restart
-    // immediately after recording review startup. CI shares webhook deduplication.
-    await assertCurrent();
-    await recoverCiFailureFollowups(job.repoOwner, job.repoName, job.pullRequestNumber, head);
     const trigger = issue.renewedTrigger ?? triggers.find(label => issue.labels.includes(label));
     if (!trigger) throw new Error('Missing reviewed issue trigger');
     const done = trigger + '-done';
@@ -57,8 +53,7 @@ export async function finishReviewedImplementation(job: CommentJobData, head: st
             if (!evidence.activeApplicationId && !evidence.staleSinceApplied) throw new Error('Cannot verify the reviewed issue trigger');
             if (evidence.staleSinceApplied || evidence.activeApplicationId !== issue.legacyPollEventId) return false;
         }
-        // Adding -done withdraws admission, so verify the PR independently until the trigger is released.
-        await assertImplementationPr(job, head, base);
+        await verifyCompletion(job, head, base);
         await assertCurrent();
         return true;
     };
@@ -70,14 +65,15 @@ export async function finishReviewedImplementation(job: CommentJobData, head: st
     });
     if (completion.superseded) {
         // Withdrawal is not proof that a previous attempt released the trigger.
-        await assertImplementationPr(job, head, base);
+        await verifyCompletion(job, head, base);
         const current = await labels();
         if (!current.includes(done) || triggers.some(name => current.includes(name + '-cancelled')))
             throw new ReviewedCompletionStopped('reviewed_implementation_withdrawn');
-        await assertCurrent();
-        return;
-    }
-    if (!completion.published || !completion.released) throw new Error('Reviewed issue completion is still pending');
+    } else if (!completion.published || !completion.released) throw new Error('Reviewed issue completion is still pending');
+
+    // CI recovery may post a comment. Both paths above must verify the live source first.
+    await assertCurrent();
+    await recoverCiFailureFollowups(job.repoOwner, job.repoName, job.pullRequestNumber, head);
 }
 
 export class ReviewedCompletionStopped extends Error {
@@ -86,7 +82,7 @@ export class ReviewedCompletionStopped extends Error {
     }
 }
 
-async function assertImplementationPr(job: CommentJobData, head: string, base: string) {
+async function verifyCompletion(job: CommentJobData, head: string, base: string) {
     const { repoOwner: owner, repoName: repo, pullRequestNumber } = job;
     const repository = (owner + '/' + repo).toLowerCase();
     const github = await getAuthenticatedOctokit();
@@ -100,6 +96,7 @@ async function assertImplementationPr(job: CommentJobData, head: string, base: s
         || pr.head.sha !== head || pr.head.ref !== job.branchName || pr.head.repo?.full_name.toLowerCase() !== repository
         || pr.base.ref !== base || pr.base.repo.full_name.toLowerCase() !== repository)
         throw new Error('Reviewed implementation PR changed');
+    await verifyReviewedSource(job.reviewedCoder!, github, bot);
 }
 
 async function startImplementationReview(job: CommentJobData, head: string, assertCurrent: () => Promise<void>) {
@@ -135,7 +132,7 @@ async function startImplementationReview(job: CommentJobData, head: string, asse
     }
     // The review worker resolves a configured panel or the default agent when no model is pinned.
     const llm = await loadPrReviewModel() || null;
-    await assertImplementationPr(job, head, state.base);
+    await verifyCompletion(job, head, state.base);
     await assertCurrent();
     await issueQueue.add('processPullRequestComment', {
         repoOwner: owner, repoName: repo, pullRequestNumber, correlationId: jobId, branchName: job.branchName,

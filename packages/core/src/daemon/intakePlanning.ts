@@ -1,3 +1,4 @@
+import { UnrecoverableError } from 'bullmq';
 import { assertReviewedDiff, planFormat, reviewedContext, validPlan } from './reviewedPlanContext.js';
 import { buildAcceptanceCriteriaPromptSection } from '../claude/prompts/promptGenerator.js';
 import { settleReviewedPlanUsage } from '../budget/runCostCapStore.js';
@@ -315,7 +316,6 @@ async function reviewedSource(issue: DetectedIssue, github: Awaited<ReturnType<t
     }
     if (data.state !== 'open' || data.title !== issue.title || (issue.issueBodySnapshot && issue.issueBodySnapshot.body !== (data.body ?? null))) {
         // Retrying the same job would replay the frozen snapshot. Only a fresh application can authorize the edit.
-        const { UnrecoverableError } = await import('bullmq');
         throw new UnrecoverableError('Issue requirements changed or issue closed. Apply a new trigger to the open issue after confirming the changes.');
     }
     const requirements = [data.title, data.body, ...discussion.map(c => c.body)].filter(Boolean).join('\n\n');
@@ -373,6 +373,12 @@ export async function reviewedPlanForPr(
     return archived && JSON.parse(archived.checkpoint).superseded[pr];
 }
 
+export async function verifyReviewedSource(binding: NonNullable<CommentJobData['reviewedCoder']>,
+    github: Awaited<ReturnType<typeof services.getAuthenticatedOctokit>>, bot: string, permissions: typeof services.commentPermissions = services.commentPermissions) {
+    if ((await reviewedSource(binding.issue, github, bot.toLowerCase(), permissions)).revision !== binding.revision)
+        throw new UnrecoverableError('Reviewed-plan dispatch is no longer current');
+}
+
 export async function verifyReviewedCoder(job: CommentJobData, head?: string, deps = services) {
     const binding = job.reviewedCoder!;
     const { issue, triggers } = binding;
@@ -384,21 +390,21 @@ export async function verifyReviewedCoder(job: CommentJobData, head?: string, de
         || repository !== (issue.repoOwner + '/' + issue.repoName).toLowerCase()
         || state.occurrence !== binding.occurrence || state.revision !== binding.revision
         || state.commit !== binding.commit || state.blob !== binding.blob || state.branch !== job.branchName)
-        throw new Error('Reviewed coder dispatch changed');
+        throw new UnrecoverableError('Reviewed coder dispatch changed');
     const github = await deps.getAuthenticatedOctokit();
     const bot = (await deps.detectVerifiedBotUsername()).toLowerCase();
     const params = { owner: job.repoOwner, repo: job.repoName };
     const path = '.issues/plans/' + state.issue + '/plan.md';
     const { data: file } = await github.request('GET /repos/{owner}/{repo}/contents/{path}', { ...params, path, ref: head ?? binding.commit });
-    if (!('content' in file) || file.sha !== binding.blob || file.encoding !== 'base64') throw new Error('Reviewed plan file changed');
+    if (!('content' in file) || file.sha !== binding.blob || file.encoding !== 'base64') throw new UnrecoverableError('Reviewed plan file changed');
     const plan = Buffer.from(file.content, 'base64').toString('utf8');
-    if (planBlobId(plan) !== binding.blob || plan !== state.plan) throw new Error('Reviewed plan file changed');
-    if ((await reviewedSource(issue, github, bot, deps.commentPermissions)).revision !== binding.revision || await hasReviewedPlanOwner(issue)
-        || !await intakeLiveness(issue, triggers, github)()) throw new Error('Reviewed-plan dispatch is no longer current');
+    if (planBlobId(plan) !== binding.blob || plan !== state.plan) throw new UnrecoverableError('Reviewed plan file changed');
+    await verifyReviewedSource(binding, github, bot, deps.commentPermissions);
+    if (await hasReviewedPlanOwner(issue) || !await intakeLiveness(issue, triggers, github)()) throw new UnrecoverableError('Reviewed-plan dispatch is no longer current');
     const { data: pr } = await github.request('GET /repos/{owner}/{repo}/pulls/{pull_number}', { ...params, pull_number: job.pullRequestNumber });
     if (pr.user?.login.toLowerCase() !== bot || (!pr.draft && !published) || pr.state !== 'open' || pr.head.ref !== state.branch || pr.head.sha !== (head ?? binding.commit)
         || pr.head.repo?.full_name.toLowerCase() !== repository || pr.base.ref !== state.base)
-        throw new Error('Plan PR changed');
+        throw new UnrecoverableError('Plan PR changed');
     const prompt = state.requirements + '\n\nImplement the reviewed plan in the codebase including its tests. Change only paths on the Files line. Report any required scope expansion as a blocker. Read but never edit ' + path + ':\n\n'
         + plan + buildAcceptanceCriteriaPromptSection(state.issueBody);
     return { state, pr, prompt };
@@ -406,7 +412,7 @@ export async function verifyReviewedCoder(job: CommentJobData, head?: string, de
 
 export async function promoteReviewedImplementation(job: CommentJobData, head: string, deps = services,
     assertCurrent: () => Promise<void> = async () => {}, verifyLocal?: (state: ReviewedPlanDispatch, head: string) => Promise<void>) {
-    if (head === job.reviewedCoder!.commit) throw new Error('Missing implementation commit');
+    if (head === job.reviewedCoder!.commit) throw new UnrecoverableError('Missing implementation commit');
     let { state } = await verifyReviewedCoder(job, head, deps);
     const github = await deps.getAuthenticatedOctokit();
     const key = { repository: state.repository, issue: state.issue };
@@ -414,7 +420,7 @@ export async function promoteReviewedImplementation(job: CommentJobData, head: s
         const comparison = await github.request('GET /repos/{owner}/{repo}/compare/{basehead}', {
             owner: job.repoOwner, repo: job.repoName, basehead: state.commit + '...' + head,
         });
-        if (comparison.data.status !== 'ahead') throw new Error('Missing implementation changes');
+        if (comparison.data.status !== 'ahead') throw new UnrecoverableError('Missing implementation changes');
         // GitHub compare caps the file list at 300. Never approve a potentially partial diff.
         if (!comparison.data.files || comparison.data.files.length >= 300) {
             if (!verifyLocal) throw new Error('Cannot verify complete implementation diff from GitHub compare');
@@ -430,7 +436,7 @@ export async function promoteReviewedImplementation(job: CommentJobData, head: s
             throw new Error('Reviewed implementation changed before promotion');
         state = next;
     }
-    if (state.implementationHead !== head) throw new Error('Reviewed implementation head changed');
+    if (state.implementationHead !== head) throw new UnrecoverableError('Reviewed implementation head changed');
     const { pr } = await verifyReviewedCoder(job, head, deps);
     await assertCurrent();
     if (pr.draft) await github.graphql('mutation($id:ID!){markPullRequestReadyForReview(input:{pullRequestId:$id}){pullRequest{id}}}', { id: pr.node_id });
@@ -474,7 +480,7 @@ export async function findUnrecordedPlanPr(issue: Pick<DetectedIssue, 'repoOwner
     if (data.length !== 1 || !pr.number || pr.user?.login.toLowerCase() !== (bot ?? await detectVerifiedBotUsername()).toLowerCase()
         || pr.head.repo?.full_name.toLowerCase() !== (owner + '/' + repo).toLowerCase() || pr.head.ref !== state.branch
         || pr.base.ref !== state.base || pr.base.repo.full_name.toLowerCase() !== (owner + '/' + repo).toLowerCase()
-        || !pr.head.sha || (pr.state === 'closed' ? pr.head.sha !== state.commit : pr.state !== 'open'))
+        || !pr.head.sha || (pr.state !== 'closed' && pr.state !== 'open'))
         throw new Error('Plan PR changed');
     return pr;
 }

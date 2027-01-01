@@ -279,8 +279,7 @@ for (const durable of [false, true]) {
         labels = ['AI', 'reviewed-plan', 'base-main'];
         timeline = [older, newer];
         branchPr = { ...draft, head: { ...draft.head, sha: 'foreign' } };
-        await assert.rejects(dispatch(older), /Plan PR changed/);
-        branchPr = draft;
+        // A closed bot PR with a moved head still needs a newer post-closure trigger.
         await dispatch(older);
         assert.equal((await checkpoint()).occurrence, unbound.occurrence);
         timeline.push(fresh);

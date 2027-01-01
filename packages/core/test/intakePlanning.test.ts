@@ -67,7 +67,7 @@ test('repository intake persists the reviewed specification, replays approvals a
             createNotificationEvent: inbox.createNotificationEvent.bind(inbox),
         } as unknown as NonNullable<Parameters<typeof planIssueIntake>[2]>;
         issue.title = 'Edited title';
-        for (const scenario of ['no-planner', 'workflow-absent', 'workflow-incomplete', 'workflow-cap', 'missing-log', 'missing-logs-hold', 'peer-cap', 'peer-timeout', 'draft-timeout', 'synthesis-timeout', 'body-answer', 'body-scope', 'new-scope', 'cancel-pr', 'lost-creation', 'lost-drift', 'bad-plan', 'bad-synthesis', 'bad-outline', 'bad-tests', 'ready', 'missing-peer', 'removed', 'blocked', 'needs_input', 'drift', 'cancel', 'interrupted', 'publish-crash', 'publish-crash-revision', 'invalid-review', 'lost-result', 'peer-write-error', 'both-write-error', 'publish-drift']) {
+        for (const scenario of ['no-planner', 'workflow-absent', 'workflow-incomplete', 'workflow-cap', 'missing-log', 'missing-logs-hold', 'peer-cap', 'peer-timeout', 'draft-timeout', 'synthesis-timeout', 'body-answer', 'body-scope', 'new-scope', 'cancel-pr', 'lost-creation', 'lost-drift', 'bad-plan', 'bad-synthesis', 'bad-outline', 'bad-tests', 'ready', 'missing-peer', 'removed', 'blocked', 'needs_input', 'stale-enqueue', 'drift', 'cancel', 'interrupted', 'publish-crash', 'publish-crash-revision', 'invalid-review', 'lost-result', 'peer-write-error', 'both-write-error', 'publish-drift']) {
             issue.title = 'Edited title';
             if (scenario === 'body-answer') answerBody = '## Acceptance criteria\n- No dependencies.';
             await db('reviewed_plan_dispatches').del();
@@ -153,7 +153,7 @@ test('repository intake persists the reviewed specification, replays approvals a
                         plan: plan.replace(/# Tests[\s\S]*/, '# Tests\n  \t\n'),
                     });
                     if (scenario === 'publish-drift') head = 'foreign';
-                    if (['new-scope', 'body-answer', 'body-scope'].includes(scenario) && !answered) return JSON.stringify({ status: 'needs_input', reason: 'Which form?', dispositions: ['a','b'], plan });
+                    if (['new-scope', 'body-answer', 'body-scope', 'stale-enqueue'].includes(scenario) && !answered) return JSON.stringify({ status: 'needs_input', reason: 'Which form?', dispositions: ['a','b'], plan });
                     if (scenario === 'body-answer' && answered && answerBody?.includes('policy check'))
                         return JSON.stringify({ scope: 'clarification', status: 'needs_input', reason: 'Which field?', dispositions: ['a','b'], plan });
                     if (scenario === 'body-answer' && answerBody) lastSynthesis = prompt;
@@ -681,16 +681,20 @@ test('repository intake persists the reviewed specification, replays approvals a
                     assert.equal(state!.stage, 'coding');
                     assert.equal(opened, 1);
                     const current = state!;
-                    const { verifyReviewedCoder } = await import('../src/daemon/intakePlanning.js');
-                    const verified = await verifyReviewedCoder({ repoOwner: 'org', repoName: 'repo', pullRequestNumber: 12, branchName: current.branch,
+                    const { verifyReviewedCoder, verifyReviewedSource } = await import('../src/daemon/intakePlanning.js');
+                    const coder = { repoOwner: 'org', repoName: 'repo', pullRequestNumber: 12, branchName: current.branch,
                         reviewedCoder: { issue, triggers: ['AI'], occurrence: current.occurrence, revision: current.revision, commit: current.commit!, blob: current.blob! },
-                    } as Parameters<typeof verifyReviewedCoder>[0], undefined, reviewedDeps);
+                    } as Parameters<typeof verifyReviewedCoder>[0];
+                    const verified = await verifyReviewedCoder(coder, undefined, reviewedDeps);
                     assert.match(verified.prompt, /AC1: No dependencies/);
                     assert.match(verified.prompt, /Include a policy check/);
                     assert.ok(verified.prompt.includes(answerBody));
                     assert.match(input.requirements, /Include a policy check/);
                     const { reviewedCompletionGap } = await import('../../../src/jobs/reviewedCoderChecks.js');
                     assert.match(reviewedCompletionGap({ success: true } as never, verified.state.issueBody, 0, 'Tests: passed — npm test')!, /AC1/);
+                    answerBody = 'New requirement while recovery is pending';
+                    await assert.rejects(verifyReviewedSource(coder.reviewedCoder!, await reviewedDeps.getAuthenticatedOctokit(),
+                        'app[bot]', reviewedDeps.commentPermissions), { name: 'UnrecoverableError' });
                     answerBody = undefined;
                 } else {
                     assert.match(state!.hold!, /Scope changed/);
@@ -719,7 +723,7 @@ test('repository intake persists the reviewed specification, replays approvals a
                 assert.equal(state!.stage, 'coding');
                 assert.equal(opened, 1);
             }
-            if (scenario === 'needs_input') {
+            if (scenario === 'needs_input' || scenario === 'stale-enqueue') {
                 const previous = state!;
                 assert.ok(previous.heldAt);
                 closed = true;
@@ -756,6 +760,25 @@ test('repository intake persists the reviewed specification, replays approvals a
                 assert.equal(await dispatchRetry(16, answeredAt - 1000), false);
                 assert.equal(state, previous);
                 assert.equal(spent.length, 4);
+                if (scenario === 'stale-enqueue') {
+                    const { reserveIssueRetryRequest, findIssueRetryRequests } = await import('../src/services/issueRetryRequest.js');
+                    const requestedAt = answeredAt + 1000;
+                    const reservation = await reserveIssueRetryRequest(db, issue, { requesterId: '99', requestedAt, afterEventId: '1' },
+                        { events: [], now: requestedAt });
+                    assert.ok('reserved' in reservation);
+                    const { verifyReviewedCoder } = await import('../src/daemon/intakePlanning.js');
+                    Object.assign(deps, { verifyReviewedCoder: async (coder: Parameters<typeof verifyReviewedCoder>[0]) => {
+                        assert.equal(state!.stage, 'coding');
+                        coder.reviewedCoder!.issue.issueBodySnapshot = { body: 'stale at enqueue' };
+                        return verifyReviewedCoder(coder, undefined, reviewedDeps);
+                    } });
+                    await assert.rejects(dispatchRetry(reservation.reserved.id, requestedAt), { name: 'UnrecoverableError' });
+                    assert.equal(receipt, undefined);
+                    assert.deepEqual(await findIssueRetryRequests(db, issue), []);
+                    labels = ['AI'];
+                    comments.splice(2);
+                    continue;
+                }
                 assert.equal(await dispatchRetry(17, answeredAt + 1000), 'coder-queued');
                 assert.notEqual(receipt!.data.reviewedCoder!.occurrence, scenario);
                 assert.equal(receipt!.data.reviewedCoder!.issue.legacyPollEventId, scenario);

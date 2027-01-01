@@ -1,3 +1,4 @@
+import { UnrecoverableError } from 'bullmq';
 import {
     advanceFollowupHandoff, finalizeFollowupHandoff, parseClaimedComments, parseHandoffJobData, parseSourceTaskIds, retryOwnsClaims,
     HANDOFF_AWAITING_OPERATOR, SETTLEMENT_RETRY_SCHEDULING, SETTLEMENT_RETURNED_TO_QUEUE,
@@ -632,15 +633,21 @@ export async function resumeFollowupHandoff(params: ResumeFollowupHandoffParams)
         if ('done' in collected) return collected.done;
         record = collected.record;
     }
-    if (record.phase === 'committed') {
-        const step = await pushCommittedWork(params, record);
-        if ('done' in step) return step.done;
-        record = step.record;
-    }
-    if (record.phase === 'pushed') {
-        const step = await publishPushedCompletion(params, record);
-        if ('done' in step) return step.done;
-        record = step.record;
+    try {
+        if (record.phase === 'committed') {
+            const step = await pushCommittedWork(params, record);
+            if ('done' in step) return step.done;
+            record = step.record;
+        }
+        if (record.phase === 'pushed') {
+            const step = await publishPushedCompletion(params, record);
+            if ('done' in step) return step.done;
+            record = step.record;
+        }
+    } catch (error) {
+        if (error instanceof UnrecoverableError && parseHandoffJobData(record).reviewedCoder)
+            return holdForOperator(params, record, 'reviewed_implementation_invalid');
+        throw error;
     }
     if (record.phase === 'comment_published' || record.phase === 'cleanup_pending') return finishPublishedComment(params, record);
     return { outcome: 'superseded' };

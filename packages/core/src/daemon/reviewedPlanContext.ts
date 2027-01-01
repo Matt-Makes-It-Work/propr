@@ -1,3 +1,4 @@
+import { UnrecoverableError } from 'bullmq';
 import type { ReviewedPlanDispatch } from '../queue/taskQueue.types.js';
 
 export const planFormat = 'Use Markdown headings Scope, Approach, Risks and Tests. Under Scope list intended repository-relative implementation paths (including tests, new files and both sides of renames) on one line: "Files: src/example.ts, test/example.test.ts". All changed files must be listed. Do not list the plan itself. Report missing context, do not invent file contents.';
@@ -30,7 +31,7 @@ export function validPlan(plan: string) {
 export function assertReviewedDiff(state: Pick<ReviewedPlanDispatch, 'plan'>, paths: string[]) {
     const intended = new Set(targets(state.plan ?? ''));
     if (!paths.length || paths.some(path => path.startsWith('.issues/plans/') || !intended.has(path))) {
-        throw new Error('Missing implementation changes in the reviewed scope or unexpected plan edits');
+        throw new UnrecoverableError('Missing implementation changes in the reviewed scope or unexpected plan edits');
     }
 }
 

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { UnrecoverableError } from 'bullmq';
 import { after, beforeEach, mock, test } from 'node:test';
 import knex from 'knex';
 import { execFileSync } from 'node:child_process';
@@ -44,6 +45,7 @@ const implementationPr = {
 };
 const readImplementationPr = mock.fn(() => implementationPr);
 const promote = mock.fn(async () => {});
+const checkAdmission = mock.fn(async () => {});
 const reviews = new Map<string, { name: string; data: Record<string, unknown> }>();
 await database.schema.createTable('reviewed_plan_dispatches', table => {
     table.text('repository');
@@ -53,6 +55,7 @@ await database.schema.createTable('reviewed_plan_dispatches', table => {
 const labels = new Set(['AI']);
 let issueState = 'open';
 const writes: string[] = [];
+const verifySource = mock.fn(async () => {});
 let application = '100';
 let failLabel: string | undefined;
 const enqueueReview = mock.fn(async (name: string, data: Record<string, unknown>, options: { jobId: string }) =>
@@ -74,10 +77,12 @@ await mock.module('@propr/core', {
         detectVerifiedBotUsername: async () => 'propr',
         promoteReviewedImplementation: promote,
         verifyReviewedCoder: async () => {
+            await checkAdmission();
             if (labels.has('AI-done')) throw new Error('no longer current');
             return { pr: implementationPr, state: await loadPlan() };
         },
         reviewedPlanForPr: loadPlan,
+        verifyReviewedSource: verifySource,
         recoverCiFailureFollowups: recoveredCi,
         reviewedIssueAwaitingImplementation: async () => false,
         readTriggerApplicationEvidence: async () => ({ activeApplicationId: application, staleSinceApplied: false }),
@@ -626,14 +631,27 @@ test('panel-only review survives a lost enqueue response without a second startu
     assert.equal(enqueueReview.mock.callCount(), 1);
 });
 
+for (const phase of ['committed', 'pushed']) {
+    test('interrupted ' + phase + ' verification stops on a terminal rejection', async () => {
+        const { h } = await pushedReviewedImplementation();
+        await database(PR_FOLLOWUP_HANDOFFS_TABLE).where(KEY).update({ phase });
+        const verify = phase === 'committed' ? checkAdmission : promote;
+        const recover = () => recoverInterruptedFollowupHandoffs(h.deps as never);
+        verify.mock.mockImplementationOnce(async () => { throw new Error('GitHub unavailable'); });
+        assert.equal((await recover()).errors, 1);
+        verify.mock.mockImplementationOnce(async () => { throw new UnrecoverableError('Plan PR changed'); });
+        assert.equal((await recover()).awaitingOperator, 1);
+        assert.equal((await recover()).inspected, 0);
+        assert.deepEqual(writes, []);
+        assert.deepEqual(h.octokit.mutations, []);
+        assert.equal(enqueueReview.mock.callCount(), 0);
+    });
+}
+
 test('reviewed completion retries failed label writes from the pushed handoff without requeuing review', async () => {
     const { h } = await pushedReviewedImplementation();
     labels.add('AI-processing');
     const beforeStartup = Date.now();
-    recoveredCi.mock.mockImplementationOnce(async () => { throw new Error('CI lookup interrupted'); });
-    assert.equal((await recoverInterruptedFollowupHandoffs(h.deps as never)).errors, 1);
-    assert.equal((await loadPlan()).reviewStarted, true);
-    assert.deepEqual(writes, []);
     let startedAt: number | undefined;
     for (const [failed, successful] of [
         ['AI-done', []],
@@ -656,6 +674,10 @@ test('reviewed completion retries failed label writes from the pushed handoff wi
         assert.ok(labels.has('AI'));
     }
     failLabel = undefined;
+    recoveredCi.mock.mockImplementationOnce(async () => { throw new Error('CI lookup interrupted'); });
+    assert.equal((await recoverInterruptedFollowupHandoffs(h.deps as never)).errors, 1);
+    assert.deepEqual([...labels], ['AI-done']);
+    assert.deepEqual(h.octokit.mutations, []);
     assert.equal((await recoverInterruptedFollowupHandoffs(h.deps as never)).published, 1);
     assert.equal(enqueueReview.mock.callCount(), 1);
     assert.ok(recoveredCi.mock.callCount() >= 2);
@@ -667,10 +689,11 @@ test('reviewed completion retries failed label writes from the pushed handoff wi
 
 test('reviewed completion checks the live PR before each outstanding label write on replay', async () => {
     const { h } = await pushedReviewedImplementation();
-    recoveredCi.mock.mockImplementationOnce(async () => { throw new Error('interrupted after startup'); });
+    failLabel = 'AI-done';
     const recover = () => recoverInterruptedFollowupHandoffs(h.deps as never);
     assert.equal((await recover()).errors, 1);
     assert.equal((await loadPlan()).reviewStarted, true);
+    failLabel = undefined;
     const { head, base } = implementationPr;
     for (const change of [
         { draft: true }, { number: 8 }, { user: { login: 'someone-else' } },
@@ -699,13 +722,14 @@ test('reviewed completion checks the live PR before each outstanding label write
     assert.equal(enqueueReview.mock.callCount(), 1);
 });
 
-for (const pending of ['done label', 'trigger release', 'success comment', 'linked issue closure', 'withdrawal', 'cancellation', 'head drift']) {
+for (const pending of ['done label', 'trigger release', 'success comment', 'linked issue closure', 'withdrawal', 'cancellation', 'head drift', 'source edit', 'source edit after done', 'source edit after release']) {
     test(`reviewed completion holds interrupted work on ${pending}`, async () => {
         const { h } = await pushedReviewedImplementation();
         const recover = () => recoverInterruptedFollowupHandoffs(h.deps as never);
-        recoveredCi.mock.mockImplementationOnce(async () => { throw new Error('interrupted after startup'); });
+        failLabel = 'AI-done';
         assert.equal((await recover()).errors, 1);
         assert.equal((await loadPlan()).reviewStarted, true);
+        failLabel = undefined;
         if (pending === 'success comment') {
             labels.add('AI-done');
             labels.delete('AI');
@@ -716,15 +740,21 @@ for (const pending of ['done label', 'trigger release', 'success comment', 'link
         if (pending === 'cancellation') labels.add('AI-cancelled');
         const offset = pending === 'trigger release' ? 1 : 0;
         const drift = pending === 'head drift';
-        if (drift) implementationPr.head.sha = 'a'.repeat(40);
+        if (pending.startsWith('source edit')) {
+            if (pending.includes('after')) labels.add('AI-done');
+            if (pending.endsWith('release')) labels.delete('AI');
+            verifySource.mock.mockImplementationOnce(async () => { throw new UnrecoverableError('source changed'); });
+        } else if (drift) implementationPr.head.sha = 'a'.repeat(40);
         else if (!withdrawn) readImplementationPr.mock.mockImplementationOnce(() => ({ ...implementationPr, state: 'closed',
             merged: pending === 'linked issue closure' }), readImplementationPr.mock.callCount() + offset);
         const result = await recover();
         assert.equal(result.awaitingOperator, 1);
         assert.equal(result.errors, 0);
+        if (pending.startsWith('source edit')) assert.equal(recoveredCi.mock.callCount(), 0, 'stale recovery must not start CI follow-ups');
         const held = await loadFollowupHandoff({ database }, KEY);
         assert.equal(held?.status, HANDOFF_AWAITING_OPERATOR);
-        assert.equal(held?.status_reason, drift ? 'head_advanced_externally' : withdrawn ? 'reviewed_implementation_withdrawn' : 'reviewed_implementation_pr_closed');
+        assert.equal(held?.status_reason, pending.startsWith('source edit') ? 'reviewed_implementation_invalid'
+            : drift ? 'head_advanced_externally' : withdrawn ? 'reviewed_implementation_withdrawn' : 'reviewed_implementation_pr_closed');
         assert.equal((await recover()).inspected, 0);
         assert.deepEqual(writes, pending === 'trigger release' ? ['AI-done'] : []);
         assert.deepEqual(h.octokit.mutations, []);
