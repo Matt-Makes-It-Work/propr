@@ -23,7 +23,7 @@ test('repository intake persists the reviewed specification, replays approvals a
         const config = { id: 'entry', name: 'Org/Repo', enabled: true, baseBranch: 'stable' };
         await saveMonitoredRepos([config]);
         const issue: DetectedIssue = { id: 42, number: 1, title: 'Feature', url: '', repoOwner: 'org', repoName: 'repo',
-            createdAt: '', updatedAt: '', labels: ['AI'], triggeredById: '99' };
+            createdAt: '', updatedAt: '', labels: ['AI'], triggeredById: '99', source: 'webhook', triggerReapplied: true };
         assert.equal(await planIssueIntake(issue, ['AI']), issue);
         await saveMonitoredRepos([{ ...config, autoPlanOnIntake: true, needsInputLabel: 'clarify' }]);
         const skipped = { ...issue, labels: ['AI', 'skip-plan'] };
@@ -287,6 +287,20 @@ test('repository intake persists the reviewed specification, replays approvals a
                 });
             };
             if (scenario === 'no-planner') {
+                const poll = (source: 'polling' | 'webhook-recovery') => planIssueIntake({
+                    ...issue, source, triggerReapplied: false, issueBodySnapshot: { body: '## Constraints\nNo dependencies. Include a policy check.' },
+                }, ['AI'], reviewedDeps, async () => true, {
+                    occurrence: '701', save: async () => { throw new Error('Authorized snapshot'); },
+                });
+                editedAt = '2026-02-02T10:02:00Z';
+                await poll('polling');
+                editedAt = '2026-02-02T10:00:00Z';
+                renamedAt = replacementAt;
+                await poll('webhook-recovery');
+                assert.deepEqual(spent, []);
+                renamedAt = '2025-01-01T00:00:00Z';
+                await assert.rejects(poll('polling'), /Authorized snapshot/);
+                editedAt = null;
                 const { reviewedModels } = await import('../src/daemon/intakePlanning.js');
                 const { AgentRegistry } = await import('../src/agents/AgentRegistry.js');
                 const { SyntheticPoolExhaustedError } = await import('../src/services/syntheticRoutingTypes.js');

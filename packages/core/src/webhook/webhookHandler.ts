@@ -456,11 +456,7 @@ async function restoreReviewedPlanDraft(repository: string, pull: PullRequestEve
         || live.base.repo.full_name.toLowerCase() !== key || live.head.repo?.full_name.toLowerCase() !== key
         || live.head.ref !== state.branch || !live.head.sha) return;
 
-    const { findUnrecordedPlanPr, reviewedPlanForPr } = await import('../daemon/intakePlanning.js');
-    if (!state.pr && live.head.sha !== state.commit) {
-        const candidate = await findUnrecordedPlanPr({ repoOwner: owner, repoName: repo }, state, github, bot);
-        if (candidate?.number !== live.number || candidate.state !== 'open' || candidate.draft) return;
-    }
+    const { reviewedPlanForPr } = await import('../daemon/intakePlanning.js');
     // Promotion persists implementationHead before marking ready, while stage can still be coding.
     if (!pending(await reviewedPlanForPr(repository, pull.number, state.branch))) return;
     await github.graphql('mutation($id:ID!){convertPullRequestToDraft(input:{pullRequestId:$id}){pullRequest{id}}}', { id: live.node_id });

@@ -342,7 +342,7 @@ export async function reviewedIssueAwaitingImplementation(owner: string, repo: s
 
 // A comment can arrive after GitHub created the draft but before we saved its number.
 // Only fetch a live head when an unbound plan could already have a PR.
-async function unboundPlanHead(repository: string, pr: number, getClient: typeof getAuthenticatedOctokit) {
+async function unboundPlanPull(repository: string, pr: number, getClient: typeof getAuthenticatedOctokit) {
     const key = repository.toLowerCase();
     const unbound = await db('reviewed_plan_dispatches').where({ repository: key, pr: null })
         .whereRaw("json_extract(checkpoint, '$.commit') IS NOT NULL").first('issue');
@@ -354,23 +354,37 @@ async function unboundPlanHead(repository: string, pr: number, getClient: typeof
     if (pull.number === pr && pull.head.repo === null) return;
     if (pull.number !== pr || !pull.head.repo?.full_name || !pull.head.ref || !pull.head.sha)
         throw new Error('Cannot verify the PR head during reviewed-plan publication');
-    if (pull.head.repo.full_name.toLowerCase() === key) return pull.head;
+    if (pull.head.repo.full_name.toLowerCase() === key) return { pull, github };
 }
 
 export async function reviewedPlanForPr(
     repository: string, pr: number, branch?: string | { getAuthenticatedOctokit: typeof getAuthenticatedOctokit }, head?: string,
 ): Promise<ReviewedPlanDispatch | undefined> {
     // Multiple PRs can share a commit. A SHA alone never establishes branch ownership.
+    let candidate;
     if (typeof branch === 'object' || (!branch && head)) {
         const client = typeof branch === 'object' ? branch.getAuthenticatedOctokit : getAuthenticatedOctokit;
-        branch = (await unboundPlanHead(repository, pr, client))?.ref;
+        candidate = await unboundPlanPull(repository, pr, client);
+        branch = candidate?.pull.head.ref;
     }
     const row = await db('reviewed_plan_dispatches').where({ repository: repository.toLowerCase() })
         .andWhere(builder => {
             builder.where({ pr });
             if (branch) builder.orWhere({ branch, pr: null });
         }).first('checkpoint');
-    if (row) return JSON.parse(row.checkpoint);
+    if (row) {
+        const state: ReviewedPlanDispatch = JSON.parse(row.checkpoint);
+        if (!state.pr && state.commit) {
+            // A branch can target several bases. Use the same ownership proof as draft recovery.
+            const [repoOwner, repoName] = repository.split('/');
+            const intended = await findUnrecordedPlanPr({ repoOwner, repoName }, state, candidate?.github);
+            if (!intended) throw new Error('Cannot verify the pending plan PR');
+            if (intended.number !== pr) return;
+            if (!await db('reviewed_plan_dispatches').where({ repository: state.repository, issue: state.issue, checkpoint: row.checkpoint }).first('issue'))
+                throw new Error('Plan changed during PR verification');
+        }
+        return state;
+    }
     const path = '$.superseded."' + pr + '"';
     const archived = await db('reviewed_plan_dispatches').where({ repository: repository.toLowerCase() })
         .whereRaw('json_extract(checkpoint, ?) IS NOT NULL', [path]).first('checkpoint');
@@ -542,16 +556,18 @@ async function runReviewedDispatch(issue: DetectedIssue, triggers: string[], con
         const closed = closedAt !== undefined;
         if (prior?.pr && context.checkpoint?.superseded?.[prior.pr] && !closed)
             throw new Error('Superseded plan PR is no longer closed');
-        if (prior && prior.occurrence !== occurrence && (prior.hold || closed || prior.revision !== snapshot.revision)) {
-            if (!context.explicitRetry || (prior.hold && !prior.heldAt)) return null;
-            if (prior.hold?.startsWith('Input requested:') && prior.revision === snapshot.revision) return null;
+        // Only a trigger webhook carries the requirements at the time of authorization.
+        if (prior ? prior.occurrence !== occurrence && (prior.hold || closed || prior.revision !== snapshot.revision)
+            : !(issue.source === 'webhook' && issue.triggerReapplied)) {
+            if (prior && (!context.explicitRetry || (prior.hold && !prior.heldAt))) return null;
+            if (prior?.hold?.startsWith('Input requested:') && prior.revision === snapshot.revision) return null;
             // A queued retry cannot authorize a scope change made after the request,
             // even if the original hold was technical or the run was interrupted.
-            let after = Math.max(closedAt ?? 0, prior.heldAt ?? 0, discussionUpdatedAt);
+            let after = Math.max(closedAt ?? 0, prior?.heldAt ?? 0, prior ? discussionUpdatedAt : 0);
             // Polling may have captured the edited title/body after the label was
             // applied. Issue updated_at also moves on label changes and bot replies.
-            const renamed = prior.issueTitle !== snapshot.issueTitle;
-            const edited = (prior.latestIssueBody ?? prior.issueBody) !== snapshot.issueBody;
+            const renamed = !prior || prior.issueTitle !== snapshot.issueTitle;
+            const edited = !prior || (prior.latestIssueBody ?? prior.issueBody) !== snapshot.issueBody;
             if (renamed || edited) {
                 const { repository: { issue: edits } } = await github.graphql<{
                     repository: { issue: { lastEditedAt: string | null; timelineItems: { nodes: { createdAt: string }[] } } };
@@ -563,8 +579,8 @@ async function runReviewedDispatch(issue: DetectedIssue, triggers: string[], con
                         }
                     }
                 }`, { ...params, number: issue.number });
-                if (renamed) after = Math.max(after, Date.parse(edits.timelineItems.nodes[0]?.createdAt ?? ''));
-                if (edited) after = Math.max(after, Date.parse(edits.lastEditedAt ?? ''));
+                if (renamed && (prior || edits.timelineItems.nodes.length)) after = Math.max(after, Date.parse(edits.timelineItems.nodes[0]?.createdAt ?? ''));
+                if (edited && (prior || edits.lastEditedAt !== null)) after = Math.max(after, Date.parse(edits.lastEditedAt ?? ''));
             }
             if (context.retryRequestedAt !== undefined && !(context.retryRequestedAt > after)) return null;
             // A retry receipt can resume an open hold. Replacing a closed PR always

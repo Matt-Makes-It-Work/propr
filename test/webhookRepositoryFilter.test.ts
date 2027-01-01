@@ -174,9 +174,10 @@ test('a pending reviewed-plan PR returns to draft on head drift without starting
             .insert({ ...identity, branch, pr, checkpoint: JSON.stringify(state) }).onConflict(['repository', 'issue']).merge();
         const ready = async (pull: typeof live, restore: boolean, eventHead = pull.head.sha) => {
             const before = graphql.mock.callCount();
-            readPull.mock.mockImplementationOnce(async () => pull);
-            if (pull.head.sha !== checkpoint.commit && !(await db('reviewed_plan_dispatches').where(identity).first()).pr)
-                readPull.mock.mockImplementationOnce(async () => [pull], readPull.mock.callCount() + 1);
+            const bound = (await db('reviewed_plan_dispatches').where(identity).first()).pr;
+            if (!bound) readPull.mock.mockImplementationOnce(async () => [pull]);
+            readPull.mock.mockImplementationOnce(async () => pull, readPull.mock.callCount() + (bound ? 0 : 1));
+            if (!bound) readPull.mock.mockImplementationOnce(async () => [pull], readPull.mock.callCount() + 2);
             assert.equal((await deliver('ready_for_review', eventHead)).reason, 'plan_under_review');
             assert.equal(graphql.mock.callCount(), before + Number(restore), 'ready at ' + pull.head.sha);
             if (restore) {
@@ -187,12 +188,20 @@ test('a pending reviewed-plan PR returns to draft on head drift without starting
         };
         const drifted = { ...live, head: { ...live.head, sha: 'foreign' } };
         await save({ ...checkpoint, stage: 'draft', pr: undefined }, null);
+        readPull.mock.mockImplementationOnce(async () => [live]);
         assert.equal((await deliver('opened')).reason, 'plan_under_review');
         await ready(live, true);
         await ready(drifted, true);
         await ready(drifted, true, checkpoint.commit);
         await ready(live, true, 'foreign');
 
+        const other = { ...live, number: 14, base: { ...live.base, ref: 'release' }, labels: [{ name: 'propr' }] };
+        readPull.mock.mockImplementationOnce(async () => [other, live]);
+        await processWebhookEvent({ action: 'ready_for_review', sender: { login: 'user' }, repository: repo,
+            pull_request: other }, 'pull_request', 'other-target');
+        assert.equal(autoStartOnOpen.mock.callCount(), 1, 'the alternate PR retains its automatic review');
+        autoStartOnOpen.mock.resetCalls();
+        pullRequestProcessor.mock.resetCalls();
         await save(checkpoint);
         await ready(live, true);
         for (const changed of [
@@ -241,14 +250,17 @@ test('an authorized /review cannot reach command handling before the new draft n
     const { db, runMigrations } = await import('../packages/core/src/db/connection.js');
     await runMigrations();
     const options = handlerOptions();
-    await initializeWebhookHandler({ ...options, redisClient: { set: async () => 'OK' } as never });
+    const receipts = new Set<string>();
+    const redis = { set: async (key: string) => receipts.add(key), get: async (key: string) => receipts.has(key) } as never;
+    await initializeWebhookHandler({ ...options, redisClient: redis });
     const repository = { full_name: 'Owner/Allowed' };
     const identity = { repository: 'owner/allowed', issue: 50 };
     const branch = '50/reviewed-plan-feature';
-    const live = { number: 14, draft: true, head: { ref: branch, sha: 'plan', repo: repository } };
-    const deliver = () => processWebhookEvent({
+    const live = { number: 14, draft: true, state: 'open', user: { login: 'verified[bot]' },
+        base: { ref: 'main', repo: repository }, head: { ref: branch, sha: 'plan', repo: repository } };
+    const deliver = (id = 34) => processWebhookEvent({
         action: 'created', repository, issue: { number: 14, pull_request: {} },
-        comment: { id: 34, body: '/review', author_association: 'OWNER', user: { login: 'owner' } }, sender: { login: 'owner' },
+        comment: { id, body: '/review', author_association: 'OWNER', user: { login: 'owner' } }, sender: { login: 'owner' },
     }, 'issue_comment', 'unbound-plan');
     const before = readPull.mock.callCount();
     await deliver();
@@ -257,9 +269,10 @@ test('an authorized /review cannot reach command handling before the new draft n
 
     t.after(async () => { await db('reviewed_plan_dispatches').where(identity).delete(); });
     await db('reviewed_plan_dispatches').insert({ ...identity, branch, pr: null,
-        checkpoint: JSON.stringify({ ...identity, stage: 'draft', branch, commit: 'plan' }) });
+        checkpoint: JSON.stringify({ ...identity, stage: 'draft', branch, base: 'main', commit: 'plan' }) });
     for (const head of [live.head, { ...live.head, sha: 'later' }]) {
         readPull.mock.mockImplementationOnce(async () => ({ ...live, head }));
+        readPull.mock.mockImplementationOnce(async () => [{ ...live, head }], readPull.mock.callCount() + 1);
         assert.deepEqual(await deliver(), { status: 'ignored', reason: 'plan_under_review' });
     }
     readPull.mock.mockImplementationOnce(async () => { throw new Error('GitHub unavailable'); });
@@ -278,9 +291,25 @@ test('an authorized /review cannot reach command handling before the new draft n
     readPull.mock.mockImplementationOnce(async () => shared);
     await deliver();
     assert.equal(options.commentProcessor.mock.callCount(), 4, 'another branch can share the exact commit');
+    const alternate = { ...live, base: { ...live.base, ref: 'release' } };
+    const intended = { ...live, number: 15 };
+    readPull.mock.mockImplementationOnce(async () => alternate);
+    readPull.mock.mockImplementationOnce(async () => [alternate, intended], readPull.mock.callCount() + 1);
+    await deliver(35);
+    assert.equal(options.commentProcessor.mock.callCount(), 5, 'a different target on the same branch keeps its command');
+    const { loadPrFollowupPlanGate } = await import('../packages/core/src/webhook/commentEventHandler.js');
+    const poll = () => loadPrFollowupPlanGate({ owner: 'Owner', repo: 'Allowed', prNumber: 14 }, redis);
+    const command = { id: 35, body: '/review', created_at: '2026-02-01T00:00:00Z' };
+    readPull.mock.mockImplementationOnce(async () => alternate);
+    readPull.mock.mockImplementationOnce(async () => [alternate, intended], readPull.mock.callCount() + 1);
+    assert.equal(await (await poll())(command, 'issue_comment'), 'ordinary');
+    assert.equal([...receipts].some(key => key.includes(':issue_comment:35:')), false);
     const { canReportCiFailure } = await import('../packages/core/src/webhook/ciFailureRecovery.js');
     readPull.mock.mockImplementationOnce(async () => shared);
     assert.equal(await canReportCiFailure(identity.repository, 14, 'plan'), true);
-    readPull.mock.mockImplementationOnce(async () => ({ ...live, number: 15 }));
+    readPull.mock.mockImplementationOnce(async () => intended);
+    readPull.mock.mockImplementationOnce(async () => [intended], readPull.mock.callCount() + 1);
     assert.equal(await canReportCiFailure(identity.repository, 15, 'plan'), false);
+    await db('reviewed_plan_dispatches').where(identity).update({ pr: 15 });
+    assert.equal(await (await poll())(command, 'issue_comment'), 'ordinary');
 });

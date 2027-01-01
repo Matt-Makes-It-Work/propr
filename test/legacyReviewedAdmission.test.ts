@@ -142,6 +142,9 @@ for (const durable of [false, true]) {
         timeline = [older, newer];
         const client = {
             paginate: async () => [],
+            graphql: async () => ({ repository: { issue: {
+                lastEditedAt: new Date(Date.parse(older.created_at!) + 1000).toISOString(), timelineItems: { nodes: [] },
+            } } }),
             request: async (route: string, params: { name: string }) => {
                 if (route.endsWith('/pulls/{pull_number}') || route.endsWith('/timeline') || route.endsWith('/pulls')) return github.request(route);
                 if (route.endsWith('/git/ref/{ref}')) return { data: { object: { sha: 'base' } } };
@@ -153,9 +156,9 @@ for (const durable of [false, true]) {
         let intakes = 0;
         const id = 'issue-' + number;
         await redis.set(id + ':lock', 'owned');
-        const dispatch = (application: typeof older, strategy = 'reviewed-plan') => {
+        const dispatch = (application: typeof older, strategy = 'reviewed-plan', transport = 'polling') => {
             const eventId = String(application.id);
-            const source = { ...issue, number, labels, source: 'polling', renewedTrigger: application.label.name,
+            const source = { ...issue, number, labels, source: transport, renewedTrigger: application.label.name,
                 ...(!durable && { legacyPollEventId: eventId }) };
             const parent = { id, token: 'owned', data: { ...source, correlationId: eventId,
                 ...(durable && { durableDispatchId: id, durableTriggerEventId: eventId }),
@@ -173,6 +176,13 @@ for (const durable of [false, true]) {
                 },
             });
         };
+        // A priority-label webhook carries an edit made after AI was applied but before a fresh run trigger.
+        timeline = [older, event(700, 'priority', Date.now() - 3500)];
+        labels.push('priority');
+        await dispatch(older, 'reviewed-plan', 'webhook');
+        assert.equal(selections, 0);
+        labels.pop();
+        timeline.push(newer);
         await dispatch(newer);
         assert.deepEqual(labels, ['AI', 'reviewed-plan', 'base-main']);
         const checkpoint = async () => JSON.parse((await core.db('reviewed_plan_dispatches').where({ issue: number }).first()).checkpoint);
