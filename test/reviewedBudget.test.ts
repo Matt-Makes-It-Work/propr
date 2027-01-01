@@ -29,9 +29,11 @@ test('reviewed planning charges prior work and hands off the same budget to the 
     const queues = await import('../packages/core/src/queue/taskQueue.js');
     t.mock.module('../packages/core/src/queue/taskQueue.js', { namedExports: { ...queues, issueQueue: queue } });
     const checkedPrs: number[] = [];
+    let application = 48;
     const github = { request: async (endpoint: string, params: { pull_number: number }) => {
         if (endpoint.endsWith('/timeline')) return { headers: {}, data: [{
-            id: 48, event: 'labeled', label: { name: 'AI' }, actor: { id: 99, login: 'author' }, created_at: '2026-02-02T10:01:00Z',
+            id: application, event: 'labeled', label: { name: 'AI' }, actor: { id: 99, login: 'author' },
+            created_at: application === 48 ? '2026-02-02T10:01:00Z' : '2026-02-02T10:03:00Z',
         }] };
         assert.equal(endpoint, 'GET /repos/{owner}/{repo}/pulls/{pull_number}');
         checkedPrs.push(params.pull_number);
@@ -274,7 +276,22 @@ test('reviewed planning charges prior work and hands off the same budget to the 
                 refuseAdd = true;
                 await assert.rejects(schedulePRCommentUsageLimitRetry(tail as never, [], 'retry', 1000), /Queue unavailable/);
             }
-            assert.equal(await dispatch('2'), 'coder-queued');
+            // A different primary trigger applied before an operator hold must
+            // not bind a replacement coder, even with the original source intact.
+            const held = Date.parse('2026-02-02T10:02:00Z');
+            await core.db('pr_followup_handoffs').insert({
+                repository: 'org/repo', pull_request: number, task_id: successor.id, target_repository: 'org/repo',
+                branch_name: 'work', local_repo_path: '/repo', worktree_path: '/wt', incarnation: 'held',
+                lock_key: 'key', lock_token: 'token', phase: 'agent_exited', status: 'awaiting_operator',
+                status_reason: 'reviewed_implementation_invalid', created_at: held - 1000, updated_at: held,
+            });
+            application = 48;
+            const count = receipts.size;
+            assert.equal(await dispatch('48'), false);
+            assert.equal((await core.reviewedPlanForPr('org/repo', number))?.occurrence, '1');
+            assert.equal(receipts.size, count);
+            application = 49;
+            assert.equal(await dispatch('49'), 'coder-queued');
             const resumed = [...receipts.values()].at(-1)!;
             const target = pullRequestRunCostCapTarget(resumed);
             assert.equal((await core.readRecordedTaskSpend(target.budgetTaskIds!)).totalUsd, planning + original + replacement);

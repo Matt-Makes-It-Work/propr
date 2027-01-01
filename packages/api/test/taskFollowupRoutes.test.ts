@@ -112,6 +112,10 @@ test('API follow-ups refuse unpublished, held and superseded plans before taking
       assert.equal(result.json.success, false);
     }
   }
+  const { getCommentRevisionIdentity } = await import('@propr/core');
+  const posted = request.mock.calls.find(call => call.arguments[1].body?.includes('<!-- propr-api-followup:'))!.arguments[1].body!;
+  const revision = getCommentRevisionIdentity({ body: posted, updated_at: '2026-10-13T00:00:00Z' }, 'issue_comment');
+  assert.equal(await redis.get(`pr-command-processed:integry:propr:7:issue_comment:6157569382:${revision}`), '1');
   for (const operation of [reserveAutomaticWork, invalidate, updateLabels, startLoop, add]) assert.equal(operation.mock.callCount(), 0);
 });
 

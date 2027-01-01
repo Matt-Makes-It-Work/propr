@@ -267,10 +267,16 @@ export async function prepareIntakeDispatch(job: Job<IssueJobData>, isCurrent?: 
                         if (receipt && !['failed', 'completed'].includes(await receipt.getState())) return false;
                     }
                     // A failed queue receipt can still own a recoverable publication.
-                    const { loadFollowupHandoff, HANDOFF_ACTIVE, HANDOFF_RELEASED } = await import('./followupHandoffStore.js');
+                    const { loadFollowupHandoff, HANDOFF_ACTIVE, HANDOFF_AWAITING_OPERATOR, HANDOFF_RELEASED } = await import('./followupHandoffStore.js');
                     const handoff = await loadFollowupHandoff({}, { repository: previous.repository, pull_request: previous.pr! });
                     if (!handoff || handoff.status === HANDOFF_RELEASED) return true;
                     if (handoff.phase === 'pushed' || handoff.operator_authorized) return false;
+                    // A coder can be held independently of the planning checkpoint.
+                    // Recheck before rebinding the occurrence or spending on a retry.
+                    if (handoff.status === HANDOFF_AWAITING_OPERATOR) {
+                        if (selectedRetry) return selectedRetry.requestedAt > handoff.updated_at;
+                        return reviewedTriggerAppliedAfter(request.issue, request.triggers, await getAuthenticatedOctokit(), occurrence, handoff.updated_at);
+                    }
                     return !(handoff.status === HANDOFF_ACTIVE && handoff.agent_completed === 1 && handoff.phase === 'committed');
                 },
                 save: state => saveData({ ...job.data, reviewedPlan: state }),

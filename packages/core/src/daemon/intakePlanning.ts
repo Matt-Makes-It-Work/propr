@@ -465,6 +465,20 @@ export async function findUnrecordedPlanPr(issue: DetectedIssue, state?: Reviewe
     return pr;
 }
 
+export async function verifiedPlanAppend(checkpoint: ReviewedPlanDispatch, actual: string,
+    github: Awaited<ReturnType<typeof getAuthenticatedOctokit>>, bot: string) {
+    if (!checkpoint.commit || !checkpoint.plan || checkpoint.publishParent !== checkpoint.commit) return;
+    const [owner, repo] = checkpoint.repository.split('/');
+    const { data } = await github.request('GET /repos/{owner}/{repo}/commits/{ref}', { owner, repo, ref: actual });
+    const blob = planBlobId(checkpoint.plan);
+    if (data.author?.login?.toLowerCase() !== bot.toLowerCase() || data.parents.length !== 1
+        || data.parents[0].sha !== checkpoint.commit || data.files?.length !== 1
+        || data.files[0].filename !== '.issues/plans/' + checkpoint.issue + '/plan.md'
+        || data.files[0].previous_filename || data.files[0].status === 'removed'
+        || data.files[0].sha !== blob || data.commit.message !== 'Reviewed plan for #' + checkpoint.issue) return;
+    return { commit: actual, blob };
+}
+
 async function runReviewedDispatch(issue: DetectedIssue, triggers: string[], context: ReviewedDispatchContext,
     deps: typeof services, verify?: () => Promise<boolean>): Promise<null> {
     const release = await acquireDispatchLock(db, 'intake-' + issue.id);
@@ -563,18 +577,14 @@ async function runReviewedDispatch(issue: DetectedIssue, triggers: string[], con
             if (!checkpoint.commit || !checkpoint.plan || checkpoint.publishParent !== checkpoint.commit) return;
             const actual = await ref(checkpoint.branch);
             if (actual === checkpoint.commit) return;
-            const { data } = await github.request('GET /repos/{owner}/{repo}/commits/{ref}', { ...params, ref: actual });
-            const blob = planBlobId(checkpoint.plan);
-            if (data.author?.login?.toLowerCase() !== bot || data.parents.length !== 1
-                || data.parents[0].sha !== checkpoint.commit || data.files?.length !== 1 || data.files[0].filename !== path
-                || data.files[0].previous_filename || data.files[0].status === 'removed'
-                || data.files[0].sha !== blob || data.commit.message !== message) throw new Error('Plan branch has drifted');
-            return { commit: actual, blob };
+            const recovered = await verifiedPlanAppend(checkpoint, actual, github, bot);
+            if (!recovered) throw new Error('Plan branch has drifted');
+            return recovered;
         };
         const replan = resumed && (!!previous.hold?.startsWith('Scope changed:') || (previous.revision !== snapshot.revision && !clarification));
         const recovered = replan ? await recoverAppend(previous) : undefined;
         let state: ReviewedPlanDispatch = resumed
-            ? { ...previous, ...snapshot, occurrence, hold: undefined, heldAt: undefined, coderTaskIds: undefined,
+            ? { ...previous, ...snapshot, occurrence, retryRequestedAt: context.retryRequestedAt, hold: undefined, heldAt: undefined, coderTaskIds: undefined,
                 ...(previous.hold ? { dispositions: undefined } : {}),
                 // Only a new occurrence may reroute an unwritten draft. Replay can reuse a cached planner response.
                 ...(previous.stage === 'draft' && !previous.plan ? { planner: undefined, peers: undefined } : {}),
@@ -702,8 +712,25 @@ async function runReviewedDispatch(issue: DetectedIssue, triggers: string[], con
             }
             return cache.get(sha)!;
         };
-        const workflow = tree.tree.find(item => item.path === WORKFLOW_PATH);
-        if (!workflow && tree.truncated) return await hold('Incomplete base tree. Cannot verify repository workflow.');
+        let workflow = tree.tree.find(item => item.path === WORKFLOW_PATH);
+        const incomplete = 'Incomplete base tree. Cannot verify repository workflow.';
+        if (!workflow && tree.truncated) {
+            // A truncated recursive listing cannot prove the workflow is absent.
+            let directory = state.baseHead;
+            const parts = WORKFLOW_PATH.split('/');
+            for (const [index, part] of parts.entries()) {
+                const level = await github.request('GET /repos/{owner}/{repo}/git/trees/{tree_sha}', {
+                    ...params, tree_sha: directory,
+                }).catch(() => null);
+                if (!level) return await hold(incomplete);
+                workflow = level.data.tree.find(item => item.path === part);
+                if (!workflow && level.data.truncated) return await hold(incomplete);
+                if (!workflow || index === parts.length - 1) break;
+                if (workflow.type !== 'tree' || !workflow.sha) return await hold(incomplete);
+                directory = workflow.sha;
+            }
+        }
+        if (workflow && (!workflow.sha || workflow.type !== 'blob' || workflow.mode === '120000')) return await hold(incomplete);
         if (workflow?.sha) await getActiveRunCostGuard()?.setWorkflowCap(parseRepositoryWorkflow(await read(workflow.sha)).limits?.max_cost_usd);
         const code = (brief: string) => reviewedContext(tree.tree, tree.truncated, state.requirements + ' ' + brief, read);
         try {

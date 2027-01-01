@@ -7,8 +7,23 @@ function targets(plan: string) {
 }
 
 export function validPlan(plan: string) {
-    return ['Scope', 'Approach', 'Risks', 'Tests'].every(h => new RegExp('^#+\\s+' + h + '\\b', 'im').test(plan))
-        && targets(plan).some(path => !path.startsWith('.issues/plans/'));
+    const required = ['scope', 'approach', 'risks', 'tests'];
+    const missing = new Set(required);
+    let section = '';
+    let depth = 0;
+    for (const line of plan.split('\n')) {
+        const heading = /^ {0,3}(#{1,6})[ \t]+(\w*)/.exec(line);
+        if (!heading) {
+            if (line.trim()) missing.delete(section);
+            continue;
+        }
+        const name = heading[2].toLowerCase();
+        if (required.includes(name) || heading[1].length <= depth) {
+            section = name;
+            depth = heading[1].length;
+        }
+    }
+    return !missing.size && targets(plan).some(path => !path.startsWith('.issues/plans/'));
 }
 
 /** Same decision before a push, after a push, and when recovering a publication. */

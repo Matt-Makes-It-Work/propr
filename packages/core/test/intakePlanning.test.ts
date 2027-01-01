@@ -66,7 +66,7 @@ test('repository intake persists the reviewed specification, replays approvals a
             createNotificationEvent: inbox.createNotificationEvent.bind(inbox),
         } as unknown as NonNullable<Parameters<typeof planIssueIntake>[2]>;
         issue.title = 'Edited title';
-        for (const scenario of ['no-planner', 'missing-log', 'missing-logs-hold', 'peer-cap', 'peer-timeout', 'draft-timeout', 'synthesis-timeout', 'new-scope', 'cancel-pr', 'lost-creation', 'bad-plan', 'bad-synthesis', 'ready', 'missing-peer', 'removed', 'blocked', 'needs_input', 'drift', 'cancel', 'interrupted', 'publish-crash', 'publish-crash-revision', 'invalid-review', 'lost-result', 'peer-write-error', 'publish-drift']) {
+        for (const scenario of ['no-planner', 'workflow-absent', 'workflow-incomplete', 'workflow-cap', 'missing-log', 'missing-logs-hold', 'peer-cap', 'peer-timeout', 'draft-timeout', 'synthesis-timeout', 'new-scope', 'cancel-pr', 'lost-creation', 'bad-plan', 'bad-synthesis', 'bad-outline', 'bad-tests', 'ready', 'missing-peer', 'removed', 'blocked', 'needs_input', 'drift', 'cancel', 'interrupted', 'publish-crash', 'publish-crash-revision', 'invalid-review', 'lost-result', 'peer-write-error', 'publish-drift']) {
             issue.title = 'Edited title';
             await db('reviewed_plan_dispatches').del();
             let state: import('../src/queue/taskQueue.types.js').ReviewedPlanDispatch | undefined;
@@ -132,6 +132,7 @@ test('repository intake persists the reviewed specification, replays approvals a
                     if (metadata.stage === 'draft') {
                         if (scenario === 'cancel' && !answered) active = false;
                         if (scenario === 'bad-plan' && !answered) return 'Missing sections';
+                        if (scenario === 'bad-outline' && !answered) return '# Scope\nFiles: implementation.ts\n# Approach\n# Risks\n# Tests';
                         return scenario === 'cancel-pr' && answered ? plan + '\nNew objective' : plan;
                     }
                     if (metadata.stage === 'peer-review') {
@@ -144,6 +145,10 @@ test('repository intake persists the reviewed specification, replays approvals a
                         return JSON.stringify({ findings: [model] });
                     }
                     if (scenario === 'missing-logs-hold' || (scenario === 'bad-synthesis' && !answered)) return 'not json';
+                    if (scenario === 'bad-tests' && !answered) return JSON.stringify({
+                        status: 'ready', reason: 'decision', dispositions: ['checked one', 'checked two'],
+                        plan: plan.replace(/# Tests[\s\S]*/, '# Tests\n  \t\n'),
+                    });
                     if (scenario === 'publish-drift') head = 'foreign';
                     if (scenario === 'new-scope' && !answered) return JSON.stringify({ status: 'needs_input', reason: 'Which form?', dispositions: ['a','b'], plan });
                     if (scenario === 'new-scope' && state?.clarification && missingScope) return '{"status":"ready"}';
@@ -162,6 +167,7 @@ test('repository intake persists the reviewed specification, replays approvals a
                             return {};
                         }
                         assert.equal(head, input.expectedHeadOid);
+                        if (scenario === 'bad-tests' && !answered) assert.fail('Published synthesis with empty Tests');
                         assert.equal(input.fileChanges.additions.length, 1);
                         assert.equal(input.fileChanges.additions[0].path, '.issues/plans/1/plan.md');
                         head = publications ? 'replanned' : 'synthesized';
@@ -184,7 +190,21 @@ test('repository intake persists the reviewed specification, replays approvals a
                         return { data: { object: { sha: head } } };
                     }
                     if (route.endsWith('/git/refs')) { head = args.sha; return {}; }
-                    if (route.includes('/git/trees')) return { data: { sha: 'tree', tree: [] } };
+                    if (route.includes('/git/blobs')) {
+                        assert.equal(args.file_sha, 'policy');
+                        return { data: { content: Buffer.from('limits: { max_cost_usd: 1 }').toString('base64') } };
+                    }
+                    if (route.includes('/git/trees')) {
+                        if (scenario.startsWith('workflow-') && route.startsWith('GET')) {
+                            if (args.recursive) return { data: { truncated: true, tree: [] } };
+                            if (args.tree_sha === 'base') return { data: { tree: [{ path: '.propr', type: 'tree', sha: 'config' }] } };
+                            assert.equal(args.tree_sha, 'config');
+                            return { data: { truncated: scenario === 'workflow-incomplete',
+                                tree: scenario === 'workflow-cap' ? [{ path: 'workflow.yml', type: 'blob', mode: '100644', sha: 'policy' }] : [] } };
+                        }
+                        if (route.startsWith('POST') && scenario === 'bad-outline' && !answered) assert.fail('Published incomplete draft');
+                        return { data: { sha: 'tree', tree: [] } };
+                    }
                     if (route.includes('/git/commits')) return { data: { sha: 'plan', tree: { sha: 'base-tree' } } };
                     if (route.includes('/compare/')) return { data: { status: 'ahead', files: compared } };
                     if (route.includes('/contents/')) {
@@ -281,6 +301,21 @@ test('repository intake persists the reviewed specification, replays approvals a
                 reviewedDeps.reviewedModels = (await import('../src/daemon/intakePlanning.js')).reviewedModels;
                 await saveSettings({ planner_generation_model: scenario === 'missing-peer' ? 'original:one' : 'original:old',
                     planner_peer_review_models: ['agent:one', 'agent:two'] });
+            }
+            if (scenario.startsWith('workflow-')) {
+                const { RunCostGuard, runWithRunCostGuard, RunCostCapExceededError } = await import('../src/budget/runCostGuard.js');
+                const guard = new RunCostGuard({ taskId: scenario, inputs: {}, readRecordedSpend: async () => 1 });
+                await guard.start();
+                try {
+                    if (scenario === 'workflow-cap') await assert.rejects(runWithRunCostGuard(guard, run), RunCostCapExceededError);
+                    else await runWithRunCostGuard(guard, run);
+                } finally { guard.close(); }
+                if (scenario === 'workflow-absent') assert.equal(state?.stage, 'coding');
+                else assert.deepEqual(spent, []);
+                if (scenario === 'workflow-incomplete') assert.match(state?.hold ?? '', /Incomplete base tree/);
+                labels = ['AI'];
+                comments.splice(2);
+                continue;
             }
             if (missingLog) {
                 const { RunCostGuard, runWithRunCostGuard } = await import('../src/budget/runCostGuard.js');
@@ -421,6 +456,17 @@ test('repository intake persists the reviewed specification, replays approvals a
                 if (retryDraft) await saveSettings({ planner_generation_model: 'agent:new' });
                 if (scenario.startsWith('bad-')) {
                     assert.match(state.hold ?? '', /Retry explicitly/);
+                    if (scenario === 'bad-outline') {
+                        assert.equal(state.stage, 'draft');
+                        assert.equal(head, undefined);
+                        assert.equal(opened, 0);
+                        assert.deepEqual(spent, ['draft']);
+                    }
+                    if (scenario === 'bad-tests') {
+                        assert.equal(state.stage, 'synthesis');
+                        assert.equal(state.plan, plan);
+                        assert.equal(publications, 0);
+                    }
                     await retry();
                     assert.equal(state.stage, 'coding');
                     assert.equal(opened, 1);

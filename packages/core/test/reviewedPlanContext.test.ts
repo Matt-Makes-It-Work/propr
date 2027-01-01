@@ -1,6 +1,13 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { assertReviewedDiff, reviewedContext } from '../src/daemon/reviewedPlanContext.js';
+import { assertReviewedDiff, reviewedContext, validPlan } from '../src/daemon/reviewedPlanContext.js';
+
+test('plan sections accept nested content but cannot borrow text from siblings', () => {
+    const plan = '# Scope\nFiles: src/form.ts\n# Approach\n## Step 1\nUpdate the form.\n# Risks\nAuthorization\n# Tests\n## Unit\nExercise validation.';
+    assert.equal(validPlan(plan), true);
+    assert.equal(validPlan(plan.replace('## Unit', '# Notes')), false);
+    assert.equal(validPlan(plan.replace('Update the form.', '')), false);
+});
 
 test('reviewed diff requires an intended file and leaves planning artifacts alone', () => {
     const state = { plan: '# Scope\nFiles: app/Form.php, tests/FormTest.php' };

@@ -160,6 +160,8 @@ export interface ReviewedPlanDispatch {
     /** Keep the PR gate on earlier closed drafts if a maintainer reopens one. */
     superseded?: Record<string, ReviewedPlanDispatch>;
     occurrence: string;
+    /** Time of the authorized explicit retry, when the occurrence came from a retry request. */
+    retryRequestedAt?: number;
     repository: string;
     issue: number;
     stage: 'draft' | 'peer-review' | 'synthesis' | 'coding' | 'code-review';

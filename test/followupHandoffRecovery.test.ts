@@ -22,7 +22,8 @@ const queuedFollowupJobs: Array<{ name: string; data: Record<string, unknown>; o
 await mock.module('@propr/core', {
     namedExports: {
         verifyReviewedCoder: async (job: { reviewedCoder: { occurrence: string } }) => {
-            if (job.reviewedCoder.occurrence !== 'fresh') throw new Error('Reviewed coder dispatch changed');
+            if (job.reviewedCoder.occurrence === 'stale') throw new Error('Reviewed coder dispatch changed');
+            return { state: { retryRequestedAt: job.reviewedCoder.occurrence === 'before-hold' ? 1 : Number.MAX_SAFE_INTEGER } };
         },
         db: database,
         logger: silentLog,
@@ -989,6 +990,8 @@ for (const reason of ['reviewed_implementation_missing', 'reviewed_implementatio
         assert.deepEqual(await adoptAs(h, 'task-2'), blocked);
         assert.deepEqual(await retry('old'), blocked);
         await assert.rejects(retry('stale'), /dispatch changed/);
+        assert.deepEqual(await retry('before-hold'), blocked);
+        assert.equal((await loadFollowupHandoff({ database }, KEY))?.status, HANDOFF_AWAITING_OPERATOR);
         assert.deepEqual(await retry('fresh', true), { blocked: 'predecessor_agent_still_running' });
         assert.deepEqual(await retry('fresh', false, true), { resumed: { outcome: 'ownership_lost' } });
         assert.equal((await loadFollowupHandoff({ database }, KEY))?.status, HANDOFF_AWAITING_OPERATOR);

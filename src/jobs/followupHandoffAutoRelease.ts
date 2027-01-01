@@ -51,8 +51,11 @@ async function reviewedRetryReleasable(record: FollowupHandoffRecord, resolved: 
         || retry.pullRequestNumber !== record.pull_request || handoffRepositoryKey(retry.repoOwner, retry.repoName) !== record.repository
         || !['agent_running', 'agent_exited', 'committed'].includes(record.phase) || !await heldTaskEnded(record, resolved)) return false;
     // Verify the newly authorized occurrence against the current draft, plan blob and live issue trigger.
-    await (await import('@propr/core')).verifyReviewedCoder(retry);
-    return true;
+    const { verifyReviewedCoder, reviewedTriggerAppliedAfter, getAuthenticatedOctokit } = await import('@propr/core');
+    const { state } = await verifyReviewedCoder(retry);
+    if (state.retryRequestedAt !== undefined) return state.retryRequestedAt > record.updated_at;
+    const { issue, triggers, occurrence } = retry.reviewedCoder;
+    return reviewedTriggerAppliedAfter(issue, triggers, await getAuthenticatedOctokit(), occurrence, record.updated_at);
 }
 
 /**

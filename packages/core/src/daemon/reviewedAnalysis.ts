@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, rm } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { agentSupportsSavedModel, currentClaudeModel, currentOpenCodeModel } from '@propr/shared';
 import { getActiveRunCostGuard } from '../budget/runCostGuard.js';
@@ -58,6 +58,8 @@ export async function reviewedAnalysis(options: RunLightweightLLMAnalysisOptions
     await mkdir(root, { recursive: true });
     const workspace = await mkdtemp(join(root, 'reviewed-'));
     try {
+        // The container runs as node even when the daemon owns this empty bind mount as root.
+        await chmod(workspace, 0o555);
         // Only the prompt contains the pinned snapshot. Inspection mode keeps repository
         // attribution in usage logs without granting a checkout or GitHub credentials.
         const result = await route.agent.analyze(options.prompt, {

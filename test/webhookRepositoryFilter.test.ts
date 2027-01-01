@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { after, mock, test } from 'node:test';
 
 import { mkdtemp, rm } from 'node:fs/promises';
@@ -11,11 +12,13 @@ process.env.DB_FILENAME = join(directory, 'test.sqlite');
 process.env.PROPR_DEMO_MODE = 'true';
 
 const readPull = mock.fn(async (): Promise<unknown> => assert.fail('unexpected PR lookup'));
+const readCommit = mock.fn(async (_params: unknown): Promise<unknown> => assert.fail('unexpected commit lookup'));
 const graphql = mock.fn(async (_query: string, _variables: unknown) => ({}));
 mock.module('../packages/core/src/auth/githubAuth.js', { namedExports: {
     ...await import('../packages/core/src/auth/githubAuth.js'),
     getAuthenticatedOctokit: async () => ({
-        request: async (route: string) => ({ data: route === 'GET /app' ? { slug: 'verified' } : await readPull() }),
+        request: async (route: string, params: unknown) => ({ data: route === 'GET /app' ? { slug: 'verified' }
+            : route === 'GET /repos/{owner}/{repo}/commits/{ref}' ? await readCommit(params) : await readPull() }),
         graphql,
     }),
 } });
@@ -222,6 +225,32 @@ test('a reviewed-plan opening and early ready event cannot start code review', a
         readPull.mock.mockImplementationOnce(async () => live);
         assert.equal((await deliver('reopened')).reason, 'plan_under_review');
         assert.equal(graphql.mock.callCount(), 4);
+
+        // GitHub accepted the synthesis append, but the worker lost the response.
+        const plan = 'final plan';
+        const sha = createHash('sha1').update('blob ' + Buffer.byteLength(plan) + '\0' + plan).digest('hex');
+        const synthesis = { ...checkpoint, stage: 'synthesis', plan, publishParent: checkpoint.commit };
+        await save(synthesis);
+        const append = { author: live.user, parents: [{ sha: checkpoint.commit }], commit: { message: 'Reviewed plan for #42' },
+            files: [{ filename: '.issues/plans/42/plan.md', status: 'modified', sha }] };
+        for (const [head, commit] of [
+            ['foreign', { ...append, author: { login: 'other' } }],
+            ['unexpected', { ...append, files: [{ ...append.files[0], sha: 'different' }] }],
+            ['synthesized', append],
+        ] as const) {
+            readPull.mock.mockImplementationOnce(async () => ({ ...live, head: { ...live.head, sha: head } }));
+            readCommit.mock.mockImplementationOnce(async () => commit);
+            assert.equal((await deliver('ready_for_review', head)).reason, 'plan_under_review');
+            assert.equal(graphql.mock.callCount(), head === 'synthesized' ? 5 : 4);
+        }
+        assert.deepEqual(readCommit.mock.calls.at(-1)?.arguments[0], { owner: 'owner', repo: 'allowed', ref: 'synthesized' });
+        readPull.mock.mockImplementationOnce(async () => {
+            await save({ ...synthesis, commit: 'synthesized', blob: sha });
+            return { ...live, head: { ...live.head, sha: 'synthesized' } };
+        });
+        readCommit.mock.mockImplementationOnce(async () => append);
+        await deliver('ready_for_review', 'synthesized');
+        assert.equal(graphql.mock.callCount(), 6);
         assert.equal(autoStartOnOpen.mock.callCount(), 0);
         assert.equal(pullRequestProcessor.mock.callCount(), 0);
     } finally {

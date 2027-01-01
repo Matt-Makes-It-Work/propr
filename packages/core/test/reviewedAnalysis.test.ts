@@ -103,7 +103,8 @@ test('parallel reviews retain per-slot usage attribution and remove both workspa
         const path = options.readOnlyWorkspacePath!;
         workspaces.add(path);
         assert.deepEqual(await readdir(path), []);
-        assert.equal((await stat(path)).mode & 0o077, 0);
+        assert.equal((await stat(path)).mode & 0o777, 0o555, 'container user can list and enter the empty mount without write access');
+        assert.equal((await stat(root)).mode & 0o077, 0, 'the shared planning root remains private');
         assert.equal(prompt, input.prompt);
         assert.equal(options.repository, 'owner/project');
         assert.equal(options.taskNumber, 42);

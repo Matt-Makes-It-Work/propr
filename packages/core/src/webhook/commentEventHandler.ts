@@ -1128,9 +1128,8 @@ export async function dispatchPostedFollowup(
     config: CommentEventConfig,
 ): Promise<CommentDispatchOutcome> {
     const { owner, repo, prNumber, userId, branchName } = input;
-    const comment = { ...input.comment, sourceRevision: getCommentRevisionIdentity({
-        body: input.postedBody ?? input.comment.body, updated_at: input.comment.updated_at,
-    }, 'issue_comment') };
+    const posted = { ...input.comment, body: input.postedBody ?? input.comment.body };
+    const comment = { ...input.comment, sourceRevision: getCommentRevisionIdentity(posted, 'issue_comment') };
     const parsedCommand = parseSlashCommand(comment.body);
     const claimKey = parsedCommand ? commandClaimKey(input, 'issue_comment', comment) : `pr-comment-processed:${owner}:${repo}:${prNumber}:${comment.id}`;
     const claimed = await claimCommentForProcessing(config.redisClient, claimKey);
@@ -1139,14 +1138,14 @@ export async function dispatchPostedFollowup(
     const payload = { sender: { id: userId } } as unknown as IssueCommentEvent;
     const eventContext: CommentContext = { owner, repo, prNumber, eventType: 'issue_comment' };
     const planGate = await loadPrFollowupPlanGate(input, config.redisClient);
-    const plan = await planGate(comment, 'issue_comment');
+    const plan = await planGate(posted, 'issue_comment');
     if (plan === 'pending') {
         return { state: 'refused', message: 'The reviewed plan is not ready for follow-ups.' };
     }
     if (parsedCommand) {
         const result = await handleSlashCommand({ parsedCommand, comment, commentAuthor: comment.user.login,
             eventContext, payload, config, correlationId, correlatedLogger: logger.withCorrelation(correlationId) }, plan === 'reviewed');
-        if (parsedCommand.command !== 'scope' && result.state !== 'failed' && result.state !== 'unknown') await config.redisClient.set(commandReceiptKey({ owner, repo, prNumber }, eventContext.eventType, comment), '1');
+        if (parsedCommand.command !== 'scope' && result.state !== 'failed' && result.state !== 'unknown') await config.redisClient.set(commandReceiptKey({ owner, repo, prNumber }, eventContext.eventType, posted), '1');
         return result;
     }
     // Explicit prose submissions preserve their existing direct-queue behavior.
