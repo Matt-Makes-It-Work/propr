@@ -106,12 +106,27 @@ test('reviewed webhook retries missing evidence, then one application covers pla
     assert.equal((await poll()).reason, 'duplicate_delivery');
     await redis.del('issue:dedup:org:repo:42');
     assert.equal((await deliver()).reason, 'duplicate_delivery');
+    // The stubbed planner saves the parent job only. Mirror its durable occurrence.
+    await core.db('reviewed_plan_dispatches').insert({ repository: 'org/repo', issue: 42, pr: 46,
+        branch: 'branch', checkpoint: JSON.stringify(parent.data.reviewedPlan) });
+    const relabel = async (labels: string[]) => {
+        await redis.del('issue:dedup:org:repo:42');
+        return core.processDetectedIssue({ ...issue, labels }, 'webhook', redis);
+    };
+    assert.equal((await relabel(['AI', 'reviewed-plan', 'skip-plan'])).reason, 'duplicate_delivery');
+    await redis.del('issue:legacy-poll:org/repo#42:501');
+    assert.equal((await relabel(['AI'])).reason, 'duplicate_delivery');
+    assert.equal(parents.length, 0);
     status = 'failed';
     assert.equal(await dispatch(), false);
     assert.equal((await poll()).reason, 'duplicate_delivery');
     assert.equal(attempts, 2);
     assert.equal((await poll('503')).status, 'accepted');
     assert.deepEqual(parents.map(job => job.legacyPollEventId), ['503']);
+    timeline = [{ ...applied, id: 504 }];
+    assert.equal((await relabel(['AI', 'skip-plan'])).status, 'accepted');
+    assert.equal(parents[1].legacyPollEventId, '504');
+    assert.equal(parents[1].intakePlanning?.strategy, 'skip-plan');
 });
 
 for (const durable of [false, true]) {
@@ -138,13 +153,13 @@ for (const durable of [false, true]) {
         let intakes = 0;
         const id = 'issue-' + number;
         await redis.set(id + ':lock', 'owned');
-        const dispatch = (application: typeof older) => {
+        const dispatch = (application: typeof older, strategy = 'reviewed-plan') => {
             const eventId = String(application.id);
             const source = { ...issue, number, labels, source: 'polling', renewedTrigger: application.label.name,
                 ...(!durable && { legacyPollEventId: eventId }) };
             const parent = { id, token: 'owned', data: { ...source, correlationId: eventId,
                 ...(durable && { durableDispatchId: id, durableTriggerEventId: eventId }),
-                intakePlanning: { issue: source, triggers, strategy: 'reviewed-plan' } },
+                intakePlanning: { issue: source, triggers, strategy } },
                 async updateData(next: typeof this.data) { this.data = next; } };
             return prepareIntakeDispatch(parent as never, durable ? async () => true : undefined, {
                 getAllCustomLabels: async () => [], verifyReviewedCoder: assert.fail,
@@ -164,11 +179,18 @@ for (const durable of [false, true]) {
         const held = await checkpoint();
         assert.match(held.hold, /two eligible/);
         assert.ok(held.heldAt);
+        labels.push('skip-plan');
+        assert.equal(await dispatch(older, 'skip-plan'), false);
+        labels.pop();
+        assert.equal(await dispatch(older, 'default'), false);
         await dispatch(older);
         assert.deepEqual(await checkpoint(), held);
         assert.equal(selections, 1);
         const reapplied = event(603, 'AI', held.heldAt + 2000);
         timeline.push(reapplied);
+        labels.push('skip-plan');
+        assert.equal(await dispatch(reapplied, 'skip-plan'), true);
+        labels.pop();
         await dispatch(reapplied);
         assert.equal((await checkpoint()).occurrence, '603');
         assert.equal(selections, 2);
@@ -184,6 +206,9 @@ for (const durable of [false, true]) {
         await setClosed(closed);
         labels = ['AI', 'reviewed-plan', 'base-main'];
         timeline = [older, newer];
+        labels.push('skip-plan');
+        assert.equal(await dispatch(older, 'skip-plan'), false);
+        labels.pop();
         const before = intakes;
         await dispatch(older);
         for (const stale of [event(604, 'AI'), event(605, 'AI', closeTime)]) {
@@ -193,10 +218,12 @@ for (const durable of [false, true]) {
         const fresh = event(606, 'AI', closeTime + 1000);
         timeline.push(fresh);
         closedPr.closed_at = null;
+        assert.equal(await dispatch(fresh, 'skip-plan'), false);
         await dispatch(fresh);
         assert.equal(intakes, before);
         assert.deepEqual(await checkpoint(), closed);
         closedPr.closed_at = new Date(closeTime).toISOString();
+        assert.equal(await dispatch(fresh, 'skip-plan'), true);
         await setClosed({ ...held, pr: 11 });
         await dispatch(fresh);
         const replacement = await checkpoint();

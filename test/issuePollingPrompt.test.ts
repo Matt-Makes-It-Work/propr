@@ -10,6 +10,7 @@ import type { Agent, AgentConfig, IssueJobData } from '@propr/core';
 import type { RepeatedNotice, RepeatedNoticeTarget } from '../src/jobs/repeatedNoticeComment.js';
 import type { ExecutionParams } from '../src/jobs/issueJob/types.js';
 import { up as createIssueDispatchLedger } from '../packages/core/src/db/migrations/20261211000000_create_issue_dispatch_ledger.js';
+import { up as createReviewedPlanDispatches } from '../packages/core/src/db/migrations/20261231000000_reviewed_plan_dispatches.js';
 import { setPersistedConfig } from './fixtures/persistedConfig.js';
 
 process.env.PROPR_DEMO_MODE = 'true';
@@ -35,6 +36,7 @@ await mock.module('../src/jobs/repeatedNoticeComment.js', { namedExports: { publ
 const { handleDispatchWithDeps, prepareIntakeDispatch } = await import('../src/jobs/issueJobDispatcher.js');
 const { scanIssueRepository } = await import('../src/daemon/skippedIssueRecovery.js');
 await createIssueDispatchLedger(core.db);
+await createReviewedPlanDispatches(core.db);
 await setPersistedConfig(core.db, 'primary_processing_labels', ['AI']);
 await core.loadPrimaryProcessingLabelsFromConfig();
 after(async () => {

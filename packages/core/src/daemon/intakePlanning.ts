@@ -576,6 +576,8 @@ async function runReviewedDispatch(issue: DetectedIssue, triggers: string[], con
         let state: ReviewedPlanDispatch = resumed
             ? { ...previous, ...snapshot, occurrence, hold: undefined, heldAt: undefined, coderTaskIds: undefined,
                 ...(previous.hold ? { dispositions: undefined } : {}),
+                // Only a new occurrence may reroute an unwritten draft. Replay can reuse a cached planner response.
+                ...(previous.stage === 'draft' && !previous.plan ? { planner: undefined, peers: undefined } : {}),
                 ...(clarification ? { clarification: { original: previous.requirements, question: previous.hold! } } : {}),
                 ...(replan ? { ...recovered, stage: 'draft', planner: undefined, peers: undefined, plan: undefined, clarification: undefined, reviews: undefined, dispositions: undefined, publishParent: recovered?.commit ?? previous.commit } : {}) }
             : (unrecorded && previous ? previous : context.checkpoint ?? previous) ?? { ...snapshot, ...identity, occurrence, stage: 'draft',
@@ -647,16 +649,17 @@ async function runReviewedDispatch(issue: DetectedIssue, triggers: string[], con
         };
         if (state.hold) return await hold(state.hold);
         if (state.stage === 'coding' || state.stage === 'code-review') return null;
+        const missingPeers = 'Planning requires two eligible peer models distinct from the planner and each other.';
         // A worker replay may have a cached response for a slot whose parsed
         // findings were not saved. Only a new occurrence may replace that slot.
         if (state.stage === 'draft' || replacePeer) {
             const models = await deps.reviewedModels(state);
             if (models.unavailable) return await hold('A required planner or independent review model is unavailable.');
+            if (models.peers.length !== 2) return await hold(missingPeers);
             // Save a renewed occurrence and its replacement routes together. A
             // crash during selection must leave the old hold eligible for retry.
             await save({ planner: models.planner, peers: models.peers });
-        }
-        if (state.peers?.length !== 2) return await hold('Planning requires two eligible peer models distinct from the planner and each other.');
+        } else if (state.peers?.length !== 2) return await hold(missingPeers);
         const verifyPr = async () => {
             const { data } = await github.request('GET /repos/{owner}/{repo}/pulls/{pull_number}', { ...params, pull_number: state.pr! });
             if (data.user?.login.toLowerCase() !== bot || !data.draft || data.state !== 'open' || data.head.ref !== state.branch || data.head.sha !== state.commit

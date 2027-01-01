@@ -99,7 +99,7 @@ test('repository intake persists the reviewed specification, replays approvals a
             const pull = () => ({ number: 12, user: { login: 'app[bot]', type: 'Bot' }, state: closed ? 'closed' : 'open', draft: !ready, base: { ref: 'stable' },
                 closed_at: closed ? closedAt : null,
                 head: { ref: closedBranch ?? state?.branch, sha: closed && !head ? 'plan' : head, repo: { full_name: 'org/repo' } } });
-            let peerUnavailable = scenario === 'missing-peer';
+            let peerUnavailable = false;
             const reviewedDeps = { ...deps,
                 commentPermissions: { authorAllowed: () => true, ignored: async () => [], mayWrite: async (_repo: string, actor: string) => actor === 'author' },
                 reviewedModels: async () => ({ planner: 'planner', peers: peerUnavailable ? ['one'] : ['one','two'] }),
@@ -266,6 +266,22 @@ test('repository intake persists the reviewed specification, replays approvals a
                 await saveSettings({ planner_generation_model: '' });
                 continue;
             }
+            const retryDraft = scenario === 'missing-peer' || scenario === 'bad-plan';
+            if (retryDraft) {
+                const { AgentRegistry } = await import('../src/agents/AgentRegistry.js');
+                const { CodexAgent } = await import('../src/agents/impl/CodexAgent.js');
+                const registry = AgentRegistry.getInstance();
+                const agent = new CodexAgent({ id: 'agent', alias: 'agent', type: 'codex', enabled: true, runtime: 'docker',
+                    dockerImage: 'test', configPath: dir, supportedModels: ['one', 'two', 'old', 'new'] });
+                t.mock.method(registry, 'ensureInitialized', async () => {});
+                t.mock.method(registry, 'getAgentByAlias', (alias: string) => answered && alias === 'original' ? undefined : agent);
+                t.mock.method(registry, 'beginRoutingSession', ({ requestedAgentAlias, requestedModel }: { requestedAgentAlias: string; requestedModel: string }) => ({
+                    select: async () => ({ physicalAgentAlias: requestedAgentAlias, physicalModel: requestedModel }),
+                }));
+                reviewedDeps.reviewedModels = (await import('../src/daemon/intakePlanning.js')).reviewedModels;
+                await saveSettings({ planner_generation_model: scenario === 'missing-peer' ? 'original:one' : 'original:old',
+                    planner_peer_review_models: ['agent:one', 'agent:two'] });
+            }
             if (missingLog) {
                 const { RunCostGuard, runWithRunCostGuard } = await import('../src/budget/runCostGuard.js');
                 const { readRecordedTaskSpend } = await import('../src/budget/runCostCapStore.js');
@@ -402,6 +418,7 @@ test('repository intake persists the reviewed specification, replays approvals a
                 assert.ok(state);
                 assert.match(state.requirements, /Use the existing form/);
                 assert.doesNotMatch(state.requirements, /Untrusted/);
+                if (retryDraft) await saveSettings({ planner_generation_model: 'agent:new' });
                 if (scenario.startsWith('bad-')) {
                     assert.match(state.hold ?? '', /Retry explicitly/);
                     await retry();
@@ -414,12 +431,17 @@ test('repository intake persists the reviewed specification, replays approvals a
                     await run();
                     assert.deepEqual(spent, []);
                     assert.match(state.hold ?? '', /two eligible/);
+                    assert.equal(state.planner, undefined);
+                    assert.equal(state.peers, undefined);
                     const { completeIssueLabels } = await import('../../../src/jobs/issueJobCompletionLabels.js');
                     labels = ['AI', 'AI-processing'];
                     const completed = await completeIssueLabels({ issueRef: issue, AI_PROCESSING_TAG: 'AI-processing',
                         AI_DONE_TAG: 'AI-done', octokit: github, correlatedLogger: { info() {}, debug() {} } } as never);
                     assert.equal(completed.released, true);
                     assert.deepEqual(labels, ['AI-done']);
+                    await retry();
+                    assert.equal(state.stage, 'coding');
+                    assert.deepEqual(spent, ['draft', 'peer-review', 'peer-review', 'synthesis']);
                 } else if (scenario === 'lost-result') {
                     assert.match(state.hold ?? '', /completed but its result was lost/);
                     assert.deepEqual(spent, ['draft']);
@@ -707,6 +729,12 @@ test('repository intake persists the reviewed specification, replays approvals a
                 assert.equal(state!.pr, undefined);
                 assert.equal(state!.stage, 'draft');
                 assert.match(state!.hold!, /two eligible/);
+            }
+            if (retryDraft) {
+                assert.equal(state!.planner, 'agent:new');
+                assert.deepEqual(state!.peers, ['agent:one', 'agent:two']);
+                t.mock.restoreAll();
+                await saveSettings({ planner_generation_model: '', planner_peer_review_models: [] });
             }
             labels = ['AI'];
             comments.splice(2);

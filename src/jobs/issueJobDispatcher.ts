@@ -149,6 +149,25 @@ export async function checkpointLegacyReviewedPlan(redis: Pick<Awaited<typeof is
         throw new Error('Reviewed-plan dispatch lost its queue claim');
 }
 
+// Removing a held trigger can expose an older label. A strategy change must
+// not turn that observation into an authorized retry in either dispatch mode.
+async function mayStartOrdinaryIntake(data: IssueJobData, request: NonNullable<IssueJobData['intakePlanning']>) {
+    const { issue, triggers } = request;
+    const repository = (issue.repoOwner + '/' + issue.repoName).toLowerCase();
+    const row = await db('reviewed_plan_dispatches').where({ repository, issue: issue.number }).first('checkpoint');
+    if (!row) return true;
+    const prior: NonNullable<IssueJobData['reviewedPlan']> = JSON.parse(row.checkpoint);
+    const trigger = data.durableTriggerEventId ?? data.legacyPollEventId;
+    if (!trigger || prior.occurrence.split(':retry:')[0] === trigger || (prior.hold && !prior.heldAt)) return false;
+    const github = await getAuthenticatedOctokit();
+    const pr = prior.pr ? (await github.request('GET /repos/{owner}/{repo}/pulls/{pull_number}', {
+        owner: issue.repoOwner, repo: issue.repoName, pull_number: prior.pr,
+    })).data : await findUnrecordedPlanPr(issue, prior, github);
+    if (pr && pr.state !== 'closed' && !prior.reviewStarted) return false;
+    const closedAt = pr?.state === 'closed' ? Date.parse(pr.closed_at ?? '') : 0;
+    return reviewedTriggerAppliedAfter(issue, triggers, github, trigger, Math.max(prior.heldAt ?? 0, prior.reviewStartedAt ?? 0, closedAt));
+}
+
 export async function prepareIntakeDispatch(job: Job<IssueJobData>, isCurrent?: () => Promise<boolean>,
     reviewed: {
         planIssueIntake: typeof planIssueIntake; verifyReviewedCoder: typeof verifyReviewedCoder; queue: typeof issueQueue;
@@ -297,6 +316,8 @@ export async function prepareIntakeDispatch(job: Job<IssueJobData>, isCurrent?: 
         if (selectedRetry) await consumeIssueRetryRequest({ database: db, evidence: redisRetryOutcomeEvidence(() => queue.client) }, selectedRetry);
         return 'coder-queued';
     }
+    if (isCurrent && !await isCurrent()) return false;
+    if (!await mayStartOrdinaryIntake(job.data, request)) return false;
     if (request.strategy === 'skip-plan') {
         if (isCurrent && !await isCurrent()) return false;
         await job.updateData({ ...job.data, intakePlanning: undefined });

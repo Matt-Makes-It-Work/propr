@@ -198,7 +198,13 @@ async function processLegacyDetectedIssue(
         const timestamp = Date.now();
         const strategy = issuePlanningStrategy(issue.labels);
         const needsIntake = !pendingCommand && (strategy !== 'reviewed-plan' || !await (await import('./intakePlanning.js')).hasReviewedPlanOwner(issue));
-        if (needsIntake && strategy === 'reviewed-plan' && issue.legacyPollEventId === undefined) {
+        // A label edit can arrive after the parent has completed but while its
+        // reviewed coder still owns this trigger. Resolve the application before
+        // allowing a different strategy to dispatch ordinary work.
+        const prior = needsIntake && strategy !== 'reviewed-plan'
+            ? await db('reviewed_plan_dispatches').where({ repository: repoFullName.toLowerCase(), issue: issue.number }).first('checkpoint')
+            : undefined;
+        if (needsIntake && (strategy === 'reviewed-plan' || prior) && issue.legacyPollEventId === undefined) {
             const evidence = await readTriggerApplicationEvidence({ octokit: await getAuthenticatedOctokit(),
                 owner: issue.repoOwner, repo: issue.repoName, issueNumber: issue.number, targetLabels: [triggeringLabel], staleMarkers: allExcludeLabels });
             if (!evidence.activeApplicationId || !evidence.actor || evidence.staleSinceApplied
@@ -206,6 +212,8 @@ async function processLegacyDetectedIssue(
                 throw new Error('Cannot bind reviewed-plan intake to the authorized label application');
             issue = { ...issue, triggeredBy: evidence.actor.login, triggeredById: evidence.actor.userId, legacyPollEventId: evidence.activeApplicationId };
         }
+        if (prior && issue.legacyPollEventId && JSON.parse(prior.checkpoint).occurrence.split(':retry:')[0] === issue.legacyPollEventId)
+            return { status: 'ignored', reason: 'duplicate_delivery' };
         const receipt = await pollReceipt(redisClient, issue, !!pendingCommand);
         if (!receipt) return { status: 'ignored', reason: 'duplicate_delivery' };
         const issueJob = {
