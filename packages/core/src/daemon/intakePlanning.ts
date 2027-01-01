@@ -474,7 +474,7 @@ export async function findUnrecordedPlanPr(issue: DetectedIssue, state?: Reviewe
     return pr;
 }
 
-export async function verifiedPlanAppend(checkpoint: ReviewedPlanDispatch, actual: string,
+async function verifiedPlanAppend(checkpoint: ReviewedPlanDispatch, actual: string,
     github: Awaited<ReturnType<typeof getAuthenticatedOctokit>>, bot: string) {
     if (!checkpoint.commit || !checkpoint.plan || checkpoint.publishParent !== checkpoint.commit) return;
     const [owner, repo] = checkpoint.repository.split('/');
@@ -576,9 +576,8 @@ async function runReviewedDispatch(issue: DetectedIssue, triggers: string[], con
         const currentIds = new Set(snapshot.discussionIds);
         const removedRequirement = prior && prior.occurrence !== occurrence && prior.revision !== snapshot.revision
             && (!prior.discussionIds || prior.discussionIds.some(id => !currentIds.has(id)));
-        const clarification = resumed && !removedRequirement && previous.hold?.startsWith('Input requested:')
-            && previous.issueTitle === snapshot.issueTitle && previous.issueBody === snapshot.issueBody
-            && snapshot.requirements.startsWith(previous.requirements + '\n\n');
+        // Classify the answer against the original request whether it came from an edit or a new comment.
+        const clarification = resumed && !removedRequirement && previous.hold?.startsWith('Input requested:');
         const message = 'Reviewed plan for #' + issue.number;
         // A successful append may outlive its response. Verify it against the
         // original checkpoint before a replan discards the expected plan bytes.

@@ -439,13 +439,11 @@ async function handlePausedIssueTrigger(payload: IssuesEvent, blocker: AgentInta
 
 async function restoreReviewedPlanDraft(repository: string, pull: PullRequestEvent['pull_request'], state: ReviewedPlanDispatch) {
     const key = repository.toLowerCase();
-    let append: { commit: string; blob: string } | undefined;
     const pending = (plan?: ReviewedPlanDispatch) => plan && plan.stage !== 'code-review' && !plan.implementationHead
         && plan.repository === key && plan.issue === state.issue && plan.occurrence === state.occurrence
-        && (plan.pr === pull.number || (plan.stage === 'draft' && !plan.pr))
         && plan.branch === pull.head.ref && plan.base === state.base && plan.revision === state.revision
-        && ((plan.commit === state.commit && plan.blob === state.blob)
-            || (append && plan.commit === append.commit && plan.blob === append.blob));
+        && (plan.pr === pull.number || (!state.pr && !plan.pr && plan.stage === 'draft'
+            && plan.commit === state.commit && plan.blob === state.blob));
     if (!pull.head.sha || !state.commit || !pending(state)) return;
 
     const { detectVerifiedBotUsername } = await import('../daemon/configLoader.js');
@@ -456,30 +454,13 @@ async function restoreReviewedPlanDraft(repository: string, pull: PullRequestEve
     if (live.state !== 'open' || live.draft !== false || live.number !== pull.number || !live.node_id
         || live.user?.login.toLowerCase() !== bot.toLowerCase() || live.base.ref !== state.base
         || live.base.repo.full_name.toLowerCase() !== key || live.head.repo?.full_name.toLowerCase() !== key
-        || live.head.ref !== state.branch || live.head.sha !== pull.head.sha) return;
+        || live.head.ref !== state.branch || !live.head.sha) return;
 
-    const { reviewedPlanForPr, verifiedPlanAppend } = await import('../daemon/intakePlanning.js');
-    // Either push can reach GitHub before the worker records the new head.
-    if (live.head.sha !== state.commit && state.stage !== 'coding') {
-        if (state.stage !== 'draft' && state.stage !== 'synthesis') return;
-        append = await verifiedPlanAppend(state, live.head.sha, github, bot);
-        if (!append) return;
-    } else if (live.head.sha !== state.commit) {
-        if (!state.blob || !state.revision) return;
-        const { db } = await import('../db/connection.js');
-        const owned = await db('pr_followup_handoffs').where({
-            repository: key, pull_request: pull.number, target_repository: key, is_fork: 0,
-            branch_name: state.branch, head_ref: state.branch, base_ref: state.base,
-            head_sha: state.commit, commit_hash: live.head.sha,
-        }).whereNot('status', 'released').whereIn('phase', ['committed', 'pushed'])
-            .whereRaw("json_extract(job_data, '$.reviewedCoder.issue.number') = ?", [state.issue])
-            .whereRaw("json_extract(job_data, '$.reviewedCoder.occurrence') = ?", [state.occurrence])
-            .whereRaw("json_extract(job_data, '$.reviewedCoder.revision') = ?", [state.revision])
-            .whereRaw("json_extract(job_data, '$.reviewedCoder.commit') = ?", [state.commit])
-            .whereRaw("json_extract(job_data, '$.reviewedCoder.blob') = ?", [state.blob]).first('task_id');
-        if (!owned) return;
-    }
+    // A bound PR must stay draft even after an unexpected push. Before binding,
+    // only the published plan head identifies the PR we created.
+    if (!state.pr && (live.head.sha !== state.commit || live.head.sha !== pull.head.sha)) return;
 
+    const { reviewedPlanForPr } = await import('../daemon/intakePlanning.js');
     // Promotion persists implementationHead before marking ready, while stage can still be coding.
     if (!pending(await reviewedPlanForPr(repository, pull.number, state.branch))) return;
     await github.graphql('mutation($id:ID!){convertPullRequestToDraft(input:{pullRequestId:$id}){pullRequest{id}}}', { id: live.node_id });

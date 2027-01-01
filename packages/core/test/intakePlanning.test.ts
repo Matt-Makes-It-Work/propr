@@ -66,7 +66,7 @@ test('repository intake persists the reviewed specification, replays approvals a
             createNotificationEvent: inbox.createNotificationEvent.bind(inbox),
         } as unknown as NonNullable<Parameters<typeof planIssueIntake>[2]>;
         issue.title = 'Edited title';
-        for (const scenario of ['no-planner', 'workflow-absent', 'workflow-incomplete', 'workflow-cap', 'missing-log', 'missing-logs-hold', 'peer-cap', 'peer-timeout', 'draft-timeout', 'synthesis-timeout', 'new-scope', 'cancel-pr', 'lost-creation', 'bad-plan', 'bad-synthesis', 'bad-outline', 'bad-tests', 'ready', 'missing-peer', 'removed', 'blocked', 'needs_input', 'drift', 'cancel', 'interrupted', 'publish-crash', 'publish-crash-revision', 'invalid-review', 'lost-result', 'peer-write-error', 'both-write-error', 'publish-drift']) {
+        for (const scenario of ['no-planner', 'workflow-absent', 'workflow-incomplete', 'workflow-cap', 'missing-log', 'missing-logs-hold', 'peer-cap', 'peer-timeout', 'draft-timeout', 'synthesis-timeout', 'body-answer', 'body-scope', 'new-scope', 'cancel-pr', 'lost-creation', 'bad-plan', 'bad-synthesis', 'bad-outline', 'bad-tests', 'ready', 'missing-peer', 'removed', 'blocked', 'needs_input', 'drift', 'cancel', 'interrupted', 'publish-crash', 'publish-crash-revision', 'invalid-review', 'lost-result', 'peer-write-error', 'both-write-error', 'publish-drift']) {
             issue.title = 'Edited title';
             await db('reviewed_plan_dispatches').del();
             let state: import('../src/queue/taskQueue.types.js').ReviewedPlanDispatch | undefined;
@@ -150,9 +150,9 @@ test('repository intake persists the reviewed specification, replays approvals a
                         plan: plan.replace(/# Tests[\s\S]*/, '# Tests\n  \t\n'),
                     });
                     if (scenario === 'publish-drift') head = 'foreign';
-                    if (scenario === 'new-scope' && !answered) return JSON.stringify({ status: 'needs_input', reason: 'Which form?', dispositions: ['a','b'], plan });
+                    if (['new-scope', 'body-answer', 'body-scope'].includes(scenario) && !answered) return JSON.stringify({ status: 'needs_input', reason: 'Which form?', dispositions: ['a','b'], plan });
                     if (scenario === 'new-scope' && state?.clarification && missingScope) return '{"status":"ready"}';
-                    if (scenario === 'new-scope' && state?.clarification) return '{"scope":"changed"}';
+                    if (['new-scope', 'body-scope'].includes(scenario) && state?.clarification) return '{"scope":"changed"}';
                     return JSON.stringify({ scope: 'clarification', status: !answered && scenario === 'removed' ? 'blocked' : !answered && ['blocked','needs_input'].includes(scenario) ? scenario : 'ready',
                         dispositions: ['checked one','checked two'], reason: 'decision', plan: scenario === 'cancel-pr' ? plan + '\nNew objective' : scenario.startsWith('publish-crash') && !answered ? plan + '\nVerify input.' : plan });
                 },
@@ -609,6 +609,23 @@ test('repository intake persists the reviewed specification, replays approvals a
                 assert.equal(opened, 1);
                 editedAt = null;
                 changedScope = false;
+            }
+            if (scenario === 'body-answer' || scenario === 'body-scope') {
+                const previous = state!;
+                editedAt = new Date(previous.heldAt! + 1).toISOString();
+                await retry();
+                assert.deepEqual(spent.slice(4), ['synthesis']);
+                assert.equal(state!.pr, previous.pr);
+                assert.equal(opened, 1);
+                assert.deepEqual(state!.reviews, previous.reviews);
+                assert.match(state!.requirements, /Include a policy check/);
+                if (scenario === 'body-answer') assert.equal(state!.stage, 'coding');
+                else {
+                    assert.match(state!.hold!, /Scope changed/);
+                    assert.equal(state!.clarification?.original, previous.requirements);
+                    assert.equal(state!.clarification?.question, previous.hold);
+                }
+                editedAt = null;
             }
             if (scenario === 'new-scope') {
                 comments.push({ body: 'Use the new access policy.', user: { login: 'author', type: 'User' } });

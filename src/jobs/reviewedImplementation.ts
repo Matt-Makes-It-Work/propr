@@ -1,5 +1,5 @@
 import {
-    getAuthenticatedOctokit, issueQueue, isAutoUltrafixOnOpenEnabledForRepository, loadPrReviewModel,
+    detectVerifiedBotUsername, getAuthenticatedOctokit, issueQueue, isAutoUltrafixOnOpenEnabledForRepository, loadPrReviewModel,
     loadPrReviewUsePanel, loadUltrafixReviewPanelSettings,
     db, logger, promoteReviewedImplementation, verifyReviewedCoder, reviewedPlanForPr,
     readTriggerApplicationEvidence, recoverCiFailureFollowups, type CommentJobData,
@@ -13,7 +13,7 @@ import { redisClient } from './issueJob/config.js';
 export async function finishReviewedImplementation(job: CommentJobData, head: string, assertCurrent: () => Promise<void>, worktree: string) {
     const { issue, triggers, occurrence, revision, commit, blob } = job.reviewedCoder!;
     const repository = (job.repoOwner + '/' + job.repoName).toLowerCase();
-    const plan = await reviewedPlanForPr(repository, job.pullRequestNumber);
+    let plan = await reviewedPlanForPr(repository, job.pullRequestNumber);
     if (!plan?.reviewStarted) {
         await promoteReviewedImplementation(job, head, undefined, assertCurrent, async (state, sha) => {
             const { checkReviewedCommit } = await import('./reviewedCoderChecks.js');
@@ -28,7 +28,9 @@ export async function finishReviewedImplementation(job: CommentJobData, head: st
             .where({ repository, issue: issue.number, checkpoint: JSON.stringify(state) })
             .update({ checkpoint: JSON.stringify({ ...state, reviewStarted: true, reviewStartedAt: Date.now() }) }))
             throw new Error('Reviewed implementation changed before issue completion');
-    } else if (plan.stage !== 'code-review' || plan.implementationHead !== head || plan.issue !== issue.number
+        plan = state;
+    } else if (plan.stage !== 'code-review' || plan.hold || plan.repository !== repository || plan.pr !== job.pullRequestNumber
+        || plan.implementationHead !== head || plan.issue !== issue.number || repository !== (issue.repoOwner + '/' + issue.repoName).toLowerCase()
         || plan.branch !== job.branchName || plan.occurrence !== occurrence || plan.revision !== revision
         || plan.commit !== commit || plan.blob !== blob) throw new Error('Reviewed implementation receipt changed');
 
@@ -45,15 +47,21 @@ export async function finishReviewedImplementation(job: CommentJobData, head: st
         const { data } = await github.request('GET /repos/{owner}/{repo}/issues/{issue_number}', { ...target, issue_number: issue.number });
         return data.state === 'open' ? data.labels.map(label => typeof label === 'string' ? label : label.name) : [];
     };
+    const { base } = plan;
     const stillApplies = async () => {
         await assertCurrent();
         const current = await labels();
         if (!current.includes(trigger) || triggers.some(name => current.includes(name + '-cancelled'))) return false;
-        if (!issue.legacyPollEventId) return true;
-        const evidence = await readTriggerApplicationEvidence({ octokit: github, ...target, issueNumber: issue.number,
-            targetLabels: [trigger], staleMarkers: triggers.flatMap(name => [name + '-processing', name + '-cancelled']) });
-        if (!evidence.activeApplicationId && !evidence.staleSinceApplied) throw new Error('Cannot verify the reviewed issue trigger');
-        return !evidence.staleSinceApplied && evidence.activeApplicationId === issue.legacyPollEventId;
+        if (issue.legacyPollEventId) {
+            const evidence = await readTriggerApplicationEvidence({ octokit: github, ...target, issueNumber: issue.number,
+                targetLabels: [trigger], staleMarkers: triggers.flatMap(name => [name + '-processing', name + '-cancelled']) });
+            if (!evidence.activeApplicationId && !evidence.staleSinceApplied) throw new Error('Cannot verify the reviewed issue trigger');
+            if (evidence.staleSinceApplied || evidence.activeApplicationId !== issue.legacyPollEventId) return false;
+        }
+        // Adding -done withdraws admission, so verify the PR independently until the trigger is released.
+        await assertImplementationPr(job, head, base);
+        await assertCurrent();
+        return true;
     };
     const log = logger.withCorrelation(job.correlationId);
     const completion = await completeIssueLabels({
@@ -62,10 +70,27 @@ export async function finishReviewedImplementation(job: CommentJobData, head: st
         reviewedImplementationLabels: await labels(), correlatedLogger: log, stillApplies,
     });
     if (completion.superseded) {
-        log.info({ occurrence, issueNumber: issue.number }, 'Reviewed issue completion no longer owns the trigger');
+        // Withdrawal is not proof that a previous attempt released the trigger.
+        const current = await labels();
+        if (!current.includes(done) || triggers.some(name => current.includes(name + '-cancelled')))
+            throw new Error('Reviewed issue completion was withdrawn');
+        await assertImplementationPr(job, head, base);
+        await assertCurrent();
         return;
     }
     if (!completion.published || !completion.released) throw new Error('Reviewed issue completion is still pending');
+}
+
+async function assertImplementationPr(job: CommentJobData, head: string, base: string) {
+    const { repoOwner: owner, repoName: repo, pullRequestNumber } = job;
+    const repository = (owner + '/' + repo).toLowerCase();
+    const github = await getAuthenticatedOctokit();
+    const bot = await detectVerifiedBotUsername();
+    const { data: pr } = await github.request('GET /repos/{owner}/{repo}/pulls/{pull_number}', { owner, repo, pull_number: pullRequestNumber });
+    if (pr.number !== pullRequestNumber || pr.state !== 'open' || pr.draft || pr.user?.login.toLowerCase() !== bot.toLowerCase()
+        || pr.head.sha !== head || pr.head.ref !== job.branchName || pr.head.repo?.full_name.toLowerCase() !== repository
+        || pr.base.ref !== base || pr.base.repo.full_name.toLowerCase() !== repository)
+        throw new Error('Reviewed implementation PR changed');
 }
 
 async function startImplementationReview(job: CommentJobData, head: string, assertCurrent: () => Promise<void>) {
@@ -82,7 +107,7 @@ async function startImplementationReview(job: CommentJobData, head: string, asse
         return true;
     };
     const enabled = await isAutoUltrafixOnOpenEnabledForRepository(owner, repo);
-    const { pr } = await verifyReviewedCoder(job, head);
+    const { pr, state } = await verifyReviewedCoder(job, head);
     const markerKey = autoOpenMarker(owner, repo, pullRequestNumber);
     if (await reviewQueued() || await redisClient.get(markerKey) === head) {
         await assertCurrent();
@@ -109,9 +134,7 @@ async function startImplementationReview(job: CommentJobData, head: string, asse
             return;
         }
     }
-    const github = await getAuthenticatedOctokit();
-    const current = (await github.request('GET /repos/{owner}/{repo}/pulls/{pull_number}', { owner, repo, pull_number: pullRequestNumber })).data;
-    if (current.state !== 'open' || current.draft || current.head.sha !== head) throw new Error('Implementation changed before review');
+    await assertImplementationPr(job, head, state.base);
     await assertCurrent();
     await issueQueue.add('processPullRequestComment', {
         repoOwner: owner, repoName: repo, pullRequestNumber, correlationId: jobId, branchName: job.branchName,

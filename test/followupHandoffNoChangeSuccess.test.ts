@@ -37,7 +37,12 @@ const KEY = { repository: 'acme/widgets', pull_request: 7 };
 const LOCK = 'lock:pr:acme:widgets:7';
 const ANALYSIS = 'The widget already validates its input; no correction was needed.';
 
-const implementationPr = { state: 'open', draft: false, head: { sha: '' }, labels: [{ name: 'No-Auto-Ultrafix' }] };
+const implementationPr = {
+    number: KEY.pull_request, state: 'open', draft: false, user: { login: 'ProPR' }, labels: [{ name: 'No-Auto-Ultrafix' }],
+    head: { ref: BRANCH, sha: '', repo: { full_name: KEY.repository } },
+    base: { ref: 'main', repo: { full_name: KEY.repository } },
+};
+const readImplementationPr = mock.fn(() => implementationPr);
 const promote = mock.fn(async () => {});
 const reviews = new Map<string, { name: string; data: Record<string, unknown> }>();
 await database.schema.createTable('reviewed_plan_dispatches', table => {
@@ -65,6 +70,7 @@ await mock.module('@propr/core', {
     namedExports: {
         ...core,
         db: database,
+        detectVerifiedBotUsername: async () => 'propr',
         promoteReviewedImplementation: promote,
         verifyReviewedCoder: async () => {
             if (labels.has('AI-done')) throw new Error('no longer current');
@@ -79,7 +85,7 @@ await mock.module('@propr/core', {
         loadPrReviewUsePanel: usePanel,
         loadUltrafixReviewPanelSettings: async () => ({ panelSize: 2, models: ['codex:a', 'claude:b'], excludeAuthor: true }),
         getAuthenticatedOctokit: async () => ({ request: async (route: string, args: { labels?: string[], name?: string }) => {
-            if (route.includes('/pulls/')) return { data: implementationPr };
+            if (route.includes('/pulls/')) return { data: readImplementationPr() };
             if (failLabel && failLabel === (args.labels?.[0] ?? args.name)) throw new Error('Label API unavailable');
             if (route.startsWith('POST')) {
                 assert.equal(reviews.size, 1);
@@ -540,8 +546,8 @@ async function pushedReviewedImplementation() {
     failLabel = undefined;
     const h = await createHarness();
     const exited = await exitAgent(h, true);
-    const job = { ...JSON.parse(exited.job_data), reviewedCoder: { commit: exited.head_sha, occurrence: '100',
-        issue: { number: 42, labels: ['AI'], legacyPollEventId: '100' }, triggers: ['AI'] } };
+    const job = { ...JSON.parse(exited.job_data), branchName: BRANCH, reviewedCoder: { commit: exited.head_sha, occurrence: '100',
+        issue: { repoOwner: 'acme', repoName: 'widgets', number: 42, labels: ['AI'], legacyPollEventId: '100' }, triggers: ['AI'] } };
     await writeFile(path.join(h.fx.wt, 'implementation.txt'), 'implemented');
     git(h.fx.wt, 'add', '.');
     git(h.fx.wt, 'commit', '-m', 'Implementation');
@@ -549,6 +555,7 @@ async function pushedReviewedImplementation() {
     const head = implementationPr.head.sha = git(h.fx.wt, 'rev-parse', 'HEAD');
     await database(PR_FOLLOWUP_HANDOFFS_TABLE).where(KEY).update({ job_data: JSON.stringify(job), phase: 'pushed', commit_hash: head });
     await database('reviewed_plan_dispatches').insert({ repository: 'acme/widgets', issue: 42, checkpoint: JSON.stringify({
+        repository: KEY.repository, pr: KEY.pull_request, base: 'main',
         issue: 42, stage: 'code-review', branch: job.branchName, occurrence: '100', commit: exited.head_sha, implementationHead: head,
     }) });
     return { h, job, head };
@@ -640,4 +647,45 @@ test('reviewed completion retries failed label writes from the pushed handoff wi
     assert.deepEqual([...labels], ['AI-done']);
     assert.deepEqual(h.stateManager.transitions, ['completed']);
     assert.equal(await loadFollowupHandoff({ database }, KEY), undefined);
+});
+
+test('reviewed completion checks the live PR before each outstanding label write on replay', async () => {
+    const { h } = await pushedReviewedImplementation();
+    recoveredCi.mock.mockImplementationOnce(async () => { throw new Error('interrupted after startup'); });
+    const recover = () => recoverInterruptedFollowupHandoffs(h.deps as never);
+    assert.equal((await recover()).errors, 1);
+    assert.equal((await loadPlan()).reviewStarted, true);
+    labels.delete('AI');
+    assert.equal((await recover()).errors, 1);
+    assert.deepEqual(h.octokit.mutations, []);
+    labels.add('AI');
+    labels.add('AI-cancelled');
+    assert.equal((await recover()).errors, 1);
+    assert.deepEqual(h.octokit.mutations, []);
+    labels.delete('AI-cancelled');
+    const { head, base } = implementationPr;
+    for (const change of [
+        { state: 'closed' }, { draft: true }, { number: 8 }, { user: { login: 'someone-else' } },
+        { head: { ...head, ref: 'another-branch' } }, { head: { ...head, sha: 'another-head' } },
+        { head: { ...head, repo: { full_name: 'fork/widgets' } } },
+        { base: { ...base, ref: 'other-base' } }, { base: { ...base, repo: { full_name: 'other/widgets' } } },
+    ]) {
+        readImplementationPr.mock.mockImplementationOnce(() => ({ ...implementationPr, ...change }));
+        const result = await recover();
+        assert.deepEqual(writes, [], JSON.stringify(change));
+        assert.equal(result.errors, 1);
+        assert.deepEqual(h.octokit.mutations, []);
+    }
+    readImplementationPr.mock.mockImplementationOnce(() => ({ ...implementationPr, state: 'closed' }), readImplementationPr.mock.callCount() + 1);
+    assert.equal((await recover()).errors, 1);
+    assert.deepEqual(writes, ['AI-done']);
+
+    // The trigger release already landed before the worker lost its response.
+    labels.delete('AI');
+    readImplementationPr.mock.mockImplementationOnce(() => ({ ...implementationPr, state: 'closed' }));
+    assert.equal((await recover()).errors, 1);
+    assert.deepEqual(h.octokit.mutations, []);
+    assert.equal((await recover()).published, 1);
+    assert.deepEqual(writes, ['AI-done']);
+    assert.equal(enqueueReview.mock.callCount(), 1);
 });
