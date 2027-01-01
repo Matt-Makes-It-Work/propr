@@ -337,7 +337,7 @@ export interface AgentExecutionParams {
 }
 
 
-export async function resolveAndExecuteAgent(params: AgentExecutionParams): Promise<{ claudeResult: ClaudeCodeResponse; agentType: string }> {
+export async function resolveAndExecuteAgent(params: AgentExecutionParams): Promise<{ claudeResult: ClaudeCodeResponse; agentType: string; finalMessage: string }> {
     const { llm, worktreePath, branchName, prompt, pullRequestNumber, repoOwner, repoName, taskId, stateManager, correlatedLogger, githubToken, redisClient, reasoningLevel } = params;
 
     const registry = AgentRegistry.getInstance();
@@ -400,6 +400,8 @@ export async function resolveAndExecuteAgent(params: AgentExecutionParams): Prom
     }, execute) : runWithNetworkPolicy({ workflow: params.repositoryWorkflow, taskId, correlatedLogger }, execute));
     // One id for this execution, so the success path and a later failure handler record it once.
     agentResult.executionId ??= randomUUID();
+    // Completion evidence belongs to the final response, even when publication picks an earlier message.
+    const finalMessage = agentResult.summary ?? '';
     // Decline lines are taken out of the final message before any summary is chosen from it.
     const declined = extractDeclinedFindings(agentResult.summary);
     if (declined.reports.length > 0) agentResult.summary = declined.prose;
@@ -418,5 +420,6 @@ export async function resolveAndExecuteAgent(params: AgentExecutionParams): Prom
             ...(validated.reports.length > 0 && { validatedFindings: validated.reports }),
         },
         agentType: agent.config.type,
+        finalMessage,
     };
 }

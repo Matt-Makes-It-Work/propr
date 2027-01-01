@@ -602,6 +602,31 @@ test('grouping another failed check before pickup preserves only the admitted CI
     assert.doesNotMatch(launches[0].prompt, /GroupedTypecheck/);
 });
 
+test('the pinned implementation review launches its configured panel without a single review model', async t => {
+    const identity = { repository: 'acme/web', issue: 10 };
+    const head = '4b79523';
+    t.after(async () => {
+        await db('reviewed_plan_dispatches').where(identity).delete();
+        await setPersistedConfig(db, 'pr_review_use_panel', false);
+        await setPersistedConfig(db, 'ultrafix_review_panel_size', 1);
+        await setPersistedConfig(db, 'ultrafix_review_models', []);
+    });
+    await db('reviewed_plan_dispatches').insert({ ...identity, pr: 42, branch: 'feature',
+        checkpoint: JSON.stringify({ stage: 'code-review', branch: 'feature', implementationHead: head }) });
+    await setPersistedConfig(db, 'pr_review_use_panel', true);
+    await setPersistedConfig(db, 'ultrafix_review_panel_size', 2);
+    await setPersistedConfig(db, 'ultrafix_review_models', ['codex:gpt-6.3-astra', 'antigravity:antigravity-gemini-3.8-flash']);
+    t.mock.method(registry, 'beginRoutingSession', ({ requestedAgentAlias, requestedModel }) => ({
+        select: async () => ({ physicalAgentAlias: requestedAgentAlias, physicalModel: requestedModel }),
+        analyze: agents.find(agent => agent.config.alias === requestedAgentAlias)!.analyze,
+    }));
+    const job = jobFor(postComment('Review the implemented plan and its tests.'));
+    Object.assign(job.data, { commandMode: 'review', reviewedImplementationHead: head, llm: null });
+    assert.equal((await run(job)).status, 'complete');
+    assert.deepEqual(reviewLaunches.map(item => item.model).sort(), [ANTIGRAVITY.model, CODEX.model].sort());
+    assert.deepEqual(launched(), []);
+});
+
 for (const drift of ['queued resume', 'initial validation', 'before launch']) {
     test('skipping a pinned UltraFix review clears the stale loop on drift at ' + drift, async t => {
         const { startLoop, loadState } = await import('../src/jobs/ultrafixOrchestrationService.js');

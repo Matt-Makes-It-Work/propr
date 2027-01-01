@@ -31,6 +31,13 @@ mock.module('../src/jobs/repositoryValidationEvent.js', {
         },
     },
 });
+const core = await import('@propr/core');
+let selectorDeps: Parameters<typeof core.applyRunSummarySelection>[2];
+mock.module('@propr/core', { namedExports: {
+    ...core,
+    applyRunSummarySelection: (...[result, context]: Parameters<typeof core.applyRunSummarySelection>) =>
+        core.applyRunSummarySelection(result, context, selectorDeps),
+} });
 const { generateSummaryTitle, resolveAndExecuteAgent } = await import('../src/jobs/prCommentAgentUtils.js');
 const { buildCompletionComment } = await import('../src/jobs/prCompletionComment.js');
 const { AgentRegistry } = await import('@propr/core');
@@ -379,6 +386,48 @@ test('PR follow-ups carry the structured validation result and record it on the 
     });
     assert.deepStrictEqual(claudeResult.repositoryValidationResult, repositoryValidationResult);
     assert.deepStrictEqual(validationEvents, [{ taskId: 'task-pr-structured', result: repositoryValidationResult }]);
+});
+
+test('reviewed completion uses final evidence even when publication selects an earlier message', async t => {
+    const { reviewedCompletionGap } = await import('../src/jobs/reviewedCoderChecks.js');
+    const issue = '## Acceptance criteria\n- Implement the form';
+    const report = 'Tests: passed — npm test\n- AC1: met — src/form.ts';
+    const description = 'Implemented the form.';
+    const cases = {
+        complete: { earlier: description, final: report, expected: undefined },
+        failed: { earlier: report, final: report.replace('passed', 'failed'), expected: 'Missing or unsuccessful test results' },
+        blocked: { earlier: report, final: report + '\nPROPR_BLOCKED: missing credentials', expected: 'Agent reported a blocker' },
+        unfinished: { earlier: description, final: report, expected: 'Agent execution was incomplete' },
+    };
+    selectorDeps = {
+        loadSettings: async () => ({ enabled: true, agent_alias: 'test-selector' }),
+        resolveModel: async () => 'test-selector',
+        runAnalysis: async ({ executionType, taskId }) => executionType === 'summary-selection'
+            ? JSON.stringify({ index: 1, unfinished: taskId === 'unfinished' }) : 'Implement the form',
+    };
+    t.after(() => { selectorDeps = undefined; });
+    const registry = AgentRegistry.getInstance();
+    const agent = {
+        config: { alias: 'claude', type: 'claude', enabled: true, defaultModel: 'claude-sonnet-test' },
+        executeTask: async ({ taskId }: { taskId: keyof typeof cases }) => ({
+            success: true, modelUsed: 'test', executionTimeMs: 1, summary: cases[taskId].final,
+            conversationLog: [{ type: 'item.completed', item: { type: 'agent_message', text: cases[taskId].earlier } }],
+            repositoryValidationResult: { overall: 'passed', commands: [{ index: 0, command: 'npm test', status: 'passed', verified: true }] },
+        }),
+    };
+    t.mock.method(registry, 'ensureInitialized', async () => undefined);
+    t.mock.method(registry, 'getDefaultAgent', () => agent);
+    t.mock.method(registry, 'getAgentByAlias', () => agent);
+    for (const [taskId, { earlier, expected }] of Object.entries(cases)) {
+        const { claudeResult, finalMessage } = await resolveAndExecuteAgent({
+            llm: null, worktreePath: '/tmp/worktree', branchName: 'feature', prompt: 'Implement the form',
+            pullRequestNumber: 46, repoOwner: 'org', repoName: 'app', taskId, applyRepositoryWorkflow: true,
+            stateManager: { updateTaskState: async () => undefined, getTaskState: async () => ({ state: 'processing' }) } as never,
+            correlatedLogger: logger as never, githubToken: 'token', redisClient: {} as never,
+        });
+        assert.equal(claudeResult.summary, earlier);
+        assert.equal(reviewedCompletionGap(claudeResult, issue, 1, finalMessage), expected);
+    }
 });
 
 test('out-of-scope executions with terminal task IDs bypass workflow admission and cancellation', async (t) => {

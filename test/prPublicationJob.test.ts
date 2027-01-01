@@ -1,6 +1,6 @@
 import { parentExecutionMarker, parentScopeFromCommentJob, runWithAgentAdmissionParent, currentAgentAdmissionNesting } from '../packages/core/src/agents/agentRunNesting.js';
 import assert from 'node:assert/strict';
-import { agentFinalMessage, blockerReportPrompt, detectBlockerReport } from '../packages/core/src/workflow/blockerReport.js';
+import { agentFinalMessage, blockerReportPrompt, parseBlockerReport } from '../packages/core/src/workflow/blockerReport.js';
 import { resolveAgentTerminationReason } from '../packages/core/src/agents/termination.js';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -123,7 +123,7 @@ await mock.module('../src/jobs/runCostCap.js', { namedExports: {
 } });
 await mock.module('@propr/core', { namedExports: {
     parentScopeFromCommentJob, runWithAgentAdmissionParent,
-    agentFinalMessage, blockerReportPrompt, detectBlockerReport, resolveAgentTerminationReason,
+    agentFinalMessage, blockerReportPrompt, parseBlockerReport, resolveAgentTerminationReason,
     reviewedPlanForPr: async () => undefined, createHooklessGit: () => ({}),
     verifyReviewedCoder: async () => ({ pr: (await octokit.request('GET /pull', {})).data, state: { issueBody: '## Acceptance criteria\n- Implement the feature' }, prompt: 'Implement the plan' }),
     preventWithdrawnJob: async () => null,
@@ -783,7 +783,8 @@ test('PR follow-up publication receives the preview settings restricted by the r
 test('a reviewed coder cannot publish an unmet criterion despite successful exit', async () => {
     const request = job();
     Object.assign(request.data, { reviewedCoder: { commit: 'plan' }, llm: 'model', comments: [] });
-    agentResult = { claudeResult: { success: true, summary: 'Tests: passed — npm test\n- AC1: not met — missing code' }, agentType: 'agent' };
+    agentResult = { claudeResult: { success: true, summary: 'Tests: passed — npm test\n- AC1: met — implementation.ts' },
+        finalMessage: 'Tests: passed — npm test\n- AC1: not met — missing code', agentType: 'agent' };
     await assert.rejects(processPullRequestCommentJob(request as never), /Unmet or undocumented acceptance criteria: AC1/);
     assert.ok(!postExecutionParams);
 });
@@ -791,7 +792,8 @@ test('a reviewed coder cannot publish an unmet criterion despite successful exit
 test('a reviewed coder retains its pushed handoff on live publication failure and skips execution after recovery', async () => {
     const request = job();
     Object.assign(request.data, { reviewedCoder: { commit: 'plan' }, llm: 'model', comments: [] });
-    agentResult = { claudeResult: { success: true, summary: 'Tests: passed — npm test\n- AC1: met — implementation.ts' }, agentType: 'agent' };
+    agentResult = { claudeResult: { success: true, summary: 'Implemented the reviewed plan.' },
+        finalMessage: 'Tests: passed — npm test\n- AC1: met — implementation.ts', agentType: 'agent' };
     onAgentExitedCheckpoint = async state => {
         Object.assign(state, { followupHandoff: { phase: 'pushed', agent_completed: 1, commit_hash: 'implementation' } });
     };

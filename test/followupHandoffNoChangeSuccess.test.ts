@@ -55,6 +55,8 @@ const loadPlan = async () => {
     const row = await database('reviewed_plan_dispatches').first();
     return row && JSON.parse(row.checkpoint);
 };
+const reviewModel = mock.fn(async () => 'reviewer');
+const usePanel = mock.fn(async () => false);
 const recoveredCi = mock.fn(async (_owner: string, _repo: string, _pr: number, _head: string) => {
     assert.equal((await loadPlan()).reviewStarted, true);
 });
@@ -73,7 +75,9 @@ await mock.module('@propr/core', {
         reviewedIssueAwaitingImplementation: async () => false,
         readTriggerApplicationEvidence: async () => ({ activeApplicationId: application, staleSinceApplied: false }),
         isAutoUltrafixOnOpenEnabledForRepository: async () => true,
-        loadPrReviewModel: async () => 'reviewer',
+        loadPrReviewModel: reviewModel,
+        loadPrReviewUsePanel: usePanel,
+        loadUltrafixReviewPanelSettings: async () => ({ panelSize: 2, models: ['codex:a', 'claude:b'], excludeAuthor: true }),
         getAuthenticatedOctokit: async () => ({ request: async (route: string, args: { labels?: string[], name?: string }) => {
             if (route.includes('/pulls/')) return { data: implementationPr };
             if (failLabel && failLabel === (args.labels?.[0] ?? args.name)) throw new Error('Label API unavailable');
@@ -577,6 +581,26 @@ test('a failed post-push promotion resumes with the recorded SHA and starts the 
     application = '100';
     await finishReviewedImplementation(job, head, async () => {}, h.fx.wt);
     assert.deepEqual(writes, ['AI-done', 'remove:AI', 'remove:AI'], 'resume between adding done and removing the original trigger');
+});
+
+test('panel-only review survives a lost enqueue response without a second startup', async () => {
+    const { h, job, head } = await pushedReviewedImplementation();
+    reviewModel.mock.mockImplementationOnce(async () => '');
+    usePanel.mock.mockImplementationOnce(async () => true);
+    enqueueReview.mock.mockImplementationOnce(async (name, data, options) => {
+        reviews.set(options.jobId, { name, data });
+        throw new Error('Queue reply lost');
+    });
+    const { finishReviewedImplementation } = await import('../src/jobs/reviewedImplementation.js');
+    await assert.rejects(finishReviewedImplementation(job, head, async () => {}, h.fx.wt), /Queue reply lost/);
+    assert.equal((await loadPlan()).reviewStarted, undefined);
+    const review = [...reviews.values()][0].data;
+    assert.equal(review.reviewedImplementationHead, head);
+    assert.equal(review.commandMode, 'review');
+    assert.equal(review.requestedModels, undefined);
+    await finishReviewedImplementation(job, head, async () => {}, h.fx.wt);
+    assert.equal((await loadPlan()).reviewStarted, true);
+    assert.equal(enqueueReview.mock.callCount(), 1);
 });
 
 test('reviewed completion retries failed label writes from the pushed handoff without requeuing review', async () => {

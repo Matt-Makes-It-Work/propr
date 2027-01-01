@@ -1,5 +1,5 @@
 import {
-    agentFinalMessage, blockerReportPrompt, detectBlockerReport, repositoryWorkflowPrompt, resolveAgentTerminationReason,
+    agentFinalMessage, blockerReportPrompt, parseBlockerReport, repositoryWorkflowPrompt, resolveAgentTerminationReason,
     type ClaudeCodeResponse, type ResolvedRepositoryWorkflow, type verifyReviewedCoder,
 } from '@propr/core';
 import { evaluateAcceptanceCriteria, extractAcceptanceCriteria, topLevelMarkerLineIndexes } from '@propr/shared';
@@ -18,10 +18,12 @@ export function reviewedCoderPrompt(options: Pick<PromptOptions, 'pullRequestNum
 }
 
 /** The durable handoff records success only after validating the original agent response. */
-export function reviewedCompletionGap(result: ClaudeCodeResponse, issueBody: string | undefined, requiredChecks: number): string | undefined {
+export function reviewedCompletionGap(
+    result: ClaudeCodeResponse, issueBody: string | undefined, requiredChecks: number,
+    message = result.summarySelection ? '' : result.finalResult?.result || agentFinalMessage(result),
+): string | undefined {
     if (!result.success || result.unfinishedReason || resolveAgentTerminationReason(result)) return 'Agent execution was incomplete';
-    const message = result.finalResult?.result || agentFinalMessage(result);
-    if (detectBlockerReport(result, true) || detectBlockerReport({ success: true, summary: message }, true)) return 'Agent reported a blocker';
+    if (parseBlockerReport(message)) return 'Agent reported a blocker';
     const validation = result.repositoryValidationResult;
     if ((requiredChecks && !validation) || (validation && (validation.overall !== 'passed'
         || validation.commands.length !== requiredChecks

@@ -1,5 +1,6 @@
 import {
     getAuthenticatedOctokit, issueQueue, isAutoUltrafixOnOpenEnabledForRepository, loadPrReviewModel,
+    loadPrReviewUsePanel, loadUltrafixReviewPanelSettings,
     db, logger, promoteReviewedImplementation, verifyReviewedCoder, reviewedPlanForPr,
     readTriggerApplicationEvidence, recoverCiFailureFollowups, type CommentJobData,
 } from '@propr/core';
@@ -98,10 +99,15 @@ async function startImplementationReview(job: CommentJobData, head: string, asse
         if (!optedOut(current.pr.labels) && await isAutoUltrafixOnOpenEnabledForRepository(owner, repo))
             throw new Error('Automatic review startup was not confirmed on the implementation head');
     }
-    const llm = await loadPrReviewModel();
+    const llm = await loadPrReviewModel() || null;
     if (!llm) {
-        await assertCurrent();
-        return;
+        // An enabled panel can provide its own reviewers. Leave selection and
+        // author exclusion to the normal review worker on the pinned head.
+        const panel = await loadPrReviewUsePanel() ? await loadUltrafixReviewPanelSettings() : null;
+        if (!panel || panel.panelSize < 2 || !panel.models.length) {
+            await assertCurrent();
+            return;
+        }
     }
     const github = await getAuthenticatedOctokit();
     const current = (await github.request('GET /repos/{owner}/{repo}/pulls/{pull_number}', { owner, repo, pull_number: pullRequestNumber })).data;

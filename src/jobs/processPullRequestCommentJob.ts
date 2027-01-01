@@ -475,7 +475,7 @@ async function executeProcessing(params: ExecuteProcessingParams): Promise<JobRe
         const { worktreePath, branchName } = state.worktreeInfo;
         // An allowed `needsWrite` plugin command's single-use write grant is consumed by this run only.
         const commandExtensionBase = await pluginCommandRunExtensionBase(job.data.pluginCommand, undefined, taskId);
-        const { claudeResult, agentType } = await runWithJobAgentCapacity(agentCapacity, () => resolveAndExecuteAgent({
+        const { claudeResult, agentType, finalMessage } = await runWithJobAgentCapacity(agentCapacity, () => resolveAndExecuteAgent({
             llm, worktreePath, branchName, prompt, pinnedAgent: job.data.ultrafixMeta?.pins?.fixer,
             pullRequestNumber, repoOwner, repoName, stateManager, correlatedLogger, githubToken: githubToken.token, taskId, redisClient,
             reasoningLevel: job.data.reasoningLevel, repositoryWorkflow, applyRepositoryWorkflow: true, expectedRuntime: agentRuntime,
@@ -496,7 +496,7 @@ async function executeProcessing(params: ExecuteProcessingParams): Promise<JobRe
         }));
         state.claudeResult = claudeResult;
         const gap = reviewed && (await import('./reviewedCoderChecks.js')).reviewedCompletionGap(
-            claudeResult, reviewed.state.issueBody, repositoryWorkflow?.config.validation?.length ?? 0,
+            claudeResult, reviewed.state.issueBody, repositoryWorkflow?.config.validation?.length ?? 0, finalMessage,
         );
         const completed = claudeResult.success === true && !gap;
         await markExecutionHandoffAgentExited(state, completed, completed ? noChangeAnalysisSummary(claudeResult) : null);
