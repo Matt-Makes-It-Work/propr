@@ -162,7 +162,9 @@ test('repository intake persists the reviewed specification, replays approvals a
                     return JSON.stringify({ scope: 'clarification', status: !answered && scenario === 'removed' ? 'blocked' : !answered && ['blocked','needs_input'].includes(scenario) ? scenario : 'ready',
                         dispositions: ['checked one','checked two'], reason: 'decision', plan: scenario === 'cancel-pr' ? plan + '\nNew objective' : scenario.startsWith('publish-crash') && !answered ? plan + '\nVerify input.' : plan });
                 },
-                getAuthenticatedOctokit: async () => ({ paginate: (route: string) => route.endsWith('/pulls') ? [] : github.paginate(),
+                getAuthenticatedOctokit: async () => ({ paginate: (route: string) => route.endsWith('/pulls')
+                    ? [{ head: { ref: '1/reviewed-planner-docs', repo: { full_name: 'org/repo' } }, base: { ref: 'docs' }, user: { login: 'maintainer' } }]
+                    : github.paginate(),
                     graphql: async (_query: string, {input}: {input: {expectedHeadOid: string; fileChanges: { additions: {path: string}[] }}}) => {
                         if (_query.includes('convertPullRequestToDraft')) {
                             assert.equal(ready, true);

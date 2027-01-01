@@ -830,11 +830,6 @@ async function runReviewedDispatch(issue: DetectedIssue, triggers: string[], con
                         await guard();
                         await github.request('POST /repos/{owner}/{repo}/git/refs', { ...params, ref: 'refs/heads/' + state.branch, sha: state.commit! });
                     }
-                    // Also fence PRs created before issue-scoped checkpoints existed.
-                    const open = await github.paginate('GET /repos/{owner}/{repo}/pulls', { ...params, state: 'open' });
-                    if (open.some(other => other.head.repo?.full_name.toLowerCase() === repository
-                        && other.head.ref.startsWith(issue.number + '/reviewed-plan') && other.head.ref !== state.branch))
-                        throw new Error('Another reviewed-plan PR already exists for this issue');
                     if (await ref(state.branch) !== state.commit) throw new Error('Plan branch has drifted');
                     await guard();
                     pr = (await openIssuePullRequest<{ data: PlanPull }>(github, params, state.branch, state.base,
