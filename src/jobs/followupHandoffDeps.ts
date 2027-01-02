@@ -185,16 +185,20 @@ export async function resolveHandoffRedis(deps: Pick<FollowupHandoffRecoveryDeps
     return { redis: (url ? new Redis(url, options) : new Redis(options)) as unknown as HandoffRedis, ownRedis: true };
 }
 
+export function createRecoveryGitOps(getOctokit: () => Promise<HandoffOctokit> = () => getAuthenticatedOctokit() as unknown as Promise<HandoffOctokit>) {
+    return createFollowupHandoffGitOps(async () => {
+        const client = await getOctokit();
+        return (await client.auth({ type: 'installation' }) as { token: string }).token;
+    });
+}
+
 export async function resolveRecoveryDeps(deps: FollowupHandoffRecoveryDeps): Promise<ResolvedRecoveryDeps> {
     const log = deps.log ?? logger as unknown as LoggerLike;
     const { redis, ownRedis } = await resolveHandoffRedis(deps);
     let octokit: Promise<HandoffOctokit> | undefined;
     const getOctokit = deps.getOctokit
         ?? (() => octokit ??= getAuthenticatedOctokit() as unknown as Promise<HandoffOctokit>);
-    const git = deps.git ?? createFollowupHandoffGitOps(async () => {
-        const client = await getOctokit();
-        return (await client.auth({ type: 'installation' }) as { token: string }).token;
-    });
+    const git = deps.git ?? createRecoveryGitOps(getOctokit);
     const resolvedRedis = redis;
     return {
         store: deps.store ?? {},

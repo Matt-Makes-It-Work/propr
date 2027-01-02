@@ -5,7 +5,7 @@ import {
     adoptPRProcessingLock, releasePRProcessingLock, startPRProcessingLockHeartbeat,
 } from './prProcessingLock.js';
 import {
-    containerIdentityConflict, handoffAgentSettled, recordFailedClosed, resolveRecoveryDeps,
+    containerIdentityConflict, createRecoveryGitOps, handoffAgentSettled, recordFailedClosed, resolveRecoveryDeps,
     type FollowupHandoffRecoveryDeps, type ResolvedRecoveryDeps,
 } from './followupHandoffDeps.js';
 import {
@@ -14,7 +14,6 @@ import {
     type FollowupHandoffKey, type FollowupHandoffRecord, type FollowupHandoffStoreDeps,
 } from './followupHandoffStore.js';
 import { pendingRetryHold } from './followupHandoffTaskState.js';
-import { createFollowupHandoffGitOps } from './followupHandoffGitOps.js';
 import {
     reportHandoffOnTaskTimeline, resumeFollowupHandoff,
     type LoggerLike, type ResumeOutcome,
@@ -380,9 +379,7 @@ export async function settleFollowupHandoffAfterFailure(
     // Publication already completed; only task finalization or branch release
     // is owed, which recovery retries without republishing.
     if (record.phase === 'comment_published' || record.phase === 'cleanup_pending') return;
-    const git = deps.git ?? createFollowupHandoffGitOps(async () => {
-        throw new Error('Publication evidence inspection needs no push token');
-    });
+    const git = deps.git ?? createRecoveryGitOps(deps.getOctokit);
     const publicationPending = ['committed', 'pushed'].includes(record.phase);
     let unpublished: boolean;
     let branchHeld = true;
