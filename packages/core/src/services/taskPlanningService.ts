@@ -212,9 +212,9 @@ export async function reviewPlanPanel(input: {
         if (reviews.some(review => 'error' in review)) throw new Error('Intake panel review failed');
       }
       const findings = reviews.flatMap(review => review.findings);
-      // When a reviewer declines an intake plan, the planner checks its findings even if all are minor.
-      const declined = input.checkIntakeReadiness && reviews.some(review => 'verdict' in review && review.verdict === 'REVISE');
-      if (!declined && !findings.some(f => f.severity !== 'minor')) break;
+      // At intake the planner checks every finding, minor ones too, so that each one it does not apply gets a reason.
+      // Planner Studio refines only for findings above minor.
+      if (!findings.some(f => input.checkIntakeReadiness || f.severity !== 'minor')) break;
       // The planner verifies each finding. For intake, its refinement is the approved plan: no second verdict round.
       const refined = await dependencies.refine({ ...input, currentPlan: plan, originalContext: input.context,
         instruction: 'Plan reviewers raised the findings below. Check each one against the brief and the repository context. '

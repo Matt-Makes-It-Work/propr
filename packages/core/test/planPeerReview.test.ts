@@ -100,7 +100,7 @@ test('intake holds only for a missing decision and approves its one refinement w
   }), /Intake panel review failed/);
 });
 
-test('intake fails closed on a verdict it cannot act on, and a declined plan goes back to the planner', async () => {
+test('intake fails closed on a verdict it cannot act on, and every finding goes back to the planner', async () => {
   const automatic = { ...input, checkIntakeReadiness: true };
   type Refine = NonNullable<Parameters<typeof reviewPlanPanel>[1]>['refine'];
   const minor = { severity: 'minor', target: 'docs', flaw: 'Audience unnamed', fix: 'Who may submit?' };
@@ -119,13 +119,19 @@ test('intake fails closed on a verdict it cannot act on, and a declined plan goe
   // A misspelt NEEDS_INPUT still holds the issue with its question.
   assert.equal((await panel({ score: 30, verdict: 'needs input', findings: [minor] }, never)).plan[0].implementation, 'NEEDS_INPUT\nWho may submit?');
 
-  // A declined plan goes back to the planner even when every finding is minor.
-  const declined = await panel({ score: 60, verdict: 'REVISE', findings: [minor] }, async options => {
-    assert.match(options.instruction, /Who may submit\?/);
-    return { plan: options.currentPlan, action: 'answered', summary: 'Not applied: the brief names the audience.', model: input.generationModel };
-  });
-  assert.equal(declined.plan, input.plan);
-  assert.equal(declined.cycles[0].summary, 'Not applied: the brief names the audience.');
+  // A minor finding goes to the planner too, whether the reviewer declined the plan or approved it: one review,
+  // one refinement, and the planner's reason is recorded for the intake comment.
+  for (const verdict of ['REVISE', 'APPROVE']) {
+    let refinements = 0;
+    const checked = await panel({ score: 60, verdict, findings: [minor] }, async options => {
+      refinements++;
+      assert.match(options.instruction, /Who may submit\?/);
+      return { plan: options.currentPlan, action: 'answered', summary: 'Not applied: the brief names the audience.', model: input.generationModel };
+    });
+    assert.deepEqual([checked.reviews, refinements, checked.plan, checked.cycles[0].summary], [1, 1, input.plan, 'Not applied: the brief names the audience.']);
+  }
+  // An approval with no finding is approved as it stands.
+  assert.equal((await panel({ score: 95, verdict: 'APPROVE', findings: [] }, never)).plan, input.plan);
 
   // A changed plan is not sent back to the reviewers, whatever cycle count is stored or passed: it is the approved plan.
   for (const overrides of [undefined, { maxCycles: 3 }]) {
