@@ -322,7 +322,7 @@ export const RepositorySettingsBar: React.FC<RepositorySettingsBarProps> = ({
               </label>}
               <AutoCiFollowupControl repo={repo} onToggle={onToggleAutoCiFollowup} isReadOnly={isReadOnly} />
               <CancelCiDuringFollowupControl
-                key={repo.id}
+                key={`cancel-ci-${repo.id}`}
                 repo={repo}
                 onToggle={onToggleCancelCiDuringFollowup}
                 onUpdateWorkflows={onUpdateCancelCiWorkflows}

@@ -48,6 +48,45 @@ test('every bounded tool input fits the element budget, and only the known confi
   assert.deepEqual(unbounded.sort(), ['create_synthetic_agent', 'update_agent_configuration', 'update_synthetic_agent']);
 });
 
+test('plan input keeps the 50-item limit, typed or not, and strictly bounds external blockers', t => {
+  const legacy = Array.from({ length: 50 }, (_, index) => ({ id: `step-${index}`, title: `Task ${index}`, body: 'Example', implementation: 'Example',
+    dependsOn: Array.from({ length: Math.min(index, 20) }, (_, dependency) => `step-${dependency}`), notes: 'Example' }));
+  const typed = legacy.map(item => ({ ...item, issueType: 'Feature' }));
+  const rich = typed.slice(0, 29).map((item, index) => index % 2 ? item : { ...item, blockedByIssues: Array.from({ length: 20 }, (_, blocker) => `other/repo#${blocker + 1}`) });
+  for (const name of ['create_plan', 'update_plan']) {
+    const tool = catalog.find(candidate => candidate.name === name)!;
+    const schema = z.toJSONSchema(tool.schema, { io: 'input', unrepresentable: 'any' }) as Schema;
+    const max = maxElements(schema, schema.$defs ?? {});
+    assert.ok(max * 10 <= MCP_MAX_TOOL_INPUT_ELEMENTS);
+    t.diagnostic(`${name}: ${max} maximum input elements`);
+    const base = { repository: 'acme/repo', idempotencyKey: 'budget-plan', ...(name === 'create_plan'
+      ? { name: 'Budget', prompt: 'Example' } : { planId: randomUUID(), expectedRevision: 0 }) };
+    for (const input of [legacy, typed, rich]) {
+      const parsed = tool.schema.safeParse({ ...base, plan: input });
+      assert.ok(parsed.success, `${name} rejected a supported boundary: ${String(parsed.error)}`);
+      assert.deepEqual((parsed.data as { plan: unknown }).plan, input, `${name} lost a declared prerequisite or issue type`);
+    }
+    // A refused plan says what is wrong, never that blockedByIssues is an unknown key.
+    const refusal = (plan: unknown) => {
+      const parsed = tool.schema.safeParse({ ...base, plan });
+      assert.ok(!parsed.success, `${name} accepted a plan it must refuse`);
+      return parsed.error.issues.map(issue => issue.message).join(' | ');
+    };
+    assert.match(refusal([]), /1 items/);
+    assert.match(refusal([...typed, { ...typed[0], id: 'step-50' }]), /50 items/);
+    assert.match(refusal([...rich, typed[29]]), /at most 29 items when any item supplies blockedByIssues/);
+    assert.match(refusal(typed.map((item, index) => index === 0 ? { ...item, blockedByIssues: [] } : item)), /at most 29 items/);
+    assert.match(refusal([{ ...typed[0], blockedByIssues: Array.from({ length: 21 }, (_, index) => `#${index + 1}`) }]), /^0\.blockedByIssues: .*20 items/);
+    assert.match(refusal([typed[0], { ...typed[1], blockedByIssues: [12] }]), /^1\.blockedByIssues\.0: /);
+    assert.match(refusal([{ ...typed[0], blockedByIssues: '#12' }]), /^0\.blockedByIssues: /);
+    assert.match(refusal([{ ...typed[0], misspelledBlockers: ['#1'] }]), /Unrecognized key: "misspelledBlockers"/);
+    // Every problem is named, each with its item and field.
+    assert.match(refusal(typed.map((item, index) => index === 3 ? { ...item, title: undefined } : index === 4 ? { ...item, body: undefined } : item)), /^3\.title: .*; 4\.body: /);
+    // A field mistake does not hide the limit the same plan also breaks.
+    assert.match(refusal([...rich, { ...typed[29], title: undefined }]), /^29\.title: .*; A plan may contain at most 29 items/);
+  }
+});
+
 const member = (index: number) => ({ id: randomUUID(), directAgentAlias: `agent-${index % 10}`, model: `model-${index}`, enabled: true, priority: 50, usageLimits: { sessionMaxPercent: 80, weeklyMaxPercent: 90 } });
 const composition = (models: number, members: number) => ({
   id: randomUUID(), alias: 'pool', enabled: true, defaultModel: 'model-0',
