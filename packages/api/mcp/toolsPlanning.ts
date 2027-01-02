@@ -40,7 +40,27 @@ export function addPlanningTools(tools: McpTool[], deps: ToolDeps, planner: Retu
   const planTask = z.object({ id: idSchema.optional(), title: z.string().min(1).max(256), body: textSchema, implementation: textSchema, notes: textSchema.optional(),
     issueType: idSchema.optional(), blockedByIssues: z.array(idSchema).max(20).optional(),
     dependsOn: z.array(idSchema).max(20).optional().describe('Ids of other items in this plan that must be implemented first.') }).strict();
-  const plan = z.array(planTask).min(1).max(50);
+  // Up to 50 items, including issue types and prerequisites inside the plan. A list of
+  // external blockers adds a key and up to 20 elements to an item, so that input
+  // variant is capped to keep the headroom under the MCP tool-input budget. Both
+  // variants are strict: a large plan cannot silently lose blockedByIssues.
+  const maxPlanItems = 50, maxItemsWithBlockers = 29;
+  const anyPlan = z.array(planTask).min(1).max(maxPlanItems);
+  const plan = z.union([
+    // A failure of this variant alone must not become the reported reason: Zod would answer
+    // 'Unrecognized key: "blockedByIssues"' for a blocker list that is too long or mistyped.
+    z.array(planTask.omit({ blockedByIssues: true })).min(1).max(maxPlanItems)
+      .refine(() => false, { abort: true, when: payload => payload.issues.length > 0 }),
+    z.array(planTask).min(1).max(maxItemsWithBlockers),
+  ], {
+    // Name what the plain 50-item list finds wrong, each with its item and field. When it
+    // finds nothing, the plan is only too long to carry external blockers.
+    error: ({ input }) => {
+      const issues = anyPlan.safeParse(input).error?.issues ?? [];
+      return issues.length ? issues.map(issue => [issue.path.join('.'), issue.message].filter(Boolean).join(': ')).join('; ')
+        : `A plan may contain at most ${maxItemsWithBlockers} items when any item supplies blockedByIssues.`;
+    },
+  }).describe('Up to 50 items, including issueType; up to 29 items when any item supplies blockedByIssues (up to 20 per item). Omit empty blockedByIssues lists for larger plans.');
   
   const { db, policy } = deps;
   const deferredShape = deferredGenerationShape(idSchema);
@@ -110,7 +130,7 @@ export function addPlanningTools(tools: McpTool[], deps: ToolDeps, planner: Retu
     } });
   // A plan created with items is ready to review: 'draft' means "no plan yet"
   // everywhere else (Studio shows only the prompt for it).
-  tools.push({ name: 'create_plan', description: 'Create a draft plan only. This does not publish issues or start execution. With plan items the draft opens in Studio at Review. dependsOnPlans names plans that must land before this one starts: implement_plan then waits for them. onPrerequisitesLanded (generate or generate_and_start, with executionSettings) generates a plan created without items when the last of them lands.', scope: 'plan',
+  tools.push({ name: 'create_plan', description: 'Create a draft plan only. This does not publish issues or start execution. With plan items the draft opens in Studio at Review. Up to 50 items including issueType, or 29 if any supplies blockedByIssues (up to 20 per item). dependsOnPlans names plans that must land before this one starts: implement_plan then waits for them. onPrerequisitesLanded (generate or generate_and_start, with executionSettings) generates a plan created without items when the last of them lands.', scope: 'plan',
     schema: z.object({ ...mutationShape, repository: repositorySchema, name: z.string().min(1).max(256), prompt: textSchema, plan: plan.optional(), todoIds: z.array(z.uuid()).max(20).optional(), dependsOnPlans: dependsOnPlansSchema.optional(), ...deferredShape }).strict(),
     run: async ({ principal, args }) => {
       const id = randomUUID(), status = args.plan?.length ? 'review' : 'draft';
@@ -128,7 +148,7 @@ export function addPlanningTools(tools: McpTool[], deps: ToolDeps, planner: Retu
         ? deferredGenerationSummary((await db('task_drafts').where({ draft_id: id }).first('context_config'))?.context_config) : {};
       return ok({ planId: id, revision: 0, status, ...(args.dependsOnPlans ? { dependsOnPlans: visiblePrerequisites(principal, await listPlanPrerequisites(id, { database: db })) } : {}), ...created });
     } });
-  tools.push({ name: 'update_plan', description: 'Update a draft using its exact revision. Read the plan again on a conflict. dependsOnPlans replaces the plans that must land before this plan starts; it can be changed alone on a published plan until the plan starts. onPrerequisitesLanded and executionSettings set what happens when the last prerequisite lands (see create_plan); removing every prerequisite of a plan set to generate is refused (PLAN_DEFERRED_GENERATION_NO_PREREQUISITES).', scope: 'plan', target,
+  tools.push({ name: 'update_plan', description: 'Update a draft using its exact revision. Read the plan again on a conflict. Up to 50 items including issueType, or 29 if any supplies blockedByIssues (up to 20 per item). dependsOnPlans replaces the plans that must land before this plan starts; it can be changed alone on a published plan until the plan starts. onPrerequisitesLanded and executionSettings set what happens when the last prerequisite lands (see create_plan); removing every prerequisite of a plan set to generate is refused (PLAN_DEFERRED_GENERATION_NO_PREREQUISITES).', scope: 'plan', target,
     schema: z.object({ ...mutationShape, ...planShape, expectedRevision: z.number().int().min(0), name: z.string().min(1).max(256).optional(), prompt: textSchema.optional(), plan: plan.optional(), dependsOnPlans: dependsOnPlansSchema.optional(), ...deferredShape }).strict(),
     run: async ({ principal, args }) => {
       const prepared = args.plan === undefined ? undefined : prepareMcpPlan(args.plan);

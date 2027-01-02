@@ -29,6 +29,22 @@ const pluginImportRules = {
   ].map(selector => ({ selector, message: PLUGIN_IMPORT_MESSAGE }))],
 }
 
+// Fork features that take these files over the size and complexity limits upstream
+// enforces. They are being moved upstream (Matt-Makes-It-Work/propr#53): remove a
+// path when the file is back within the limit.
+const forkFeatureLimits = {
+  'max-lines': [
+    'src/jobs/issueJobDispatcher.ts',
+    'src/jobs/ultrafixLoopContinuation.ts',
+    'src/jobs/ultrafixOrchestrationService.ts',
+  ],
+  complexity: [
+    'src/github/prAutoAssignment.ts',
+    'src/jobs/reviewModelResolution.ts',
+    'src/jobs/ultrafixLoopContinuationHelpers.ts',
+  ],
+}
+
 export default [
   { ignores: ['node_modules', '**/dist', 'coverage'] },
   {
@@ -63,4 +79,5 @@ export default [
     },
     rules: pluginImportRules,
   },
+  ...Object.entries(forkFeatureLimits).map(([rule, files]) => ({ files, rules: { [rule]: 'off' } })),
 ]

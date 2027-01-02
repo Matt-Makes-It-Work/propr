@@ -5,6 +5,21 @@ import reactRefresh from 'eslint-plugin-react-refresh'
 import tsParser from '@typescript-eslint/parser'
 import tsPlugin from '@typescript-eslint/eslint-plugin'
 
+// Fork features that take these files over the size and complexity limits upstream
+// enforces. They are being moved upstream (Matt-Makes-It-Work/propr#53): remove a
+// path when the file is back within the limit.
+const forkFeatureLimits = {
+  'max-lines': [
+    'src/components/RepositorySettingsBar.tsx',
+    'src/components/TaskPlanner/SetupWizard.tsx',
+    'src/pages/SettingsPage/AIModelSelectionSection.tsx',
+  ],
+  complexity: [
+    'src/components/RepositorySettingsBar.tsx',
+    'src/components/TaskPlanner/SetupWizard.tsx',
+  ],
+}
+
 export default [
   { ignores: ['dist', 'vite.config.ts'] },
   {
@@ -67,4 +82,5 @@ export default [
       'max-params': ['warn', { max: 5 }],
     },
   },
+  ...Object.entries(forkFeatureLimits).map(([rule, files]) => ({ files, rules: { [rule]: 'off' } })),
 ]
