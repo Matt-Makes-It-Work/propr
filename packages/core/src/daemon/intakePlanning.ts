@@ -2,6 +2,7 @@ import { excludeLabelsFor, readTriggerApplicationEvidence } from './triggerAppli
 import { isAuthorizedIssueTriggerActor } from './issueTriggerAuthorization.js';
 import { repositoryNotificationsEnabled } from '../services/taskPlanning/epicQueueBlockedNotify.js';
 import { parseContextConfigRecord } from '../services/taskPlanning/planSpendCeiling.js';
+import { parseGenerationTrace } from '../services/planning/traceService.js';
 import { v5 as uuidv5 } from 'uuid';
 import { createHash, randomUUID } from 'node:crypto';
 import { isValidGitBranchName } from '@propr/shared';
@@ -124,7 +125,7 @@ async function prepareIntakePlan(issue: DetectedIssue, triggers: string[], confi
     }
     if (!latestComments.some(c => isOwn(c.user?.login) && c.body?.includes(marker))) {
         await octokit.request('POST /repos/{owner}/{repo}/issues/{issue_number}/comments', { ...params,
-            body: marker + '\n' + (blocked ? questions : '<details><summary>Approved implementation plan</summary>\n\n' + specification.slice(0, 64000) + '\n\n</details>') });
+            body: marker + '\n' + (blocked ? questions : await approvedPlanWithNotes(specification, draftId, 65000 - marker.length)) });
     }
     if (blocked) {
         if (!await isCurrent()) return null;
@@ -151,6 +152,27 @@ async function prepareIntakePlan(issue: DetectedIssue, triggers: string[], confi
     }
     if (!await isCurrent()) return null;
     return { ...issue, approvedIntakeSpecification: specification };
+}
+
+// The approved plan and, below it, the planner's review notes, within `room` characters of GitHub's comment limit.
+// A plan too long to show whole is cut further so that the notes stay whole. It keeps at least 48,000 characters.
+export async function approvedPlanWithNotes(specification: string, draftId: string, room: number): Promise<string> {
+    const open = '<details><summary>Approved implementation plan</summary>\n\n', close = '\n\n</details>';
+    const notes = await planReviewNotes(draftId, room - open.length - close.length - Math.min(specification.length, 48000));
+    return open + specification.slice(0, Math.min(64000, room - open.length - close.length - notes.length)) + close + notes;
+}
+
+// What the planner did with the review findings, as recorded with each peer-review cycle, cut to `room` characters.
+export async function planReviewNotes(draftId: string, room: number): Promise<string> {
+    const draft = await db('task_drafts').where({ draft_id: draftId }).first('generation_trace');
+    const cycles = parseGenerationTrace(draft?.generation_trace).steps.find(step => step.name === 'peer_review')?.data?.cycles;
+    const notes = (Array.isArray(cycles) ? cycles : []).map(cycle => cycle?.summary).filter(summary => typeof summary === 'string' && summary.trim()).join('\n\n');
+    if (!notes) return '';
+    const heading = '\n\n**Plan review notes**\n\n';
+    const cut = '\n\n_Notes cut to fit this comment. The full text is in the plan\'s generation trace._';
+    if (heading.length + notes.length <= room) return heading + notes;
+    const kept = room - heading.length - cut.length;
+    return kept > 0 ? heading + notes.slice(0, kept) + cut : '';
 }
 
 async function generateIntakePlan({ draftId, revision, userId, brief, repository, issue, baseBranch, deps }: {

@@ -91,8 +91,9 @@ export async function generateContextWithRetry(params: ContextGenerationParams):
 
     fullContext = buildFullContext({ userRequest: draft.initial_prompt, textSourceSection: params.textSourceSection, repomixContext: contextResult.context, granularity: config.granularity, fileSummaries: filteredSummaries, smartSummaries, images: base64Images.length > 0 ? base64Images : undefined, additionalContext });
 
-    if (rawInputCharLimit !== null && fullContext.length > rawInputCharLimit) {
-      const reductionRatio = Math.max(0.35, (rawInputCharLimit / fullContext.length) * 0.85);
+    const prompt = fullContext + (params.promptSuffix ?? '');
+    if (rawInputCharLimit !== null && prompt.length > rawInputCharLimit) {
+      const reductionRatio = Math.max(0.35, (rawInputCharLimit / prompt.length) * 0.85);
       currentRepomixLimit = Math.floor(currentRepomixLimit * reductionRatio);
       currentSmartSummaryBudget = Math.floor(currentSmartSummaryBudget * reductionRatio);
       currentAdditionalContextBudget = Math.floor(currentAdditionalContextBudget * reductionRatio);
@@ -110,7 +111,7 @@ export async function generateContextWithRetry(params: ContextGenerationParams):
       continue;
     }
 
-    const validation = await validatePromptTokens(fullContext, modelHardLimit, correlatedLogger, generationModel);
+    const validation = await validatePromptTokens(prompt, modelHardLimit, correlatedLogger, generationModel);
     if (validation.valid) {
       correlatedLogger.info({ tokenCount: validation.tokenCount, modelHardLimit, contextLength: fullContext.length, rawInputCharLimit, retryCount, filesIncluded: contextResult.includedFiles.length }, 'Context fits within model limit');
       return { fullContext, contextResult };

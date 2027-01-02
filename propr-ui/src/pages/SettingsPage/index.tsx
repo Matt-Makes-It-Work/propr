@@ -115,6 +115,7 @@ const AdminSettingsPage: React.FC = () => {
             planner_peer_review_models: settings.planner_peer_review_models,
             planner_peer_review_panel_size: settings.planner_peer_review_panel_size,
             planner_peer_review_max_cycles: settings.planner_peer_review_max_cycles,
+            planner_guidance: settings.planner_guidance,
             planner_generation_model: settings.planner_generation_model,
             default_agent_alias: settings.default_agent_alias,
             model_reasoning_level: settings.model_reasoning_level,
@@ -135,6 +136,8 @@ const AdminSettingsPage: React.FC = () => {
           onSettingChange={handleModelSelectionChange}
           onReviewPromptChange={(event) => setSettingDraft('pr_review_prompt', event.target.value)}
           onReviewPromptBlur={triggerSettingsSave}
+          onPlanningGuidanceChange={(event) => setSettingDraft('planner_guidance', event.target.value)}
+          onPlanningGuidanceBlur={triggerSettingsSave}
           onReviewContextEnabledChange={handleReviewContextEnabledChange}
           onReviewContextBudgetPercentChange={(percent) => setSettingDraft('pr_review_context_budget_percent', percent)}
           onReviewContextBudgetPercentCommit={handleReviewContextBudgetPercentCommit}

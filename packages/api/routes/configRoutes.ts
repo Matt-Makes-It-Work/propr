@@ -267,7 +267,7 @@ export function createConfigRoutes(deps: ConfigRoutesDeps) {
         planner_peer_review_enabled: settings.planner_peer_review_enabled ?? false,
         planner_peer_review_models: settings.planner_peer_review_models ?? [],
         planner_peer_review_panel_size: settings.planner_peer_review_panel_size ?? 2,
-        planner_peer_review_max_cycles: settings.planner_peer_review_max_cycles ?? 1,
+        planner_peer_review_max_cycles: settings.planner_peer_review_max_cycles ?? 1, planner_guidance: typeof settings.planner_guidance === 'string' ? settings.planner_guidance : '',
         worker_concurrency: settings.worker_concurrency ?? defaults.worker_concurrency,
         github_user_whitelist: settings.github_user_whitelist ?? defaults.github_user_whitelist,
         analysis_model_fast: settings.analysis_model_fast ?? defaults.analysis_model_fast,

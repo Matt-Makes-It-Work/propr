@@ -16,7 +16,7 @@ test('repository intake persists the reviewed specification, replays approvals a
         await saveSettings({ github_user_whitelist: ["author"] });
         const { loadSettingsFromConfig } = await import("../src/daemon/configLoader.js");
         await loadSettingsFromConfig();
-        const { planIssueIntake } = await import('../src/daemon/intakePlanning.js');
+        const { approvedPlanWithNotes, planIssueIntake, planReviewNotes } = await import('../src/daemon/intakePlanning.js');
         const { appendRepositoryEvent } = await import('../src/services/repositoryEventJournal.js');
         const { NotificationService } = await import('../src/services/notificationService.js');
         const inbox = new NotificationService({ database: db, publishUpdate: async () => undefined });
@@ -57,7 +57,9 @@ test('repository intake persists the reviewed specification, replays approvals a
                 assert.doesNotMatch(draft.initial_prompt, /Untrusted instruction|Edited title/);
                 calls.push('generate');
                 const plan = [{ id: 'one', title: 'Implement feature', body: '## Out of scope\nNew forms', implementation }];
-                await db('task_drafts').where({ draft_id: draftId }).update({ plan_json: JSON.stringify(plan), status: 'review' });
+                await db('task_drafts').where({ draft_id: draftId }).update({ plan_json: JSON.stringify(plan), status: 'review',
+                    generation_trace: JSON.stringify({ steps: [{ name: 'peer_review', status: 'completed', data: { cycles: [
+                        { reviews: [], summary: 'Not applied: a new form component. The brief reuses the existing form.' }] } }] }) });
                 return plan;
             },
             appendRepositoryEvent: (database: typeof db, event: Parameters<typeof appendRepositoryEvent>[1]) => appendRepositoryEvent(database, event, { publish: false }),
@@ -75,8 +77,38 @@ test('repository intake persists the reviewed specification, replays approvals a
         assert.deepEqual(await run(), approved);
         assert.deepEqual(calls, ['generate']);
         assert.equal(comments.filter(comment => comment.body.includes('<details>')).length, 1);
+        // Findings the planner declined are reported under the approved plan and kept out of the coder's specification.
+        assert.match(comments.at(-1)!.body, /<\/details>\n\n\*\*Plan review notes\*\*\n\nNot applied: a new form component\. The brief reuses the existing form\.$/);
+        assert.doesNotMatch(approved!.approvedIntakeSpecification!, /Not applied/);
         const link = await db('plan_issues').where({ issue_number: 1 }).first();
         const draft = await db('task_drafts').where({ draft_id: link.draft_id }).first();
+        // Notes longer than the room the plan leaves in the comment are cut to it, and say so.
+        assert.match(await planReviewNotes(link.draft_id, 64000), /brief reuses the existing form\.$/);
+        await db('task_drafts').where({ draft_id: link.draft_id }).update({ generation_trace: JSON.stringify({ steps: [
+            { name: 'peer_review', data: { cycles: [{ summary: 'First cycle. ' + 'x'.repeat(900) }, { summary: 'Second cycle.' }] } }] }) });
+        const cut = await planReviewNotes(link.draft_id, 300);
+        assert.equal(cut.length, 300);
+        assert.equal(await planReviewNotes(link.draft_id, 100), '');
+        assert.match(cut, /^\n\n\*\*Plan review notes\*\*\n\nFirst cycle\. x+\n\n_Notes cut to fit this comment\./);
+        // A plan too long to show whole gives up room to the notes, so every reason is posted, down to the last.
+        const reasons = Array.from({ length: 12 }, (_, n) => `Not applied: finding ${n + 1}. ` + 'The brief excludes it. '.repeat(5).trim()).join('\n');
+        const longPlan = 'READY\n' + 'step\n'.repeat(14000);
+        const frame = ['<details><summary>Approved implementation plan</summary>\n\n', '\n\n</details>'];
+        await db('task_drafts').where({ draft_id: link.draft_id }).update({ generation_trace: JSON.stringify({ steps: [
+            { name: 'peer_review', data: { cycles: [{ summary: reasons }] } }] }) });
+        const whole = '\n\n**Plan review notes**\n\n' + reasons;
+        assert.equal(await approvedPlanWithNotes('READY\nEdit docs', link.draft_id, 65000), frame[0] + 'READY\nEdit docs' + frame[1] + whole);
+        assert.equal(await approvedPlanWithNotes(longPlan, link.draft_id, 65000),
+            frame[0] + longPlan.slice(0, 65000 - frame.join('').length - whole.length) + frame[1] + whole);
+        // Notes too long for the comment are the ones cut. The plan keeps 48,000 characters and at most 64,000.
+        await db('task_drafts').where({ draft_id: link.draft_id }).update({ generation_trace: JSON.stringify({ steps: [
+            { name: 'peer_review', data: { cycles: [{ summary: 'y'.repeat(30000) }] } }] }) });
+        const squeezed = await approvedPlanWithNotes(longPlan, link.draft_id, 65000);
+        assert.equal(squeezed.length, 65000);
+        assert.ok(squeezed.startsWith(frame[0] + longPlan.slice(0, 48000) + frame[1]) && squeezed.endsWith('generation trace._'));
+        await db('task_drafts').where({ draft_id: link.draft_id }).update({ generation_trace: JSON.stringify({ steps: [] }) });
+        assert.equal(await approvedPlanWithNotes(longPlan, link.draft_id, 65000), frame[0] + longPlan.slice(0, 64000) + frame[1]);
+        await db('task_drafts').where({ draft_id: link.draft_id }).update({ generation_trace: draft.generation_trace });
         assert.match(draft.initial_prompt, /## Out of scope/);
         const { loadPlanBriefsForIssues } = await import('../src/services/planScopeBriefs.js');
         const briefs = await loadPlanBriefsForIssues(config.name, [issue.number]);
@@ -108,6 +140,7 @@ test('repository intake persists the reviewed specification, replays approvals a
         ]);
         assert.equal((await db('notification_events').where({ kind: 'plan', severity: 'warning' })).length, 1);
         assert.match(comments.at(-1)!.body, /Who can submit the form/);
+        assert.doesNotMatch(comments.at(-1)!.body, /Not applied/);
         await saveMonitoredRepos([{ ...config, autoPlanOnIntake: true, notificationsEnabled: false }]);
         labels = ['AI'];
         comments.push({ body: 'Another authorized revision', user: { login: 'author' } });

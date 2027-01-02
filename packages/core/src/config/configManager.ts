@@ -121,6 +121,7 @@ interface ConfigSettings {
     planner_peer_review_models?: string[];
     planner_peer_review_panel_size?: number;
     planner_peer_review_max_cycles?: number;
+    planner_guidance?: string;
     planner_generation_model?: string;
     [key: string]: unknown;
 }

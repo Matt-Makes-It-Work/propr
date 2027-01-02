@@ -12,6 +12,7 @@ const peerReviewSettings = {
   planner_peer_review_models: ['custom:stored-reviewer'],
   planner_peer_review_panel_size: 4,
   planner_peer_review_max_cycles: 3,
+  planner_guidance: 'Prefer the smallest complete change.',
 };
 
 const memoryStorage = (initial: Record<string, string> = {}) => {
@@ -52,6 +53,7 @@ describe('AIModelSelectionSection', () => {
         onSettingChange={vi.fn()}
         onReviewPromptChange={vi.fn()}
         onReviewPromptBlur={vi.fn()}
+        onPlanningGuidanceChange={vi.fn()} onPlanningGuidanceBlur={vi.fn()}
         onReviewContextEnabledChange={vi.fn()}
         onReviewContextBudgetPercentChange={vi.fn()}
         onReviewContextBudgetPercentCommit={vi.fn()}
@@ -95,6 +97,7 @@ describe('AIModelSelectionSection', () => {
         pr_review_context_budget_percent: 100, epic_review_sub_pr_coverage: 'on', pr_review_repository_access: 'off' }}
       summarizationSettings={{ enabled: true, agent_alias: '' }} agents={[]}
       onSettingChange={vi.fn()} onReviewPromptChange={vi.fn()} onReviewPromptBlur={vi.fn()}
+      onPlanningGuidanceChange={vi.fn()} onPlanningGuidanceBlur={vi.fn()}
       onReviewContextEnabledChange={vi.fn()} onReviewContextBudgetPercentChange={vi.fn()}
       onReviewContextBudgetPercentCommit={vi.fn()} onRemoveLegacyReviewCap={vi.fn()}
       onSummarizationModelChange={vi.fn()} onSummarizationFallbackModelChange={vi.fn()}
@@ -117,6 +120,7 @@ describe('AIModelSelectionSection', () => {
         onSettingChange={vi.fn()}
         onReviewPromptChange={vi.fn()}
         onReviewPromptBlur={vi.fn()}
+        onPlanningGuidanceChange={vi.fn()} onPlanningGuidanceBlur={vi.fn()}
         onReviewContextEnabledChange={onEnabledChange}
         onReviewContextBudgetPercentChange={vi.fn()}
         onReviewContextBudgetPercentCommit={vi.fn()}
@@ -157,6 +161,7 @@ describe('AIModelSelectionSection', () => {
         }}
         onReviewPromptChange={vi.fn()}
         onReviewPromptBlur={vi.fn()}
+        onPlanningGuidanceChange={vi.fn()} onPlanningGuidanceBlur={vi.fn()}
         onReviewContextEnabledChange={vi.fn()}
         onReviewContextBudgetPercentChange={vi.fn()}
         onReviewContextBudgetPercentCommit={vi.fn()}
@@ -196,6 +201,7 @@ describe('AIModelSelectionSection', () => {
           { id: 'pool-old', kind: 'synthetic', alias: 'gemini-old', enabled: false, supportedModels: ['virtual-flash'] },
         ]}
         onSettingChange={vi.fn()} onReviewPromptChange={vi.fn()} onReviewPromptBlur={vi.fn()}
+        onPlanningGuidanceChange={vi.fn()} onPlanningGuidanceBlur={vi.fn()}
         onReviewContextEnabledChange={vi.fn()} onReviewContextBudgetPercentChange={vi.fn()}
         onReviewContextBudgetPercentCommit={vi.fn()} onRemoveLegacyReviewCap={vi.fn()}
         onSummarizationModelChange={vi.fn()} onSummarizationFallbackModelChange={vi.fn()}
@@ -206,6 +212,36 @@ describe('AIModelSelectionSection', () => {
     const select = screen.getByLabelText('Summarization fallback model');
     expect(select).toHaveDisplayValue(label);
     expect(within(select).queryByRole('option', { name: new RegExp(fallback) })).not.toBeInTheDocument();
+  });
+
+  it('edits planning guidance through its own handlers and saves when focus leaves the field', () => {
+    const onReviewPromptChange = vi.fn();
+    const onPlanningGuidanceChange = vi.fn();
+    const onPlanningGuidanceBlur = vi.fn();
+    render(<AIModelSelectionSection
+      settings={{ ...peerReviewSettings, analysis_model_fast: '', planner_context_model: '', planner_generation_model: '',
+        default_agent_alias: '', model_reasoning_level: '', pr_review_model: '', pr_review_prompt: 'Review guidance',
+        pr_review_context_enabled: true, pr_review_context_model: '', pr_review_max_context_tokens: 0,
+        pr_review_context_budget_percent: 100, epic_review_sub_pr_coverage: 'on', pr_review_repository_access: 'off' }}
+      summarizationSettings={{ enabled: true, agent_alias: '' }} agents={[]}
+      onSettingChange={vi.fn()} onReviewPromptChange={onReviewPromptChange} onReviewPromptBlur={vi.fn()}
+      onPlanningGuidanceChange={onPlanningGuidanceChange} onPlanningGuidanceBlur={onPlanningGuidanceBlur}
+      onReviewContextEnabledChange={vi.fn()} onReviewContextBudgetPercentChange={vi.fn()}
+      onReviewContextBudgetPercentCommit={vi.fn()} onRemoveLegacyReviewCap={vi.fn()}
+      onSummarizationModelChange={vi.fn()} onSummarizationFallbackModelChange={vi.fn()}
+      onDefaultAgentChange={vi.fn()}
+    />);
+    const guidance = screen.getByLabelText('Planning guidance');
+    expect(guidance).toHaveValue('Prefer the smallest complete change.');
+    // No maxlength: it would clip a long paste without a word. The save refuses a value over the limit and the page shows that error.
+    expect(guidance).not.toHaveAttribute('maxlength');
+    // The save on blur is keyed on the field's name.
+    expect(guidance).toHaveAttribute('name', 'planner_guidance');
+    fireEvent.change(guidance, { target: { value: 'Changed' } });
+    fireEvent.blur(guidance);
+    expect(onPlanningGuidanceChange).toHaveBeenCalledTimes(1);
+    expect(onPlanningGuidanceBlur).toHaveBeenCalledTimes(1);
+    expect(onReviewPromptChange).not.toHaveBeenCalled();
   });
 
   it('does not put a raw attacker flow on the Coding agents link when no active flow exists', () => {
@@ -254,6 +290,7 @@ describe('AIModelSelectionSection', () => {
         onSettingChange={onSettingChange}
         onReviewPromptChange={vi.fn()}
         onReviewPromptBlur={vi.fn()}
+        onPlanningGuidanceChange={vi.fn()} onPlanningGuidanceBlur={vi.fn()}
         onReviewContextEnabledChange={vi.fn()}
         onReviewContextBudgetPercentChange={vi.fn()}
         onReviewContextBudgetPercentCommit={vi.fn()}

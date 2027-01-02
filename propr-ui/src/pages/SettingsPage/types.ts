@@ -7,6 +7,7 @@ export interface Settings {
   planner_peer_review_models: string[];
   planner_peer_review_panel_size: number;
   planner_peer_review_max_cycles: number;
+  planner_guidance: string;
   planner_generation_model: string;
   default_agent_alias: string;
   usage_tips_enabled?: boolean;
