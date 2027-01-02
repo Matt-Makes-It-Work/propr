@@ -614,6 +614,9 @@ describe('file-based plan generation', () => {
     assert.deepEqual(result.plan.map(item => item.title), ['From reply']);
     assert.equal(agent.calls.length, 0);
     assert.equal(fork.mock.callCount(), 0);
+    const { prompt } = runLightweightLLMAnalysis.mock.calls[0].arguments[0];
+    assert.equal(prompt, buildPlanResponsePrompt('Generate a plan'));
+    assert.match(prompt, /Return only a strict JSON array/);
     assert.equal(runLightweightLLMAnalysis.mock.calls[0].arguments[0].routingSession, agent.session);
   });
 
@@ -626,6 +629,8 @@ describe('file-based plan generation', () => {
     });
     assert.deepEqual(result.plan.map(item => item.title), ['From reply']);
     assert.equal(runLightweightLLMAnalysis.mock.callCount(), 1);
+
+    assert.equal(runLightweightLLMAnalysis.mock.calls[0].arguments[0].prompt, buildPlanResponsePrompt('Generate a plan'));
 
     const invalid = fakeAgent(workspace => writeTasks(workspace, { '001.json': json({ title: 'Stub' }) }));
     await assert.rejects(callLLMForPlan({
