@@ -16,7 +16,7 @@ test('repository intake persists the reviewed specification, replays approvals a
         await saveSettings({ github_user_whitelist: ["author"] });
         const { loadSettingsFromConfig } = await import("../src/daemon/configLoader.js");
         await loadSettingsFromConfig();
-        const { planIssueIntake, planReviewNotes } = await import('../src/daemon/intakePlanning.js');
+        const { approvedPlanWithNotes, planIssueIntake, planReviewNotes } = await import('../src/daemon/intakePlanning.js');
         const { appendRepositoryEvent } = await import('../src/services/repositoryEventJournal.js');
         const { NotificationService } = await import('../src/services/notificationService.js');
         const inbox = new NotificationService({ database: db, publishUpdate: async () => undefined });
@@ -90,6 +90,24 @@ test('repository intake persists the reviewed specification, replays approvals a
         assert.equal(cut.length, 300);
         assert.equal(await planReviewNotes(link.draft_id, 100), '');
         assert.match(cut, /^\n\n\*\*Plan review notes\*\*\n\nFirst cycle\. x+\n\n_Notes cut to fit this comment\./);
+        // A plan too long to show whole gives up room to the notes, so every reason is posted, down to the last.
+        const reasons = Array.from({ length: 12 }, (_, n) => `Not applied: finding ${n + 1}. ` + 'The brief excludes it. '.repeat(5).trim()).join('\n');
+        const longPlan = 'READY\n' + 'step\n'.repeat(14000);
+        const frame = ['<details><summary>Approved implementation plan</summary>\n\n', '\n\n</details>'];
+        await db('task_drafts').where({ draft_id: link.draft_id }).update({ generation_trace: JSON.stringify({ steps: [
+            { name: 'peer_review', data: { cycles: [{ summary: reasons }] } }] }) });
+        const whole = '\n\n**Plan review notes**\n\n' + reasons;
+        assert.equal(await approvedPlanWithNotes('READY\nEdit docs', link.draft_id, 65000), frame[0] + 'READY\nEdit docs' + frame[1] + whole);
+        assert.equal(await approvedPlanWithNotes(longPlan, link.draft_id, 65000),
+            frame[0] + longPlan.slice(0, 65000 - frame.join('').length - whole.length) + frame[1] + whole);
+        // Notes too long for the comment are the ones cut. The plan keeps 48,000 characters and at most 64,000.
+        await db('task_drafts').where({ draft_id: link.draft_id }).update({ generation_trace: JSON.stringify({ steps: [
+            { name: 'peer_review', data: { cycles: [{ summary: 'y'.repeat(30000) }] } }] }) });
+        const squeezed = await approvedPlanWithNotes(longPlan, link.draft_id, 65000);
+        assert.equal(squeezed.length, 65000);
+        assert.ok(squeezed.startsWith(frame[0] + longPlan.slice(0, 48000) + frame[1]) && squeezed.endsWith('generation trace._'));
+        await db('task_drafts').where({ draft_id: link.draft_id }).update({ generation_trace: JSON.stringify({ steps: [] }) });
+        assert.equal(await approvedPlanWithNotes(longPlan, link.draft_id, 65000), frame[0] + longPlan.slice(0, 64000) + frame[1]);
         await db('task_drafts').where({ draft_id: link.draft_id }).update({ generation_trace: draft.generation_trace });
         assert.match(draft.initial_prompt, /## Out of scope/);
         const { loadPlanBriefsForIssues } = await import('../src/services/planScopeBriefs.js');

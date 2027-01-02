@@ -84,6 +84,8 @@ test('normal plan generation sends the uploaded Markdown to the file-writing age
   const plan = await generatePlan({ draftId: id, runId: id, worktreePath: root, githubToken: '' });
   assert.equal(plan[0].title, item.title);
   assert.equal(analysisCalls.length, 0);
+  // No guidance is set and this is not intake, so nothing follows the context in the planner's input.
+  assert.doesNotMatch(deliveredPrompt, /## Instance planning guidance|## Intake readiness/);
   const draft = await db('task_drafts').where({ draft_id: id }).first();
   for (const prompt of [previewText, draft.generated_context, deliveredPrompt]) {
     assert.ok(prompt.includes(requirement));
@@ -149,17 +151,21 @@ test('generatePlan reviews before completion, revises the plan and accounts for 
   assert.equal((await readPlanSpend(draftId))?.breakdown.planningUsd, 0.75);
 });
 
-test('issue intake sends the planner the guidance and then the readiness contract', async () => {
-  const draftId = randomUUID();
+test('issue intake sends the planner the readiness contract, after the guidance when there is any', async () => {
   const { saveSettings } = await import('../packages/core/src/config/configManager.js');
-  await db('task_drafts').insert({ draft_id: draftId, user_id: 'operator', repository: 'acme/cars', initial_prompt: requirement,
-    context_config: JSON.stringify({ generationModel: 'codex:gpt-5.3-codex', granularity: 'single', peerReview: { enabled: false } }),
-    generation_trace: JSON.stringify({ steps: [], runId: draftId }), status: 'generating' });
-  await saveSettings({ planner_guidance: 'Prefer the smallest complete change.' });
-  // The stub planner ignores the contract, so intake refuses its plan. What it was sent is the subject here.
-  await assert.rejects(generatePlan({ draftId, runId: draftId, worktreePath: root, githubToken: '', checkIntakeReadiness: true }), /explicit readiness decision/)
-    .finally(() => saveSettings({ planner_guidance: '' }));
-  assert.match(deliveredPrompt, /## Instance planning guidance\n[\s\S]*Prefer the smallest complete change\.[\s\S]*## Intake readiness\nProduce one task\./);
+  for (const guidance of ['', 'Prefer the smallest complete change.']) {
+    const draftId = randomUUID();
+    await db('task_drafts').insert({ draft_id: draftId, user_id: 'operator', repository: 'acme/cars', initial_prompt: requirement,
+      context_config: JSON.stringify({ generationModel: 'codex:gpt-5.3-codex', granularity: 'single', peerReview: { enabled: false } }),
+      generation_trace: JSON.stringify({ steps: [], runId: draftId }), status: 'generating' });
+    await saveSettings({ planner_guidance: guidance });
+    // The stub planner ignores the contract, so intake refuses its plan. What it was sent is the subject here.
+    await assert.rejects(generatePlan({ draftId, runId: draftId, worktreePath: root, githubToken: '', checkIntakeReadiness: true }), /explicit readiness decision/)
+      .finally(() => saveSettings({ planner_guidance: '' }));
+    assert.equal(deliveredPrompt.split('## Intake readiness\nProduce one task.').length - 1, 1);
+    if (guidance) assert.match(deliveredPrompt, /## Instance planning guidance\n[\s\S]*Prefer the smallest complete change\.\n\n## Intake readiness\n/);
+    else assert.doesNotMatch(deliveredPrompt, /## Instance planning guidance/);
+  }
 });
 
 test('planning guidance counts against the model input limit when the repository context is fitted', async () => {

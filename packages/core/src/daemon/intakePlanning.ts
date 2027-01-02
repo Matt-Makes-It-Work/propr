@@ -124,9 +124,8 @@ async function prepareIntakePlan(issue: DetectedIssue, triggers: string[], confi
         if (!linked || !await isCurrent()) return null;
     }
     if (!latestComments.some(c => isOwn(c.user?.login) && c.body?.includes(marker))) {
-        const approved = '<details><summary>Approved implementation plan</summary>\n\n' + specification.slice(0, 64000) + '\n\n</details>';
         await octokit.request('POST /repos/{owner}/{repo}/issues/{issue_number}/comments', { ...params,
-            body: marker + '\n' + (blocked ? questions : approved + await planReviewNotes(draftId, 65000 - marker.length - approved.length)) });
+            body: marker + '\n' + (blocked ? questions : await approvedPlanWithNotes(specification, draftId, 65000 - marker.length)) });
     }
     if (blocked) {
         if (!await isCurrent()) return null;
@@ -155,8 +154,15 @@ async function prepareIntakePlan(issue: DetectedIssue, triggers: string[], confi
     return { ...issue, approvedIntakeSpecification: specification };
 }
 
-// What the planner did with the review findings, as recorded with each peer-review cycle.
-// `room` is what the approved plan leaves of GitHub's comment limit.
+// The approved plan and, below it, the planner's review notes, within `room` characters of GitHub's comment limit.
+// A plan too long to show whole is cut further so that the notes stay whole. It keeps at least 48,000 characters.
+export async function approvedPlanWithNotes(specification: string, draftId: string, room: number): Promise<string> {
+    const open = '<details><summary>Approved implementation plan</summary>\n\n', close = '\n\n</details>';
+    const notes = await planReviewNotes(draftId, room - open.length - close.length - Math.min(specification.length, 48000));
+    return open + specification.slice(0, Math.min(64000, room - open.length - close.length - notes.length)) + close + notes;
+}
+
+// What the planner did with the review findings, as recorded with each peer-review cycle, cut to `room` characters.
 export async function planReviewNotes(draftId: string, room: number): Promise<string> {
     const draft = await db('task_drafts').where({ draft_id: draftId }).first('generation_trace');
     const cycles = parseGenerationTrace(draft?.generation_trace).steps.find(step => step.name === 'peer_review')?.data?.cycles;
