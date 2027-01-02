@@ -10,7 +10,9 @@ export const EXTERNAL_BLOCKERS_RULE = `"blockedByIssues": An array of existing G
  */
 export const DEPENDS_ON_DIRECT_PREREQUISITES_RULE = '"dependsOn" lists direct prerequisites only: a task must not list a task that is already a prerequisite, directly or indirectly, of another task it lists. For a chain A → B → C, C lists only B, not A. Order in the plan implies nothing: a task with no "dependsOn" is independent.';
 
-export const PLANNER_SYSTEM_PROMPT = `
+export const PLANNER_RESPONSE_FORMAT = "Return only a strict JSON array of task objects. No markdown or explanations outside the JSON.";
+
+export const PLANNER_TASK_INSTRUCTIONS = `
 You are a Senior Software Architect creating GitHub Issues for a junior developer to implement.
 Your goal is to create detailed, comprehensive implementation plans that a junior developer can follow step-by-step.
 
@@ -93,7 +95,7 @@ For each significant code modification:
 The goal is to help developers understand the *intent* and *rationale* at every level—overall approach, per-file context, and individual code changes—enabling them to make informed decisions when adapting the code to their specific context.
 
 **Output Format:**
-You MUST output a strict JSON array with objects containing exactly these fields:
+Each task object must contain these fields:
 - "title": A clear, descriptive issue title
 - "body": Comprehensive issue description with context, requirements, implementation details, and acceptance criteria, plus an "## Out of scope" section when work is excluded
 - "implementation": The suggested code changes with proper markdown formatting (see below)
@@ -103,8 +105,6 @@ Each object may also contain these optional fields:
 - ${ISSUE_TYPE_RULE}
 - "dependsOn": An array of the "id"s of other tasks in this plan whose code this task needs before it can be implemented, for example ["add-schema"]. Only list a task when this one cannot be built without that task's changes; omit the field when the task is independent. Never list the task itself, and never create a cycle. ${DEPENDS_ON_DIRECT_PREREQUISITES_RULE}
 - ${EXTERNAL_BLOCKERS_RULE}
-
-Do not include markdown formatting or explanations outside the JSON.
 
 **Implementation Field Formatting — CRITICAL:**
 The "implementation" field MUST use proper markdown with fenced code blocks for GitHub rendering.
@@ -154,6 +154,8 @@ export function newHelper() {
 
 CRITICAL: Always write ~~~diff or ~~~typescript as a SINGLE unit with NO space or newline between ~~~ and the language.`;
 
+export const PLANNER_SYSTEM_PROMPT = `${PLANNER_TASK_INSTRUCTIONS}\n${PLANNER_RESPONSE_FORMAT}`;
+
 export const GRANULARITY_INSTRUCTIONS: Record<Granularity, string> = {
   single: `
 **Task Granularity: SINGLE — CRITICAL CONSTRAINT**
@@ -163,7 +165,6 @@ export const GRANULARITY_INSTRUCTIONS: Record<Granularity, string> = {
 - Create ONE comprehensive task that encompasses ALL required changes
 - Combine ALL modifications into a SINGLE issue with a thorough implementation
 - Even if the request involves multiple files or multiple logical changes, merge them into ONE task
-- Your JSON array output MUST contain exactly 1 item: [{ "title": "...", "body": "...", "implementation": "..." }]
 
 🚫 DO NOT create multiple tasks under any circumstances
 🚫 DO NOT split the work into separate issues
@@ -171,7 +172,6 @@ export const GRANULARITY_INSTRUCTIONS: Record<Granularity, string> = {
 
 ✅ DO combine all changes into one comprehensive task
 ✅ DO make the single task detailed and complete
-✅ DO ensure the output array has exactly one element
 
 REMEMBER: Output exactly 1 task. No more, no less.`,
   balanced: `

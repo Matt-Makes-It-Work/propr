@@ -8,7 +8,7 @@
  * repair model re-emitting the whole plan.
  */
 
-import { DEPENDS_ON_DIRECT_PREREQUISITES_RULE, ISSUE_TYPE_RULE, EXTERNAL_BLOCKERS_RULE, type Plan } from '../../claude/prompts/plannerPrompts.js';
+import { PLANNER_RESPONSE_FORMAT, DEPENDS_ON_DIRECT_PREREQUISITES_RULE, ISSUE_TYPE_RULE, EXTERNAL_BLOCKERS_RULE, type Plan } from '../../claude/prompts/plannerPrompts.js';
 import logger from '../../utils/logger.js';
 import type { SyntheticRoutingSession } from '../syntheticRoutingService.js';
 import { PlanFileAgentUnavailableError, runPlanFileAgent } from './planFileAgent.js';
@@ -24,12 +24,14 @@ export function resolvePlanGenerationMode(env: NodeJS.ProcessEnv = process.env):
   return env.PROPR_PLAN_GENERATION_MODE?.trim().toLowerCase() === 'response' ? 'response' : 'file';
 }
 
-/** The planner prompt plus the file contract, which replaces its reply format. */
+export function buildPlanResponsePrompt(fullContext: string): string {
+  return `${fullContext}\n\n${PLANNER_RESPONSE_FORMAT}`;
+}
 export function buildPlanFilePrompt(fullContext: string): string {
   return `${fullContext}
 
 ---
-## How to deliver the plan (this replaces the output format above)
+## How to deliver the plan
 
 Do not put the plan in your reply. Write it to files in the current directory:
 
