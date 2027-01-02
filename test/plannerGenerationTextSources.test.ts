@@ -212,3 +212,29 @@ test('planning guidance counts against the model input limit when the repository
   assert.ok(draft.generated_context.length < 12000);
   assert.ok(deliveredPrompt.includes(guidance) && deliveredPrompt.length <= limit);
 });
+
+test('with no guidance, issue intake fits the repository context as before, without counting the readiness text', async () => {
+  const { getRawInputCharLimit } = await import('../packages/core/src/services/planning/index.js');
+  const limit = getRawInputCharLimit('codex:gpt-5.3-codex')!;
+  const insert = (draftId: string) => db('task_drafts').insert({ draft_id: draftId, user_id: 'operator', repository: 'acme/cars', initial_prompt: requirement,
+    context_config: JSON.stringify({ generationModel: 'codex:gpt-5.3-codex', granularity: 'single', peerReview: { enabled: false } }),
+    generation_trace: JSON.stringify({ steps: [], runId: draftId }), status: 'generating' });
+  // What the prompt adds around the repository context.
+  const plain = randomUUID();
+  await insert(plain);
+  await generatePlan({ draftId: plain, runId: plain, worktreePath: root, githubToken: '' });
+  const overhead = (await db('task_drafts').where({ draft_id: plain }).first()).generated_context.length - '<repo />'.length;
+  // A repository context that fits with 100 characters to spare, which is less than the readiness text needs.
+  const draftId = randomUUID();
+  await insert(draftId);
+  const size = limit - 100 - overhead;
+  repoContexts.push('repository text\n'.repeat(Math.ceil(size / 16)).slice(0, size), '<smaller />');
+  deliveredPrompt = '';
+  try {
+    // The context is not generated again, smaller. The attempt fails on the prompt's size, as it did before this setting.
+    await assert.rejects(generatePlan({ draftId, runId: draftId, worktreePath: root, githubToken: '', checkIntakeReadiness: true }), /Prompt exceeds agent input size/);
+    assert.deepEqual([repoContexts, deliveredPrompt], [['<smaller />'], '']);
+  } finally {
+    repoContexts.length = 0;
+  }
+});

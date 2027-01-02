@@ -335,7 +335,8 @@ export async function generatePlan(options: GeneratePlanOptions): Promise<Plan> 
     fullContext = await generateRepositoryContext({
       draft, draftId, runId, worktreePath, githubToken, correlationId, generationModel,
       config, rawContextLevel: parsedContextConfig?.contextLevel, correlatedLogger, registry,
-      contextModelSetting: settings.planner_context_model, promptSuffix,
+      // With no guidance the context is fitted as it was before this setting, without counting the intake readiness text.
+      contextModelSetting: settings.planner_context_model, promptSuffix: planningGuidanceSection(settings) ? promptSuffix : '',
     });
     // The coding model handles JSON repair independently of the generation model.
     // Keep routing lazy so successful plans consume no repair capacity.
