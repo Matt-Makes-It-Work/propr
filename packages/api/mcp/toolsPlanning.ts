@@ -53,12 +53,14 @@ export function addPlanningTools(tools: McpTool[], deps: ToolDeps, planner: Retu
       .refine(() => false, { abort: true, when: payload => payload.issues.length > 0 }),
     z.array(planTask).min(1).max(maxItemsWithBlockers),
   ], {
-    // Name what the plain 50-item list finds wrong, each with its item and field. When it
-    // finds nothing, the plan is only too long to carry external blockers.
+    // Name what the plain 50-item list finds wrong, each with its item and field, and add the
+    // lower limit for a plan that carries external blockers, which that list does not know.
     error: ({ input }) => {
-      const issues = anyPlan.safeParse(input).error?.issues ?? [];
-      return issues.length ? issues.map(issue => [issue.path.join('.'), issue.message].filter(Boolean).join(': ')).join('; ')
-        : `A plan may contain at most ${maxItemsWithBlockers} items when any item supplies blockedByIssues.`;
+      const problems = (anyPlan.safeParse(input).error?.issues ?? []).map(issue => [issue.path.join('.'), issue.message].filter(Boolean).join(': '));
+      if (Array.isArray(input) && input.length > maxItemsWithBlockers && input.some(item => item?.blockedByIssues !== undefined)) {
+        problems.push(`A plan may contain at most ${maxItemsWithBlockers} items when any item supplies blockedByIssues; omit empty blockedByIssues lists.`);
+      }
+      return problems.join('; ') || undefined;
     },
   }).describe('Up to 50 items, including issueType; up to 29 items when any item supplies blockedByIssues (up to 20 per item). Omit empty blockedByIssues lists for larger plans.');
   

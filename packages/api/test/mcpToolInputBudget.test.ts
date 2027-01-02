@@ -72,6 +72,7 @@ test('plan input keeps the 50-item limit, typed or not, and strictly bounds exte
       assert.ok(!parsed.success, `${name} accepted a plan it must refuse`);
       return parsed.error.issues.map(issue => issue.message).join(' | ');
     };
+    assert.match(refusal([]), /1 items/);
     assert.match(refusal([...typed, { ...typed[0], id: 'step-50' }]), /50 items/);
     assert.match(refusal([...rich, typed[29]]), /at most 29 items when any item supplies blockedByIssues/);
     assert.match(refusal(typed.map((item, index) => index === 0 ? { ...item, blockedByIssues: [] } : item)), /at most 29 items/);
@@ -81,6 +82,8 @@ test('plan input keeps the 50-item limit, typed or not, and strictly bounds exte
     assert.match(refusal([{ ...typed[0], misspelledBlockers: ['#1'] }]), /Unrecognized key: "misspelledBlockers"/);
     // Every problem is named, each with its item and field.
     assert.match(refusal(typed.map((item, index) => index === 3 ? { ...item, title: undefined } : index === 4 ? { ...item, body: undefined } : item)), /^3\.title: .*; 4\.body: /);
+    // A field mistake does not hide the limit the same plan also breaks.
+    assert.match(refusal([...rich, { ...typed[29], title: undefined }]), /^29\.title: .*; A plan may contain at most 29 items/);
   }
 });
 
