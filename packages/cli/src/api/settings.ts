@@ -158,6 +158,7 @@ export interface SystemSettings extends Partial<TokenOutlierSettings> {
   planner_peer_review_models?: string[];
   planner_peer_review_panel_size?: number;
   planner_peer_review_max_cycles?: number;
+  planner_guidance?: string;
   ultrafix_review_models?: string[];
   ultrafix_review_exclude_author?: boolean;
   ultrafix_rating_goal: number;
@@ -370,6 +371,7 @@ export interface UpdateSettingsOptions extends Partial<TokenOutlierSettings> {
   planner_peer_review_models?: string[];
   planner_peer_review_panel_size?: number;
   planner_peer_review_max_cycles?: number;
+  planner_guidance?: string;
   ultrafix_review_models?: string[];
   ultrafix_review_exclude_author?: boolean;
   pr_review_use_panel?: boolean;
@@ -497,6 +499,7 @@ export const VALID_SETTING_KEYS: SettingKey[] = [
   "planner_peer_review_models",
   "planner_peer_review_panel_size",
   "planner_peer_review_max_cycles",
+  "planner_guidance",
   "ultrafix_review_models",
   "ultrafix_review_exclude_author",
   "ultrafix_rating_goal",
@@ -783,6 +786,12 @@ export function parseSettingValue(key: SettingKey, value: string): number | stri
     case "pr_review_prompt": {
       if (value.length > MAX_PR_REVIEW_PROMPT_LENGTH) {
         throw new Error(`Invalid value for ${key}: must be at most ${MAX_PR_REVIEW_PROMPT_LENGTH} characters`);
+      }
+      return value;
+    }
+    case "planner_guidance": {
+      if (value.length > 16000) {
+        throw new Error(`Invalid value for ${key}: must be at most 16000 characters`);
       }
       return value;
     }

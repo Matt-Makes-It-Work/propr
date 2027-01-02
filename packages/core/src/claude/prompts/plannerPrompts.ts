@@ -256,6 +256,8 @@ export interface RefinementResponse {
   action: 'modified' | 'answered' | 'clarify';
   summary: string;
   plan: Plan;
+  /** The action and summary as the model gave them, before defaults were applied. A missing key was not given. */
+  given?: { action?: string; summary?: string };
 }
 
 export interface PlanItem {

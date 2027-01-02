@@ -158,4 +158,40 @@ describe('plan refinement returns complete plans only', () => {
             });
         }
     }
+
+    test('reports the action and summary the model itself gave, apart from the defaults applied for it', async () => {
+        // A silent edit list that changes nothing: the summary is written here, and none was given.
+        llmResponses.push(JSON.stringify({ action: 'modified', plan: currentPlan.map((_, index) => ({ action: 'retain', index })) }));
+        const silent = await refinePlan(options);
+        assert.equal(silent.summary, 'Applied 3 edits to the existing plan. Plan processed.');
+        assert.deepEqual(silent.plan, currentPlan);
+        assert.deepEqual(silent.given, { action: 'modified' });
+
+        // An action outside the contract becomes a modified plan and is still reported as given.
+        // A "given" key in the model's own JSON is not used.
+        const asked = { action: 'needs_clarification', summary: 'Which accounts keep access?' };
+        llmResponses.push(JSON.stringify({ ...asked, plan: currentPlan, given: { action: 'modified', summary: 'Applied.' } }));
+        const unknown = await refinePlan(options);
+        assert.equal(unknown.action, 'modified');
+        assert.deepEqual(unknown.given, asked);
+
+        // A bare array gives neither.
+        llmResponses.push(JSON.stringify(currentPlan));
+        assert.deepEqual((await refinePlan(options)).given, {});
+
+        // When the plan has to be asked for again, an answer outside the contract stays on record.
+        const applied = { action: 'modified', summary: 'Applied.' };
+        llmResponses.push(JSON.stringify({ ...asked, plan: [] }), JSON.stringify({ ...applied, plan: currentPlan }));
+        const retried = await refinePlan(options);
+        assert.equal(runLightweightLLMAnalysis.mock.callCount(), 5);
+        assert.deepEqual([retried.action, retried.given], ['modified', asked]);
+
+        // After an answer within the contract, the retry is the model's answer, including a question it asks then.
+        const question = { action: 'clarify', summary: 'Which accounts keep access?' };
+        llmResponses.push(JSON.stringify({ ...applied, plan: [] }), JSON.stringify({ ...question, plan: currentPlan }));
+        const clarified = await refinePlan(options);
+        assert.deepEqual([clarified.action, clarified.given, clarified.plan], ['clarify', question, currentPlan]);
+        llmResponses.push(JSON.stringify({ action: 'modified', plan: [] }), JSON.stringify({ ...applied, plan: currentPlan }));
+        assert.deepEqual((await refinePlan(options)).given, applied);
+    });
 });

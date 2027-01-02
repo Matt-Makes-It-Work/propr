@@ -11,6 +11,7 @@ const forkFeatureLimits = {
     'routeRegistry.ts',
     'routes/configRepoValidation.ts',
     'routes/configRoutes.ts',
+    'routes/configRoutesSettings.ts',
     'routes/plannerActionHandlers.ts',
     'test/planRevisions.test.ts',
   ],

@@ -106,6 +106,7 @@ function getSettingDescription(key: SettingKey): string {
     planner_peer_review_models: 'Plan reviewer models',
     planner_peer_review_panel_size: 'Reviewers per plan',
     planner_peer_review_max_cycles: 'Maximum plan review cycles',
+    planner_guidance: 'Instance guidance for plan generation, plan peer review and refinement (empty = none)',
     ultrafix_review_models: 'Optional reviewer pool as a JSON array of model IDs or agent:model pairs (empty expands pr_review_model Synthetic pool)',
     ultrafix_review_exclude_author: 'Exclude the PR authoring model/provider when picking multi-agent Ultrafix reviewers (true/false, default true)',
     ultrafix_rating_goal: "Target quality rating for ultrafix cycles",

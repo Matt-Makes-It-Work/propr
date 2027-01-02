@@ -223,6 +223,10 @@ function normalizePlannerPeerReviewSettings(settings: Record<string, unknown>): 
   if ('planner_peer_review_enabled' in settings && typeof settings.planner_peer_review_enabled !== 'boolean') {
     throw new ConfigRouteError(400, { error: 'planner_peer_review_enabled must be a boolean' });
   }
+  const guidance = settings.planner_guidance;
+  if (guidance !== undefined && (typeof guidance !== 'string' || guidance.length > 16000)) {
+    throw new ConfigRouteError(400, { error: 'planner_guidance must be a string of at most 16000 characters' });
+  }
   const models = settings.planner_peer_review_models;
   if (models !== undefined && (!Array.isArray(models) || models.length > 20 || models.some(model => typeof model !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9._:/~-]*$/.test(model.trim()) || model.length > 256))) {
     throw new ConfigRouteError(400, { error: 'planner_peer_review_models must contain up to 20 nonempty model names' });

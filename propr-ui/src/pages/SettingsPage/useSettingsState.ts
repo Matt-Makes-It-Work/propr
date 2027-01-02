@@ -49,7 +49,7 @@ export function useSettingsState() {
     planner_peer_review_enabled: false,
     planner_peer_review_models: [],
     planner_peer_review_panel_size: 2,
-    planner_peer_review_max_cycles: 1,
+    planner_peer_review_max_cycles: 1, planner_guidance: '',
     planner_generation_model: '',
     default_agent_alias: '',
     auto_resolve_merge_conflicts: false, followup_requires_assignment: false, review_status_check_enabled: true, plan_dependency_links_readback: true, epic_tracking_issue_enabled: false,

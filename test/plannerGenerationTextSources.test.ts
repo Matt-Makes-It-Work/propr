@@ -19,7 +19,8 @@ mock.module('../packages/core/src/services/planning/branchOperations.js', { name
 const utils = await import('../packages/core/src/services/planning/planningUtils.js');
 mock.module('../packages/core/src/services/planning/planningUtils.js', { namedExports: { ...utils, findFilesForPlan: async () => [] } });
 const context = await import('../packages/core/src/services/context/index.js');
-mock.module('../packages/core/src/services/context/index.js', { namedExports: { ...context, generateContext: async () => ({ includedFiles: [], totalTokens: 10, context: '<repo />' }) } });
+const repoContexts: string[] = [];
+mock.module('../packages/core/src/services/context/index.js', { namedExports: { ...context, generateContext: async () => ({ includedFiles: [], totalTokens: 10, context: repoContexts.shift() ?? '<repo />' }) } });
 const summaries = await import('../packages/core/src/services/relevance/contextBuilder.js');
 mock.module('../packages/core/src/services/relevance/contextBuilder.js', { namedExports: { ...summaries, loadSummaryContextRows: async ({ repoName, branch }: { repoName?: string; branch?: string }) => ({ repoName, requestedBranch: branch || 'HEAD', summaryBranch: null, fileSummaries: [], dirSummaries: [] }), buildSummaryContext: async () => ({ context: '' }) } });
 
@@ -131,7 +132,12 @@ test('generatePlan reviews before completion, revises the plan and accounts for 
   await db('task_drafts').insert({ draft_id: draftId, user_id: 'operator', repository: 'acme/cars', initial_prompt: requirement,
     context_config: JSON.stringify({ generationModel: 'codex:gpt-5.3-codex', granularity: 'single', peerReview: { enabled: true } }),
     generation_trace: JSON.stringify({ steps: [], runId: draftId }), status: 'generating' });
-  const plan = await generatePlan({ draftId, runId: draftId, worktreePath: root, githubToken: '' });
+  const { saveSettings } = await import('../packages/core/src/config/configManager.js');
+  await saveSettings({ planner_guidance: 'Prefer the smallest complete change.' });
+  const plan = await generatePlan({ draftId, runId: draftId, worktreePath: root, githubToken: '' }).finally(() => saveSettings({ planner_guidance: '' }));
+  // The instance guidance reaches the planner's own prompt, once.
+  assert.equal(deliveredPrompt.split('## Instance planning guidance').length - 1, 1);
+  assert.match(deliveredPrompt, /Prefer the smallest complete change\./);
   assert.equal(plan[0].title, 'Implement and test status');
   assert.deepEqual(analysisCalls.slice().sort(), ['gpt-5.3-codex', 'model-a', 'model-b']);
   const draft = await db('task_drafts').where({ draft_id: draftId }).first();
@@ -141,4 +147,41 @@ test('generatePlan reviews before completion, revises the plan and accounts for 
   assert.deepEqual((await listPlanRevisions(db, draftId))[0].titles, [item.title]);
   const { readPlanSpend } = await import('../packages/core/src/services/taskPlanning/planSpend.js');
   assert.equal((await readPlanSpend(draftId))?.breakdown.planningUsd, 0.75);
+});
+
+test('issue intake sends the planner the guidance and then the readiness contract', async () => {
+  const draftId = randomUUID();
+  const { saveSettings } = await import('../packages/core/src/config/configManager.js');
+  await db('task_drafts').insert({ draft_id: draftId, user_id: 'operator', repository: 'acme/cars', initial_prompt: requirement,
+    context_config: JSON.stringify({ generationModel: 'codex:gpt-5.3-codex', granularity: 'single', peerReview: { enabled: false } }),
+    generation_trace: JSON.stringify({ steps: [], runId: draftId }), status: 'generating' });
+  await saveSettings({ planner_guidance: 'Prefer the smallest complete change.' });
+  // The stub planner ignores the contract, so intake refuses its plan. What it was sent is the subject here.
+  await assert.rejects(generatePlan({ draftId, runId: draftId, worktreePath: root, githubToken: '', checkIntakeReadiness: true }), /explicit readiness decision/)
+    .finally(() => saveSettings({ planner_guidance: '' }));
+  assert.match(deliveredPrompt, /## Instance planning guidance\n[\s\S]*Prefer the smallest complete change\.[\s\S]*## Intake readiness\nProduce one task\./);
+});
+
+test('planning guidance counts against the model input limit when the repository context is fitted', async () => {
+  const draftId = randomUUID();
+  const { saveSettings } = await import('../packages/core/src/config/configManager.js');
+  const { getRawInputCharLimit } = await import('../packages/core/src/services/planning/index.js');
+  const limit = getRawInputCharLimit('codex:gpt-5.3-codex')!;
+  await db('task_drafts').insert({ draft_id: draftId, user_id: 'operator', repository: 'acme/cars', initial_prompt: requirement,
+    context_config: JSON.stringify({ generationModel: 'codex:gpt-5.3-codex', granularity: 'single', peerReview: { enabled: false } }),
+    generation_trace: JSON.stringify({ steps: [], runId: draftId }), status: 'generating' });
+  const guidance = 'Prefer the smallest complete change. '.repeat(500).slice(0, 16000).trim();
+  await saveSettings({ planner_guidance: guidance });
+  // The first repository context fits the limit on its own and exceeds it only once the guidance is added.
+  repoContexts.push('repository text\n'.repeat(limit / 16).slice(0, limit - 12000));
+  try {
+    await generatePlan({ draftId, runId: draftId, worktreePath: root, githubToken: '' });
+  } finally {
+    await saveSettings({ planner_guidance: '' });
+    repoContexts.length = 0;
+  }
+  // The context was generated again, smaller, and the prompt that reached the planner is within the limit.
+  const draft = await db('task_drafts').where({ draft_id: draftId }).first();
+  assert.ok(draft.generated_context.length < 12000);
+  assert.ok(deliveredPrompt.includes(guidance) && deliveredPrompt.length <= limit);
 });

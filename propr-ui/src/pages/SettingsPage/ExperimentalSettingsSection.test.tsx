@@ -315,3 +315,17 @@ describe('field-scoped settings autosaves', () => {
     expect(result.current.settings.ultrafix_review_models).toEqual(['codex:gpt-6-astra']);
   });
 });
+
+describe('planning guidance setting', () => {
+  it('loads the saved guidance and saves an edit as its own field on blur', async () => {
+    apiMocks.getSettings.mockResolvedValue({ planner_guidance: 'Prefer the smallest complete change.' });
+    const { result } = renderHook(() => useSettingsState());
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    expect(result.current.settings.planner_guidance).toBe('Prefer the smallest complete change.');
+    act(() => {
+      result.current.setSettingDraft('planner_guidance', 'Ask only when a decision is missing.');
+      result.current.triggerSettingsSave({ currentTarget: { name: 'planner_guidance' } } as FocusEvent<HTMLTextAreaElement>);
+    });
+    await waitFor(() => expect(apiMocks.updateSettings).toHaveBeenCalledExactlyOnceWith({ planner_guidance: 'Ask only when a decision is missing.' }));
+  });
+});

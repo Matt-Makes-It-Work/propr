@@ -64,6 +64,8 @@ export const SETTINGS_CATALOG: SettingEntry[] = [
     docs: 'features/planning', description: 'Number of distinct reviewers to request per cycle, from 1 to 5. Defaults to 2.' },
   { ...execution('models.planner_peer_review_max_cycles', 'Maximum plan review cycles', 'Settings → AI models & reasoning → Model selection', ['planner_peer_review_max_cycles']),
     docs: 'features/planning', description: 'Maximum review and refinement cycles per invocation, from 1 to 3. Defaults to 1.' },
+  { ...execution('models.planner_guidance', 'Planning guidance', 'Settings → AI models & reasoning → Model selection', ['planner_guidance', 'planning guidance']),
+    docs: 'features/planning', description: 'Instance guidance added to plan generation, plan peer review and the refinement after review. Up to 16,000 characters; empty by default.' },
   execution('models.planner_generation_model', 'Planner generation model', 'Settings → AI models & reasoning → Model selection', ['planner_generation_model']),
   {
     ...execution('automation.max_provider_replacements', 'Provider failure replacements', 'Settings → Workflow & PR rules → Processing', ['max_provider_replacements', 'task replacement attempts', 'retry provider failures'], ['MAX_PROVIDER_REPLACEMENTS']),

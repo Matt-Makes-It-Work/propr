@@ -2,6 +2,7 @@ import { excludeLabelsFor, readTriggerApplicationEvidence } from './triggerAppli
 import { isAuthorizedIssueTriggerActor } from './issueTriggerAuthorization.js';
 import { repositoryNotificationsEnabled } from '../services/taskPlanning/epicQueueBlockedNotify.js';
 import { parseContextConfigRecord } from '../services/taskPlanning/planSpendCeiling.js';
+import { parseGenerationTrace } from '../services/planning/traceService.js';
 import { v5 as uuidv5 } from 'uuid';
 import { createHash, randomUUID } from 'node:crypto';
 import { isValidGitBranchName } from '@propr/shared';
@@ -123,8 +124,9 @@ async function prepareIntakePlan(issue: DetectedIssue, triggers: string[], confi
         if (!linked || !await isCurrent()) return null;
     }
     if (!latestComments.some(c => isOwn(c.user?.login) && c.body?.includes(marker))) {
+        const approved = '<details><summary>Approved implementation plan</summary>\n\n' + specification.slice(0, 64000) + '\n\n</details>';
         await octokit.request('POST /repos/{owner}/{repo}/issues/{issue_number}/comments', { ...params,
-            body: marker + '\n' + (blocked ? questions : '<details><summary>Approved implementation plan</summary>\n\n' + specification.slice(0, 64000) + '\n\n</details>') });
+            body: marker + '\n' + (blocked ? questions : approved + await planReviewNotes(draftId, 65000 - marker.length - approved.length)) });
     }
     if (blocked) {
         if (!await isCurrent()) return null;
@@ -151,6 +153,20 @@ async function prepareIntakePlan(issue: DetectedIssue, triggers: string[], confi
     }
     if (!await isCurrent()) return null;
     return { ...issue, approvedIntakeSpecification: specification };
+}
+
+// What the planner did with the review findings, as recorded with each peer-review cycle.
+// `room` is what the approved plan leaves of GitHub's comment limit.
+export async function planReviewNotes(draftId: string, room: number): Promise<string> {
+    const draft = await db('task_drafts').where({ draft_id: draftId }).first('generation_trace');
+    const cycles = parseGenerationTrace(draft?.generation_trace).steps.find(step => step.name === 'peer_review')?.data?.cycles;
+    const notes = (Array.isArray(cycles) ? cycles : []).map(cycle => cycle?.summary).filter(summary => typeof summary === 'string' && summary.trim()).join('\n\n');
+    if (!notes) return '';
+    const heading = '\n\n**Plan review notes**\n\n';
+    const cut = '\n\n_Notes cut to fit this comment. The full text is in the plan\'s generation trace._';
+    if (heading.length + notes.length <= room) return heading + notes;
+    const kept = room - heading.length - cut.length;
+    return kept > 0 ? heading + notes.slice(0, kept) + cut : '';
 }
 
 async function generateIntakePlan({ draftId, revision, userId, brief, repository, issue, baseBranch, deps }: {

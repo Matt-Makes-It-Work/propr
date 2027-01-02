@@ -30,6 +30,7 @@ interface AIModelSelectionSettings {
   planner_peer_review_models: string[];
   planner_peer_review_panel_size: number;
   planner_peer_review_max_cycles: number;
+  planner_guidance: string;
   planner_generation_model: string;
   default_agent_alias: string;
   model_reasoning_level: string;
@@ -54,6 +55,8 @@ interface AIModelSelectionSectionProps {
   onSettingChange: (e: React.ChangeEvent<HTMLSelectElement | HTMLInputElement>) => void;
   onReviewPromptChange: (e: React.ChangeEvent<HTMLTextAreaElement>) => void;
   onReviewPromptBlur: React.FocusEventHandler<HTMLTextAreaElement>;
+  onPlanningGuidanceChange: (e: React.ChangeEvent<HTMLTextAreaElement>) => void;
+  onPlanningGuidanceBlur: React.FocusEventHandler<HTMLTextAreaElement>;
   onReviewContextEnabledChange: (enabled: boolean) => void;
   onReviewContextBudgetPercentChange: (percent: number) => void;
   onReviewContextBudgetPercentCommit: (percent: number) => void;
@@ -88,6 +91,8 @@ const AIModelSelectionSection: React.FC<AIModelSelectionSectionProps> = ({
   onSettingChange,
   onReviewPromptChange,
   onReviewPromptBlur,
+  onPlanningGuidanceChange,
+  onPlanningGuidanceBlur,
   onReviewContextEnabledChange,
   onReviewContextBudgetPercentChange,
   onReviewContextBudgetPercentCommit,
@@ -248,6 +253,11 @@ const AIModelSelectionSection: React.FC<AIModelSelectionSectionProps> = ({
             value={settings.planner_peer_review_max_cycles} onChange={onSettingChange}>
             {[1, 2, 3].map(size => <option key={size}>{size}</option>)}
           </select>
+        </SettingsField>
+        <SettingsField label="Planning guidance" htmlFor="planner_guidance"
+          helperText="Added to plan generation, plan peer review and the refinement after review. Up to 16,000 characters. Leave empty for none.">
+          <textarea id="planner_guidance" name="planner_guidance" className={`${SETTINGS_CONTROL} font-mono`} rows={6}
+            value={settings.planner_guidance} onChange={onPlanningGuidanceChange} onBlur={onPlanningGuidanceBlur} />
         </SettingsField>
 
         <SettingsField

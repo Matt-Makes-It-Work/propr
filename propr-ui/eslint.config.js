@@ -13,6 +13,7 @@ const forkFeatureLimits = {
     'src/components/RepositorySettingsBar.tsx',
     'src/components/TaskPlanner/SetupWizard.tsx',
     'src/pages/SettingsPage/AIModelSelectionSection.tsx',
+    'src/pages/SettingsPage/index.tsx',
   ],
   complexity: [
     'src/components/RepositorySettingsBar.tsx',

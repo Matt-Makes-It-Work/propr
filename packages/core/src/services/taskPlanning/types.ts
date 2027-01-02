@@ -116,6 +116,8 @@ export interface RefinePlanResult {
   plan: Plan;
   action: 'modified' | 'answered' | 'clarify';
   summary: string;
+  /** The action and summary as the model gave them, before defaults were applied. A missing key was not given. */
+  given?: { action?: string; summary?: string };
   /** The model actually used to refine, so callers/UI can display it. */
   model: string;
   /** True when edit-style model output was applied to the existing plan. */
@@ -207,6 +209,8 @@ export interface ContextGenerationParams {
   budgets: TokenBudgetResult;
   base64Images: Base64Image[];
   textSourceSection?: string;
+  /** Text the caller appends to the fitted context. It counts against the model limits. */
+  promptSuffix?: string;
   draft: TaskDraft;
   draftId: string;
   /** Active planner run used to guard trace mutations against abort/restart races. */

@@ -110,6 +110,16 @@ export function assembleRefinementPrompt(params: {
 }
 
 /**
+ * What the model itself said once it has been asked again for the complete plan. The retry is its answer,
+ * unless the first answer was outside the contract: that one stays on record, so the retry cannot turn it
+ * into an ordinary modified plan.
+ */
+function givenAfterRetry(first: RefinementResponse['given'], retry: RefinementResponse['given']): RefinementResponse['given'] {
+  const offContract = first && first.action !== 'modified' && (first.action || first.summary);
+  return offContract ? first : retry;
+}
+
+/**
  * Normalize a parsed LLM response into a RefinementResponse.
  * Wraps plain arrays and applies default values for missing fields.
  */
@@ -123,7 +133,8 @@ function toRefinementResponse(
     return {
       action: 'modified',
       summary: 'Plan updated based on your instruction.',
-      plan: parsed
+      plan: parsed,
+      given: {}
     };
   }
 
@@ -133,6 +144,13 @@ function toRefinementResponse(
     planIsArray: Array.isArray(parsed.plan)
   }, 'Parsed refinement response structure');
 
+  // What the model itself said, read from its own top-level fields before any default is applied.
+  // Always set here, so a "given" key in the model's JSON is never used.
+  const raw = parsed as { action?: unknown; summary?: unknown };
+  parsed.given = {
+    ...(typeof raw.action === 'string' ? { action: raw.action } : {}),
+    ...(typeof raw.summary === 'string' && raw.summary.trim() ? { summary: raw.summary } : {}),
+  };
   return parsed;
 }
 
@@ -457,7 +475,7 @@ export async function refinePlan(options: RefinePlanOptions): Promise<RefinePlan
       }),
     });
     if (repaired) {
-      refinementResponse = repaired;
+      refinementResponse = { ...repaired, given: givenAfterRetry(refinementResponse.given, repaired.given) };
       normalized = refinementResponse.action === 'modified'
         ? normalizeRefinedPlan(currentPlan, refinementResponse.plan)
         : { ok: true as const, plan: currentPlan, merged: false, operations: undefined };
@@ -485,6 +503,7 @@ export async function refinePlan(options: RefinePlanOptions): Promise<RefinePlan
     plan: refinementResponse.plan,
     action: refinementResponse.action,
     summary: refinementResponse.summary,
+    given: refinementResponse.given,
     model: generationModel,
     merged: normalized.merged,
     operations: normalized.operations,
