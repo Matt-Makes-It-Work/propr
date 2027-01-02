@@ -15,7 +15,7 @@ import { enforceGranularity } from './granularity.js';
 import { buildPlanImportPrompt, PLAN_IMPORT_SOURCE_FILE } from './planImport.js';
 import { runPlanFileAgent } from './planFileAgent.js';
 import { extractWholeJsonArray, incompletePlanItems, PLAN_FILE, PLAN_ORIGINAL_FILE } from './planValidation.js';
-import { resolvePlanGenerationMode, tryGeneratePlanWithFiles } from './planFileGeneration.js';
+import { buildPlanResponsePrompt, resolvePlanGenerationMode, tryGeneratePlanWithFiles } from './planFileGeneration.js';
 import type { Plan } from '../../claude/prompts/plannerPrompts.js';
 import type { CallLLMOptions, CallLLMForPlanResult } from './types.js';
 
@@ -143,7 +143,7 @@ async function generatePlanFromRepositoryContext(
   // Unavailable file execution may have exhausted every routing member. Response
   // fallback is a distinct call; preserve the supplied session in response mode.
   const responseRoutingSession = fileMode ? opts.routingSession?.fork() : opts.routingSession;
-  const response = await runLightweightLLMAnalysis({ prompt: fullContext, model, correlationId: correlationId || 'plan-generation', worktreePath, githubToken, issueRef, taskId: draftId, executionType: 'plan-generation', metadata: planGenerationMetadata, routingSession: responseRoutingSession });
+  const response = await runLightweightLLMAnalysis({ prompt: buildPlanResponsePrompt(fullContext), model, correlationId: correlationId || 'plan-generation', worktreePath, githubToken, issueRef, taskId: draftId, executionType: 'plan-generation', metadata: planGenerationMetadata, routingSession: responseRoutingSession });
 
   // Check boundaries before parsing too: the generic parser may otherwise
   // accept an initial array and silently discard a trailing partial task.

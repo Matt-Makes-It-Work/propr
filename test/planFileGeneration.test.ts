@@ -71,7 +71,7 @@ const { SyntheticRoutingSession, SyntheticRoutingService, SyntheticPoolExhausted
 const { createDotPlanSnapshot } = await import('../packages/core/src/services/taskPlanning/dotPlanWorkspace.js');
 const { PLAN_VALIDATOR_SCRIPT, validatePlanTaskFiles, validatePlanText } = await import('../packages/core/src/services/taskPlanning/planValidation.js');
 const { runPlanFileAgent, PlanFileAgentUnavailableError } = await import('../packages/core/src/services/taskPlanning/planFileAgent.js');
-const { buildPlanFilePrompt, resolvePlanGenerationMode, tryGeneratePlanWithFiles } = await import('../packages/core/src/services/taskPlanning/planFileGeneration.js');
+const { buildPlanResponsePrompt, buildPlanFilePrompt, resolvePlanGenerationMode, tryGeneratePlanWithFiles } = await import('../packages/core/src/services/taskPlanning/planFileGeneration.js');
 const { callLLMForPlan } = await import('../packages/core/src/services/taskPlanning/llmCalling.js');
 
 const task = (title: string) => ({ title, body: `Why ${title} matters`, implementation: `~~~diff\n+ ${title}\n~~~` });
@@ -357,6 +357,19 @@ describe('file-based plan generation', () => {
     assert.equal(resolvePlanGenerationMode({}), 'file');
     assert.equal(resolvePlanGenerationMode({ PROPR_PLAN_GENERATION_MODE: 'file' }), 'file');
     assert.equal(resolvePlanGenerationMode({ PROPR_PLAN_GENERATION_MODE: ' Response ' }), 'response');
+  });
+
+  test('renders distinct delivery instructions for single-task intake', async () => {
+    const { buildFullContext } = await import('../packages/core/src/services/planning/contextBuilders.js');
+    const context = buildFullContext({ userRequest: 'Fix the bug', repomixContext: '', granularity: 'single' });
+    const files = buildPlanFilePrompt(context);
+    assert.doesNotMatch(files, /JSON array|output array|array length/i);
+    assert.match(files, /EXACTLY ONE task/);
+    assert.match(files, /node validate-plan/);
+    const response = buildPlanResponsePrompt(context);
+    assert.match(response, /Return only a strict JSON array/);
+    assert.match(response, /EXACTLY ONE task/);
+    assert.doesNotMatch(response, /tasks\/001\.json/);
   });
 
   test('keeps the planner prompt and replaces its reply format with the file contract', () => {

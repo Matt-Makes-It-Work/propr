@@ -2,7 +2,7 @@
  * Context building utilities for the planning service.
  */
 
-import { GRANULARITY_INSTRUCTIONS, PLANNER_SYSTEM_PROMPT } from '../../claude/prompts/plannerPrompts.js';
+import { GRANULARITY_INSTRUCTIONS, PLANNER_TASK_INSTRUCTIONS } from '../../claude/prompts/plannerPrompts.js';
 import { catalogModel } from '../../config/modelCatalogView.js';
 import type { Granularity, Base64Image, SmartFileSelection } from './planningTypes.js';
 
@@ -27,9 +27,7 @@ function getGranularityReminder(granularity: Granularity): string {
   switch (granularity) {
     case 'single':
       return `FINAL REMINDER — SINGLE TASK MODE:
-⚠️ You MUST return a JSON array with EXACTLY 1 element.
-⚠️ Do NOT create multiple tasks. Combine everything into ONE comprehensive task.
-⚠️ Array length must equal 1. This is mandatory.`;
+⚠️ Do NOT create multiple tasks. Combine everything into ONE comprehensive task.`;
     case 'balanced':
       return `REMINDER: Aim for 2-4 tasks total. Group related changes together.`;
     case 'granular':
@@ -80,13 +78,12 @@ ${additionalContext}
 
   return `<?xml version="1.0" encoding="UTF-8"?>
 <llm-context>
-  <system-prompt><![CDATA[${PLANNER_SYSTEM_PROMPT}]]></system-prompt>
+  <system-prompt><![CDATA[${PLANNER_TASK_INSTRUCTIONS}]]></system-prompt>
   <user-request><![CDATA[${userRequest}]]></user-request>${imagesSection}
   <granularity-spec><![CDATA[${granularitySpec}]]></granularity-spec>${smartSummariesSection}
   <repository-context>
 ${repomixContext}
   </repository-context>${summariesSection}${additionalContextSection}
-  <output-guidelines><![CDATA[Output ONLY a valid JSON array. No markdown, no explanations.]]></output-guidelines>
   <granularity-reminder><![CDATA[${granularityReminder}]]></granularity-reminder>
 </llm-context>`;
 }
