@@ -39,6 +39,8 @@ const executeTask = async (options: AgentTaskOptions) => {
   return { success: true };
 };
 const analysisCalls: string[] = [];
+const finding = { severity: 'major', target: item.id, flaw: 'Missing a regression test', fix: 'Add a status endpoint test' };
+let refinementPrompt = '';
 async function analyze(prompt: string, options: AnalyzeOptions) {
   const refining = options.executionType === 'plan-refinement';
   assert.equal((await db('task_drafts').where({ draft_id: options.taskId }).first()).status, 'generating');
@@ -48,8 +50,7 @@ async function analyze(prompt: string, options: AnalyzeOptions) {
     success: true, executionTimeMs: 10, costUsd: 0.25, draftId: options.taskId, repository: options.repository,
   }));
   analysisCalls.push(options.model!);
-  const finding = { severity: 'major', target: item.id, flaw: 'Missing a regression test', fix: 'Add a status endpoint test' };
-  if (refining) assert.match(prompt, /Add a status endpoint test/);
+  if (refining) refinementPrompt = prompt;
   const result = refining
     ? { action: 'modified', summary: 'Added regression coverage', plan: [{ ...item, title: 'Implement and test status' }] }
     : { score: 55, verdict: 'revise', findings: [finding] };
@@ -131,14 +132,29 @@ test('generatePlan reviews before completion, revises the plan and accounts for 
       { id: randomUUID(), directAgentAlias: 'second', model: 'model-b' },
     ] }],
   }]);
-  await db('task_drafts').insert({ draft_id: draftId, user_id: 'operator', repository: 'acme/cars', initial_prompt: requirement,
-    context_config: JSON.stringify({ generationModel: 'codex:gpt-5.3-codex', granularity: 'single', peerReview: { enabled: true } }),
-    generation_trace: JSON.stringify({ steps: [], runId: draftId }), status: 'generating' });
   const { saveSettings } = await import('../packages/core/src/config/configManager.js');
-  await saveSettings({ planner_guidance: 'Prefer the smallest complete change.' });
-  const plan = await generatePlan({ draftId, runId: draftId, worktreePath: root, githubToken: '' }).finally(() => saveSettings({ planner_guidance: '' }));
-  // The instance guidance reaches the planner's own prompt, once.
-  assert.equal(deliveredPrompt.split('## Instance planning guidance').length - 1, 1);
+  const { REFINER_SYSTEM_PROMPT } = await import('../packages/core/src/claude/prompts/plannerPrompts.js');
+  // The whole refinement prompt the planner model receives, written out. With no guidance it ends at the findings.
+  const refinement = (context: string, guidanceSection: string) => REFINER_SYSTEM_PROMPT
+    + '\n\nOriginal Context (codebase details from initial plan generation):\n' + context + '\n\n\nCurrent Plan:\n' + JSON.stringify([item], null, 2)
+    + '\n\nUser Request:\n"Plan reviewers raised the findings below. Check each one against the brief and the repository context. '
+    + 'Apply the findings that are valid and leave the plan unchanged for the ones that are not. '
+    + 'In "summary", list each finding you did not apply with a one-line reason, or state that you applied them all.'
+    + '\nBrief: ' + JSON.stringify(requirement) + '\nFindings: ' + JSON.stringify([finding, finding]) + guidanceSection + '"';
+  let plan: Awaited<ReturnType<typeof generatePlan>> = [];
+  for (const [id, guidance] of [[randomUUID(), ''], [draftId, 'Prefer the smallest complete change.']]) {
+    analysisCalls.length = 0;
+    await db('task_drafts').insert({ draft_id: id, user_id: 'operator', repository: 'acme/cars', initial_prompt: requirement,
+      context_config: JSON.stringify({ generationModel: 'codex:gpt-5.3-codex', granularity: 'single', peerReview: { enabled: true } }),
+      generation_trace: JSON.stringify({ steps: [], runId: id }), status: 'generating' });
+    await saveSettings({ planner_guidance: guidance });
+    plan = await generatePlan({ draftId: id, runId: id, worktreePath: root, githubToken: '' }).finally(() => saveSettings({ planner_guidance: '' }));
+    const context = (await db('task_drafts').where({ draft_id: id }).first()).generated_context;
+    assert.equal(refinementPrompt, refinement(context, guidance && '\n\n## Instance planning guidance\nWhere this guidance conflicts with the built-in '
+      + 'writing-style guidance, this guidance takes precedence. It never changes the required output format.\n\n' + guidance));
+    // The instance guidance reaches the planner's own prompt once, and not at all when there is none.
+    assert.equal(deliveredPrompt.split('## Instance planning guidance').length - 1, guidance ? 1 : 0);
+  }
   assert.match(deliveredPrompt, /Prefer the smallest complete change\./);
   assert.equal(plan[0].title, 'Implement and test status');
   assert.deepEqual(analysisCalls.slice().sort(), ['gpt-5.3-codex', 'model-a', 'model-b']);

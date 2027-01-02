@@ -56,8 +56,9 @@ test('unavailable or author-only panels preserve the valid plan', async () => {
   }
 });
 
-test('intake holds only for a missing decision and approves the last permitted refinement without another review', async () => {
-  const automatic = { ...input, checkIntakeReadiness: true, overrides: { maxCycles: 1 } };
+test('intake holds only for a missing decision and approves its one refinement without another review', async () => {
+  // The stored cycle count is two. Intake makes one review and one refinement all the same.
+  const automatic = { ...input, checkIntakeReadiness: true };
   const revise = JSON.stringify({ score: 50, verdict: 'REVISE', findings: [{ severity: 'major', target: 'docs', flaw: 'Missing setup', fix: 'Add setup' }] });
   const blocked = await reviewPlanPanel(automatic, {
     loadCandidates: async () => ['one:first'],
@@ -126,13 +127,15 @@ test('intake fails closed on a verdict it cannot act on, and a declined plan goe
   assert.equal(declined.plan, input.plan);
   assert.equal(declined.cycles[0].summary, 'Not applied: the brief names the audience.');
 
-  // With two cycles, intake reviews the first refinement and approves the second.
-  let refinements = 0;
-  const twice = await panel(revise, async options => (
-    { plan: [{ ...options.currentPlan[0], title: 'Revised ' + ++refinements }], action: 'modified', summary: 'Applied.', model: input.generationModel }));
-  assert.deepEqual([twice.reviews, refinements, twice.plan[0].title], [2, 2, 'Revised 2']);
+  // A changed plan is not sent back to the reviewers, whatever cycle count is stored or passed: it is the approved plan.
+  for (const overrides of [undefined, { maxCycles: 3 }]) {
+    let refinements = 0, reviews = 0;
+    const once = await reviewPlanPanel({ ...automatic, overrides }, { loadCandidates: async () => ['one:first'], analyze: async () => { reviews++; return JSON.stringify(revise); },
+      refine: async options => ({ plan: [{ ...options.currentPlan[0], title: 'Revised ' + ++refinements }], action: 'modified', summary: 'Applied.', model: input.generationModel }) });
+    assert.deepEqual([reviews, refinements, once.plan[0].title], [1, 1, 'Revised 1']);
+  }
 
-  // A refinement that writes its question into the plan holds at once, with a cycle left.
+  // A refinement that writes its question into the plan holds the issue.
   const asked = await panel(revise, async options => (
     { plan: [{ ...options.currentPlan[0], implementation: 'NEEDS_INPUT\nWhich platforms?' }], action: 'modified', summary: 'Needs a decision.', model: input.generationModel }));
   assert.deepEqual([asked.reviews, asked.plan[0].implementation], [1, 'NEEDS_INPUT\nWhich platforms?']);

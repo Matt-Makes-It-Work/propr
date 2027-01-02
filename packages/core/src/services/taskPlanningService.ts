@@ -177,9 +177,8 @@ export async function reviewPlanPanel(input: {
     if (!reviewers.length && input.checkIntakeReadiness) throw new Error('No distinct intake plan reviewer available');
     if (!reviewers.length) return { plan, cycles: [{ skipped: 'No distinct reviewer available' }] };
     const [repoOwner, repoName] = repository.split('/');
-    const configuredCycles = Math.min(3, overrides?.maxCycles ?? settings.planner_peer_review_max_cycles ?? 1);
-    // Intake always gets at least one review, whatever value is stored.
-    const maxCycles = input.checkIntakeReadiness && !(configuredCycles >= 1) ? 1 : configuredCycles;
+    // Issue intake is one pass: one review, then one refinement. The configured count is for Planner Studio.
+    const maxCycles = input.checkIntakeReadiness ? 1 : Math.min(3, overrides?.maxCycles ?? settings.planner_peer_review_max_cycles ?? 1);
     for (let cycle = 0; cycle < maxCycles; cycle++) {
       const reviews = await Promise.all(reviewers.map(async model => {
         try {
@@ -241,8 +240,6 @@ export async function reviewPlanPanel(input: {
       const validated = input.checkIntakeReadiness ? normalizeReviewedIntakePlan(imported) : imported;
       if (JSON.stringify(validated) === JSON.stringify(plan)) break;
       plan = validated;
-      // A refinement that writes its question into the plan holds the issue now, not after another cycle.
-      if (input.checkIntakeReadiness && /^\s*NEEDS_INPUT\b/i.test(plan[0].implementation)) break;
     }
   } catch (err) {
     if (input.checkIntakeReadiness) throw err;
