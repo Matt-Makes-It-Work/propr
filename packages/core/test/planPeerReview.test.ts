@@ -132,6 +132,12 @@ test('intake fails closed on a verdict it cannot act on, and every finding goes 
   }
   // An approval with no finding is approved as it stands.
   assert.equal((await panel({ score: 95, verdict: 'APPROVE', findings: [] }, never)).plan, input.plan);
+  // Planner Studio keeps its threshold: findings that are all minor do not start a refinement.
+  let studioRefinements = 0;
+  const studio = await reviewPlanPanel({ ...input, overrides: { maxCycles: 1 } }, { loadCandidates: async () => ['one:first'],
+    analyze: async () => JSON.stringify({ score: 60, verdict: 'REVISE', findings: [minor] }),
+    refine: async options => { studioRefinements++; return { plan: options.currentPlan, action: 'answered', summary: 'None.', model: input.generationModel }; } });
+  assert.deepEqual([studioRefinements, studio.plan], [0, input.plan]);
 
   // A changed plan is not sent back to the reviewers, whatever cycle count is stored or passed: it is the approved plan.
   for (const overrides of [undefined, { maxCycles: 3 }]) {
