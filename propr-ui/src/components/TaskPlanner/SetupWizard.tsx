@@ -153,6 +153,29 @@ const SetupWizardContent: React.FC<SetupWizardContentProps> = (props) => {
     generateLabel: getGenerateLabel({ isDemoMode, importing, isCreating, isGenerating, isNewMode, granularity: config.granularity }),
     generateTitle: isDemoMode ? 'Demo mode is read-only' : undefined,
   };
+  // The plan review overrides take a line of their own under the desktop footer row. Inside the model slot they pushed
+  // Generate off its row and, on a phone, the model name out of its box. A phone has no controls for them: a new draft
+  // there uses the instance defaults, and an override already stored on a draft still applies.
+  const peerReviewLabel = 'flex min-w-0 max-w-full flex-wrap items-center gap-1.5';
+  const peerReviewSelect = 'min-w-0 max-w-full rounded-md border border-slate-300 bg-white px-2 py-1 text-xs disabled:cursor-not-allowed disabled:bg-slate-100 disabled:text-slate-400';
+  const peerReviewSettings = (
+    <div className="mt-2 flex min-w-0 flex-wrap items-center gap-x-3 gap-y-2 text-xs text-slate-600">
+      <label className={peerReviewLabel}>Peer review
+        <select className={peerReviewSelect} disabled={composerBusy} value={String(config.peerReview?.enabled ?? '')} onChange={event => {
+          const enabled = event.target.value;
+          setConfig(previous => ({ ...previous, peerReview: { ...previous.peerReview, enabled: enabled === '' ? undefined : enabled === 'true' } }));
+        }}>
+          <option value="">Instance default</option><option value="true">Enabled</option><option value="false">Disabled</option>
+        </select>
+      </label>
+      {(['panelSize', 'maxCycles'] as const).map(key => <label key={key} className={peerReviewLabel}>{key === 'panelSize' ? 'Reviewers' : 'Review cycles'}
+        <select className={peerReviewSelect} disabled={composerBusy} value={config.peerReview?.[key] ?? ''} onChange={event => {
+          const value = Number(event.target.value) || undefined;
+          setConfig(previous => ({ ...previous, peerReview: { ...previous.peerReview, [key]: value } }));
+        }}><option value="">Instance default</option>{(key === 'panelSize' ? [1,2,3,4,5] : [1,2,3]).map(n => <option key={n}>{n}</option>)}</select>
+      </label>)}
+    </div>
+  );
   const composerFooter = (
     <SetupComposerFooter
       stacked={isMobile}
@@ -160,21 +183,7 @@ const SetupWizardContent: React.FC<SetupWizardContentProps> = (props) => {
       extraSettingsRows={mobileSettingsRows}
       granularity={config.granularity}
       onGranularityChange={updateConfigField(setConfig, 'granularity')}
-      modelSelector={<><ModelSelector agents={agents} generationModel={config.generationModel} onModelChange={updateConfigField(setConfig, 'generationModel')} disabled={composerBusy} fullWidth={isMobile} hideLabel={isMobile} wrapLabel />
-        <label>Peer review
-          <select disabled={composerBusy} value={String(config.peerReview?.enabled ?? '')} onChange={event => {
-            const enabled = event.target.value;
-            setConfig(previous => ({ ...previous, peerReview: { ...previous.peerReview, enabled: enabled === '' ? undefined : enabled === 'true' } }));
-          }}>
-            <option value="">Instance default</option><option value="true">Enabled</option><option value="false">Disabled</option>
-          </select>
-        </label>
-        {(['panelSize', 'maxCycles'] as const).map(key => <label key={key}>{key === 'panelSize' ? 'Reviewers' : 'Review cycles'}
-          <select disabled={composerBusy} value={config.peerReview?.[key] ?? ''} onChange={event => {
-            const value = Number(event.target.value) || undefined;
-            setConfig(previous => ({ ...previous, peerReview: { ...previous.peerReview, [key]: value } }));
-          }}><option value="">Instance default</option>{(key === 'panelSize' ? [1,2,3,4,5] : [1,2,3]).map(n => <option key={n}>{n}</option>)}</select>
-        </label>)}</>}
+      modelSelector={<ModelSelector agents={agents} generationModel={config.generationModel} onModelChange={updateConfigField(setConfig, 'generationModel')} disabled={composerBusy} fullWidth={isMobile} hideLabel={isMobile} wrapLabel />}
       onExport={handleExportContext}
       isExporting={contextExport.isExporting}
       exportDisabled={exportDisabled}
@@ -218,7 +227,7 @@ const SetupWizardContent: React.FC<SetupWizardContentProps> = (props) => {
           manualFiles={config.manualFiles}
           onAddManualFile={appendConfigArrayValue(setConfig, 'manualFiles')}
           onRemoveManualFile={handleRemoveManualFile}
-          composerFooter={isMobile ? undefined : composerFooter} prerequisites={{ draft, hidden: importing, isReadOnly: isDemoMode, busy: composerBusy, defaultModel: config.generationModel, agents }}
+          composerFooter={isMobile ? undefined : <>{composerFooter}{peerReviewSettings}</>} prerequisites={{ draft, hidden: importing, isReadOnly: isDemoMode, busy: composerBusy, defaultModel: config.generationModel, agents }}
         />
         {!isMobile && !importing && <SetupWizardRightPane
           contextLevel={config.contextLevel}
