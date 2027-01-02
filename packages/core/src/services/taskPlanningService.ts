@@ -222,7 +222,8 @@ export async function reviewPlanPanel(input: {
           + 'In "summary", list each finding you did not apply with a one-line reason, or state that you applied them all.'
           + (input.checkIntakeReadiness ? ' If a valid finding needs a product or design decision the brief does not make, do not invent one: '
             + 'use the "clarify" action with concrete questions for the issue author as the summary.' : '')
-          // The brief travels with the findings: the repository context is the first thing cut from a long prompt.
+          // The brief travels with the findings even though the repository context holds a copy. The context is the
+          // first thing cut from a long prompt, and a draft's brief can be edited after its context was generated.
           + '\nBrief: ' + JSON.stringify(input.brief) + '\nFindings: ' + JSON.stringify(findings) + guidance });
       // At intake only what the planner itself said counts: its action, and its summary as the question or the reasons.
       const stated = (refined.given ?? refined).summary?.trim() ?? '';
@@ -251,7 +252,7 @@ export async function reviewPlanPanel(input: {
 
 /** Intake acts on the verdict, so an unknown verdict or a decline without a finding is a failed review. */
 function intakeVerdict(review: { verdict: string; findings: unknown[] }): string {
-  const verdict = review.verdict.trim().toUpperCase().replace(/[\s-]+/g, '_');
+  const verdict = review.verdict.trim().toUpperCase();
   if (!['APPROVE', 'REVISE', 'NEEDS_INPUT'].includes(verdict) || (verdict === 'REVISE' && !review.findings.length)) {
     throw new Error('Invalid intake review verdict');
   }

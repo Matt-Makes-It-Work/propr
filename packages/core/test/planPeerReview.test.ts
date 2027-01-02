@@ -113,11 +113,12 @@ test('intake fails closed on a verdict it cannot act on, and every finding goes 
   const never: Refine = async () => assert.fail('nothing to refine');
 
   // A decline without a finding, or a verdict outside the three, is a failed review and never an approval.
-  for (const review of [{ score: 40, verdict: 'REVISE', findings: [] }, { score: 10, verdict: 'REJECT', findings: [minor] }]) {
+  // So is a misspelt NEEDS_INPUT: it neither holds the issue nor approves the plan.
+  for (const review of [{ score: 40, verdict: 'REVISE', findings: [] }, { score: 10, verdict: 'REJECT', findings: [minor] }, { score: 30, verdict: 'needs input', findings: [minor] }]) {
     await assert.rejects(panel(review, never), /Intake panel review failed/);
   }
-  // A misspelt NEEDS_INPUT still holds the issue with its question.
-  assert.equal((await panel({ score: 30, verdict: 'needs input', findings: [minor] }, never)).plan[0].implementation, 'NEEDS_INPUT\nWho may submit?');
+  // The verdict itself, in any letter case, holds the issue with its question.
+  assert.equal((await panel({ score: 30, verdict: ' needs_input ', findings: [minor] }, never)).plan[0].implementation, 'NEEDS_INPUT\nWho may submit?');
 
   // A minor finding goes to the planner too, whether the reviewer declined the plan or approved it: one review,
   // one refinement, and the planner's reason is recorded for the intake comment.
