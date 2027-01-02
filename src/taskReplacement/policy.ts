@@ -1,3 +1,4 @@
+import { syntheticPoolHasQuotaRefusal } from '@propr/core/usage-limits';
 import { isDefaultRetryableError } from '@propr/core';
 import { DEFAULT_MAX_PROVIDER_REPLACEMENTS, parseMaxProviderReplacements } from '@propr/shared';
 
@@ -73,6 +74,8 @@ const NON_TRANSIENT_PROVIDER_PATTERNS = [
     /invalid username or token/i,
     /credentials/i,
     /aborted by user/i,
+    // agy may wrap permanent errors in a "connection" or "network" failure.
+    /\bAGY_ERROR\b.*(?:unknown model|invalid model|unsupported model|model (?:\S+ )?not found|x509:|certificate verification failed|failed to verify certificate)/i,
     // The direct agent at its per-agent ceiling: a capacity wait, not a provider failure.
     /waiting for agent capacity/i,
 ];
@@ -105,6 +108,7 @@ export function isTransientProviderError(error: unknown, terminationReason?: str
     const text = errorText(error).trim();
     const status = errorStatus(error, text);
     if (!text && status === undefined) return false;
+    if (syntheticPoolHasQuotaRefusal(error)) return false;
     if (status === 429 || NON_TRANSIENT_PROVIDER_PATTERNS.some(pattern => pattern.test(text))) return false;
     const code = error && typeof error === 'object' ? (error as { code?: unknown }).code : undefined;
     return isDefaultRetryableError({

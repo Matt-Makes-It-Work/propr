@@ -6,14 +6,20 @@ import {
     generateCorrelationId,
     getAuthenticatedOctokit,
     getFollowupKeywords,
+    getBotUsername,
+    getPrimaryProcessingLabels,
+    getUserWhitelist,
     getGitHubPollingRetryAt,
     getRepos,
+    isMonitoredRepository,
     handleError,
     logger,
     readAgentIntakeBlocker,
+    readPrOriginRegistry,
     retryConfigs,
     withRetry,
 } from '@propr/core';
+import { pollLabelledPullRequests } from '../polling/polledAutoMerge.js';
 import { pollForPullRequestComments } from '../polling/prCommentPolling.js';
 import type { DetectedIssue } from './issueDetection.js';
 import { readSkippedIssuesByRepository, scanIssueRepository } from './skippedIssueRecovery.js';
@@ -65,14 +71,22 @@ export async function runGitHubPollingCycle(
             });
             allDetectedIssues.push(...issues);
 
-            if (enablePullRequestComments && !signal?.aborted && getGitHubPollingRetryAt() <= Date.now()) {
+            const stopPolling = () => Boolean(signal?.aborted) || getGitHubPollingRetryAt() > Date.now() || !isMonitoredRepository(repoFullName);
+            if (stopPolling()) continue;
+            if (enablePullRequestComments) {
                 await pollForPullRequestComments(octokit, repoFullName, correlationId, {
                     redisClient,
                     resolveReceiptAuthor: detectVerifiedBotUsername,
                     PR_FOLLOWUP_TRIGGER_KEYWORDS: getFollowupKeywords(),
                     MODEL_LABEL_PATTERN: modelLabelPattern,
                     readIntakeBlocker: readBlocker,
+                    inCooldown: stopPolling,
+                    routingPolicy: [getPrimaryProcessingLabels(), getUserWhitelist(), getBotUsername(), process.env.GITHUB_USER_BLACKLIST],
+                    readPrOrigins: readPrOriginRegistry,
                 });
+            } else if (!await readBlocker() && !stopPolling()) {
+                const [owner, repo] = repoFullName.split('/');
+                await pollLabelledPullRequests(octokit, { owner, repo, correlationId, inCooldown: stopPolling, readPrOrigins: readPrOriginRegistry });
             }
 
         } catch (error) {

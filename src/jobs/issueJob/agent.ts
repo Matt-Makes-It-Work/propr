@@ -17,6 +17,7 @@ import { runRepositoryWorkflow } from '../repositoryWorkflow.js';
 import { markAgentExecutionFailure } from '../providerReplacement.js';
 import { redisClient } from './config.js';
 import { pluginCommandIssuePrompt, pluginCommandRunExtensionBase } from '../pluginCommandTask.js';
+import { assertStagedIssueAuthority, withStagedIssueAuthority } from './worktreeAuthority.js';
 
 export function toClaudeResult(response: AgentExecutionResult): ClaudeResult {
   return {
@@ -102,6 +103,7 @@ export async function executeAgentAndRecordMetrics(executionParams: ExecutionPar
   };
   const repositoryWorkflow = context.repositoryWorkflow;
 
+  if (context.lifecycle?.worktreeAuthority) await assertStagedIssueAuthority(context.lifecycle.worktreeAuthority);
   // Localize remote images in issue body and comments
   const issueBodyHtml = (currentIssueData.data as { body_html?: string }).body_html;
   const localizedBody = currentIssueData.data.body
@@ -141,7 +143,9 @@ export async function executeAgentAndRecordMetrics(executionParams: ExecutionPar
   let fileChangesPoll: Promise<unknown> | undefined;
   const fileChangesInterval = setInterval(() => {
     if (fileChangesPoll) return;
-    fileChangesPoll = updateFileChangesFromWorktree(taskId, worktreeInfo.worktreePath, fileChangesBase, { includeUntracked: true })
+    const runPoll = () => updateFileChangesFromWorktree(taskId, worktreeInfo.worktreePath, fileChangesBase, { includeUntracked: true });
+    const authority = context.lifecycle?.worktreeAuthority;
+    fileChangesPoll = withStagedIssueAuthority(authority, runPoll)
       .catch(err => correlatedLogger.debug({ error: (err as Error).message }, 'Periodic file changes update failed'))
       .finally(() => { fileChangesPoll = undefined; });
   }, FILE_CHANGES_INTERVAL_MS);
@@ -162,12 +166,15 @@ export async function executeAgentAndRecordMetrics(executionParams: ExecutionPar
       workflow: repositoryWorkflow, repoOwner: issueRef.repoOwner, repoName: issueRef.repoName,
       redisClient, taskId, stateManager, correlatedLogger,
     }, async () => {
+      if (context.lifecycle?.worktreeAuthority) await assertStagedIssueAuthority(context.lifecycle.worktreeAuthority);
       if (context.lifecycle) {
         await context.lifecycle.startWork();
         observeIssueAgentInvocation(taskId, worktreeInfo.worktreePath);
       }
       return agent.executeTask({
       ...extensions,
+      ...(agent.config.type === 'dot' && visualPreviewSettings.enabled && visualPreviewSettings.types.includes('image') &&
+        { dotPreviewImageAllowed: true }),
       worktreePath: worktreeInfo.worktreePath,
       issueRef: agentIssueRef,
       prompt: [prompt, issueRef.approvedIntakeSpecification && ('## Approved implementation specification\n' + issueRef.approvedIntakeSpecification), commandPrompt, workflowPrompt, issueUpdatePrompt].filter(Boolean).join('\n\n'),
@@ -175,13 +182,16 @@ export async function executeAgentAndRecordMetrics(executionParams: ExecutionPar
       githubToken: githubToken.token,
       branchName: worktreeInfo.branchName,
       reasoningLevel: issueRef.reasoningLevel,
-      onSessionId: createSessionIdCallback(taskId, issueRef, { modelName, stateManager, correlatedLogger, redisClient }),
+      onSessionId: createSessionIdCallback(taskId, issueRef, { modelName, agentType: agent.config.type, stateManager, correlatedLogger, redisClient }),
       onContainerId: createContainerIdCallback(taskId, stateManager, correlatedLogger, worktreeInfo.worktreePath),
       taskId
       }).catch(error => { throw markAgentExecutionFailure(error); });
     });
   } finally {
     clearInterval(fileChangesInterval);
+    // Staged host polling must drain before any eventual stop proof. This is
+    // not proof of all host/runtime/copyback users, so the pin remains.
+    if (context.lifecycle?.worktreeAuthority) await fileChangesPoll;
     await context.lifecycle?.finishRuntime();
   }
 

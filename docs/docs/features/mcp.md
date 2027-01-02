@@ -5,9 +5,11 @@ description: "Enable the ProPR MCP server, set allowed scopes, authorize clients
 ---
 # MCP Connections and Operator Tools
 
-MCP lets a connected coding or chat client inspect and operate ProPR using scoped authorization. It is disabled by default. Administrators use **Settings → Integrations & MCP → MCP Server** to manage enablement and the allowed scope ceiling (default: `read`, `plan`, `review`). The UI-managed path derives an HTTPS origin and encryption key from existing instance configuration and persists an instance identity. An explicit `MCP_ENABLED=true` selects environment-managed configuration, where the settings page shows the status but no toggle or ceiling; `false` prevents UI enablement. Missing configuration is shown as a setup problem; demo mode cannot enable MCP.
+MCP lets an external MCP client inspect and operate ProPR using scoped authorization. It is disabled by default. Administrators use **Settings → Integrations & MCP → MCP Server** to manage enablement and the allowed scope ceiling (default: `read`, `plan`, `review`). The UI-managed path derives an HTTPS origin and encryption key from existing instance configuration and persists an instance identity. An explicit `MCP_ENABLED=true` selects environment-managed configuration, where the settings page shows the status but no toggle or ceiling; `false` prevents UI enablement. Missing configuration is shown as a setup problem; demo mode cannot enable MCP.
 
 ![MCP server settings with enablement, public endpoint and scope controls](/img/screenshots/0.9.0/mcp-settings.png)
+
+Open **Connect via MCP** at the bottom of the ProPR menu for client setup and your instance’s server URL. Use **Coding agents** to configure which agents run ProPR jobs; that is separate from connecting an MCP client.
 
 ### Hosted UI tunnel
 
@@ -18,6 +20,8 @@ With the hosted UI tunnel (`propr tunnel setup … --start`), MCP works automati
 Automation and agent runs call ProPR MCP with a per-run grant token, never with a client's OAuth grant. Docker runs reach the API over the private Compose network. Runs on [Fly Sprites](../architecture/agent-runtime.md#propr-mcp-from-sprites) use a public HTTPS MCP URL when one is set (`PROPR_SPRITES_MCP_URL`, `PROPR_AGENT_MCP_URL` or `API_PUBLIC_URL`; ProPR hosted on Fly, or the Plus hosted UI tunnel). That is preferred whenever you have one. A self-hosted instance with no public URL needs no tunnel: the worker carries MCP into each Sprite over a per-run SSH reverse forward to a loopback address, and the forward opens no public port. Set `PROPR_SPRITES_MCP_TRANSPORT=forward` to use the forward even when a public URL exists, so agent runs no longer depend on ProPR MCP being reachable from the internet and their MCP traffic stays off it. This setting only picks the path agent runs use. It does not turn MCP off or remove it from the public origin: if the API is publicly routed with MCP enabled (as a `propr deploy fly` deployment is, with `MCP_ENABLED=true` and `MCP_PUBLIC_ORIGIN=https://<app>.fly.dev`), MCP clients can still reach the authenticated endpoint there. Whether MCP is publicly exposed depends on `MCP_ENABLED` and how the API is routed. `get_agent_run_admission` and `propr admission` report which transport runs get (`reachable-url`, `ssh-reverse-forward` or `unavailable`). Fly Machines runs use Fly's private network.
 
 ## Consent and connected apps
+
+For a Dot worker that picks up ProPR assignments, use its [separate worker connection and grant](./dot-agent.md#connect-dot-to-your-propr-instance) instead of an operator MCP connection.
 
 Connect the client to the instance's `/api/mcp` endpoint. Sign in through the browser and review the requested permissions and repository selection. Optional scopes begin unchecked. Select only the requested capabilities and repositories you intend to grant; refresh cannot expand the grant. A rejected GitHub session returns you to sign-in.
 
@@ -76,12 +80,14 @@ indexed, indexing is running or failed, or the index was built from an older
 (or unrecorded) commit, the search still answers, but marks the result `stale`
 with a `caveat`.
 Re-index the branch with `index_repository` if the caveat matters. Literal mode
-greps the exact commit and needs no index. An empty result means no match, not
-an error. `read_repository_file` returns at most 800 lines (or `maxLines`, up
+greps the exact commit and needs no index. An empty result means no match in
+the searched files, not an error. `literalSearchCaveat` explains that files Git
+classifies as binary (including text marked `-diff`) are skipped.
+`read_repository_file` returns at most 800 lines (or `maxLines`, up
 to 1000) and 120000 bytes (or `maxBytes`) per call. A capped read sets
 `truncated: true` and `nextStartLine` for the next call. Both tools report the
 `commit` they read; pass it back as `ref` to keep a multi-step lookup on one
-snapshot. Binary files, paths with `..`, and repositories outside the grant
+snapshot. Binary file reads, paths with `..`, and repositories outside the grant
 are rejected with `BINARY_FILE`, `INVALID_PATH` and `REPOSITORY_FORBIDDEN`.
 
 `create_goal` accepts `ultrafix: true` to have the agent run Ultrafix before

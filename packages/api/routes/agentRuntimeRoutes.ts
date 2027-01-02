@@ -1,9 +1,11 @@
+import { createRepositoryImageSourceRoutes } from './repositoryImageSourceRoutes.js';
 import type { Request, Response } from 'express';
 import type { Queue } from 'bullmq';
 import {
     agentRuntimeUsage,
     describeAgentRuntimePackageRuntimes,
     describeRemoteAgentRuntimePackageInstall,
+    emulatedRemoteRunnerIds,
     AGENT_IMAGE_PACKAGE_BASE,
     loadAgentRuntimePackageState,
     loadEffectiveAgentBaseImages,
@@ -62,6 +64,8 @@ interface AgentRuntimeRouteServices {
     validateWithIndex: typeof validateAgentRuntimePackagesWithIndex;
     verify: typeof verifyAgentRuntimePackageProfile;
     warmCatalog: typeof warmAgentRuntimePackageCatalog;
+    /** The remote runners in use whose agent image probe found it running under emulation. */
+    emulatedRunners: (usage: AgentRuntimeUsage) => Promise<Set<string>>;
 }
 
 function requireRuntimeAdmin(req: Request, res: Response): boolean {
@@ -157,6 +161,7 @@ export function createAgentRuntimeRoutes({ runtimeBuildQueue, getRuntimeBuildQue
         validateWithIndex: validateAgentRuntimePackagesWithIndex,
         verify: verifyAgentRuntimePackageProfile,
         warmCatalog: warmAgentRuntimePackageCatalog,
+        emulatedRunners: usage => emulatedRemoteRunnerIds(usage.runners),
         ...overrides
     };
 
@@ -199,7 +204,7 @@ export function createAgentRuntimeRoutes({ runtimeBuildQueue, getRuntimeBuildQue
         const appliedBy = usage ? describeRemoteAgentRuntimePackageInstall(usage) : await services.remoteInstall().catch(() => state.appliedBy);
         return {
             ...state, appliedBy: state.activePackages.length || state.packages.length ? appliedBy : undefined, canManage: true,
-            ...(usage && { runtimes: describeAgentRuntimePackageRuntimes(state, usage) }),
+            ...(usage && { runtimes: describeAgentRuntimePackageRuntimes(state, usage, { emulated: await services.emulatedRunners(usage).catch(() => new Set<string>()) }) }),
             ...(warnings.length > 0 && { warnings }),
         };
     }
@@ -334,6 +339,7 @@ export function createAgentRuntimeRoutes({ runtimeBuildQueue, getRuntimeBuildQue
     }
 
     return {
+        ...createRepositoryImageSourceRoutes(),
         getRuntimePackages,
         searchRuntimePackages,
         validateRuntimePackages,

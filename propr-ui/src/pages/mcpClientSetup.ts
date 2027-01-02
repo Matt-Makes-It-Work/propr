@@ -9,8 +9,8 @@ interface McpClientSetup {
   instruction: string;
   signIn: string;
   snippets: SetupSnippet[];
-  version: string;
-  docs: string;
+  version?: string;
+  docs?: string;
   requiresPublicUrl?: boolean;
 }
 
@@ -26,7 +26,7 @@ export const mcpClients: McpClientSetup[] = [
     instruction: 'Run this command in the terminal from the project where you want to use ProPR.',
     signIn: 'Open Claude Code, run /mcp, then select propr to sign in.',
     snippets: [{ label: 'Terminal', content: url => `claude mcp add --transport http propr ${shellArgument(url)}` }],
-    version: 'Claude Code 2.1.345',
+    version: 'Claude Code 2.1.357',
     docs: 'https://code.claude.com/docs/en/mcp',
   },
   {
@@ -38,7 +38,7 @@ export const mcpClients: McpClientSetup[] = [
       { label: 'Terminal', content: url => `codex mcp add propr --url ${shellArgument(url)}` },
       { label: '~/.codex/config.toml', content: url => `[mcp_servers.propr]\nurl = ${JSON.stringify(url)}` },
     ],
-    version: 'Codex CLI 0.178.0',
+    version: 'Codex CLI 0.180.0',
     docs: 'https://developers.openai.com/codex/mcp',
   },
   {
@@ -84,7 +84,14 @@ export const mcpClients: McpClientSetup[] = [
     instruction: 'Add the propr entry under mcp.servers in your OpenCode project config.',
     signIn: 'Run opencode mcp auth propr to sign in, then opencode mcp list to check its status.',
     snippets: [{ label: 'opencode.jsonc', content: url => JSON.stringify({ mcp: { servers: { propr: { type: 'remote', url } } } }, null, 2) }],
-    version: 'OpenCode 2.5.1',
+    version: 'OpenCode 2.7.0',
     docs: 'https://opencode.ai/docs/mcp-servers/',
+  },
+  {
+    id: 'other',
+    name: 'Other MCP clients',
+    instruction: 'Add ProPR as a remote MCP server in a client that supports Streamable HTTP and OAuth.',
+    signIn: 'Follow your client’s sign-in prompt and grant the repository access and permissions it needs.',
+    snippets: [{ label: 'MCP server URL', content: url => url }],
   },
 ];

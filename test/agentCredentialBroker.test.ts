@@ -3,6 +3,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, mock, test } from 'node:test';
+import { claudeCredentialFiles } from './fixtures/claudeCredentialFiles.js';
+import { largeLegacyLoginDatabase, loginDatabase, openHistoryInWal, readLoginDatabase } from './fixtures/openCodeLogin.js';
 
 type Call = { command: string; args: string[]; options: Record<string, any> };
 const calls: Call[] = [];
@@ -20,6 +22,7 @@ await mock.module('../packages/core/src/claude/docker/dockerExecutor.js', {
 });
 
 const { CredentialBroker } = await import('../packages/core/src/agents/credentials/broker.ts');
+const { isLegacyOpenCodeStoreFile } = await import('../packages/core/src/agents/credentials/openCodeLoginDatabase.ts');
 const { providerCredentialManifests, refreshableCredentialPaths } = await import('../packages/core/src/agents/credentials/providerManifests.ts');
 const { withCredentialStoreLock, credentialStoreLockPath, inspectCredentialStoreLock, CredentialStoreLockTimeoutError } = await import('../packages/core/src/agents/credentials/credentialStoreLock.ts');
 const {
@@ -42,7 +45,7 @@ delete process.env.PROPR_MANAGED_LOGS;
 test.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
 
 let storeCounter = 0;
-function makeStore(files: Record<string, string>, modes: Record<string, number> = {}): string {
+function makeStore(files: Record<string, string | Buffer>, modes: Record<string, number> = {}): string {
     const root = path.join(scratch, `store-${storeCounter++}`);
     for (const [relative, content] of Object.entries(files)) {
         const target = path.join(root, relative);
@@ -114,7 +117,7 @@ const roundTrips: Array<{ provider: Provider; store?: 'config' | 'data'; target:
 
 for (const scenario of roundTrips) {
     test(`token refresh round trip: ${scenario.provider} ${scenario.store ?? 'config'}`, async () => {
-        const original = `{"token":"${scenario.provider}-old"}`;
+        const original = scenario.provider === 'claude' ? claudeCredentialFiles.old : `{"token":"${scenario.provider}-old"}`;
         const root = makeStore({ [scenario.token]: original, ...scenario.config, ...scenario.noise });
         const spec = specWith([{ provider: scenario.provider, store: scenario.store, source: root, target: scenario.target }]);
         const staged = stageAgentRunCredentials(spec, { environment: brokerEnvironment });
@@ -128,7 +131,8 @@ for (const scenario of roundTrips) {
         assert.ok(renderDockerRunArgs(staged.spec).includes(`${storeDir}:${scenario.target}:rw`));
 
         // The CLI refreshes its token, edits config and writes new state inside the run.
-        refreshIn(storeDir, scenario.token, `{"token":"${scenario.provider}-new"}`);
+        const updated = scenario.provider === 'claude' ? claudeCredentialFiles.new : `{"token":"${scenario.provider}-new"}`;
+        refreshIn(storeDir, scenario.token, updated);
         const configFile = Object.keys(scenario.config)[0];
         if (configFile) fs.writeFileSync(path.join(storeDir, configFile), 'tampered');
         fs.mkdirSync(path.join(storeDir, 'planted'), { recursive: true });
@@ -136,7 +140,7 @@ for (const scenario of roundTrips) {
 
         const results = await staged.complete();
         assert.deepEqual(results.filter(result => result.outcome !== 'unchanged').map(result => [result.path, result.outcome]), [[scenario.token, 'written']]);
-        assert.equal(fs.readFileSync(path.join(root, scenario.token), 'utf8'), `{"token":"${scenario.provider}-new"}`);
+        assert.equal(fs.readFileSync(path.join(root, scenario.token), 'utf8'), updated);
         assert.equal(fs.statSync(path.join(root, scenario.token)).mode & 0o777, 0o600);
         // Nothing but refreshable token files is written back.
         if (configFile) assert.equal(fs.readFileSync(path.join(root, configFile), 'utf8'), scenario.config[configFile]);
@@ -426,12 +430,14 @@ describe('operator mutations while a run is active', () => {
 });
 
 test('concurrent completions in parallel serialise on the store lock', async () => {
-    const root = makeStore({ '.credentials.json': 'v0' });
+    const root = makeStore({ '.credentials.json': claudeCredentialFiles.v0 });
     const runs = Array.from({ length: 6 }, () => stageAgentRunCredentials(specWith([{ provider: 'claude', source: root, target: '/home/node/.claude' }]), { environment: brokerEnvironment })!);
     const base = Date.now();
-    runs.forEach((run, index) => refreshIn(stagedSource(run.spec, '/home/node/.claude'), '.credentials.json', `v${index + 1}`, base + (index + 1) * 1_000));
+    const updates = [claudeCredentialFiles.v1, claudeCredentialFiles.v2, claudeCredentialFiles.v3,
+        claudeCredentialFiles.v4, claudeCredentialFiles.v5, claudeCredentialFiles.v6];
+    runs.forEach((run, index) => refreshIn(stagedSource(run.spec, '/home/node/.claude'), '.credentials.json', updates[index], base + (index + 1) * 1_000));
     await Promise.all(runs.reverse().map(run => run.complete()));
-    assert.equal(fs.readFileSync(path.join(root, '.credentials.json'), 'utf8'), 'v6');
+    assert.equal(fs.readFileSync(path.join(root, '.credentials.json'), 'utf8'), claudeCredentialFiles.v6);
     assert.deepEqual(inspectCredentialStoreLock(path.join(runRoot, '.locks'), root), { epoch: 6, held: false }, 'every write-back took and released the lock');
 });
 
@@ -482,6 +488,149 @@ test('transport-neutral API: a runtime without host mounts exchanges file lists'
     assert.equal(fs.readFileSync(path.join(root, 'storage/x'), 'utf8'), 'state');
 });
 
+test('an OpenCode 2 login database reaches the run and its refresh is written back', async () => {
+    const { mergeOpenCodeLogin } = await import('../packages/core/src/agents/credentials/openCodeLoginDatabase.ts');
+    const token = (version: number) => JSON.stringify({
+        type: 'oauth', access: 'fixture-access-' + version, refresh: 'fixture-refresh-' + version, expires: Date.now() + version * 60_000,
+    });
+    const seeded = { ...JSON.parse(token(1)), scope: 'keep', scopes: ['read'], accountId: 'original', extra: 'local' };
+    const original = mergeOpenCodeLogin(loginDatabase('example', { value: JSON.stringify(seeded) }));
+    const refresh = token(2);
+    const returned = mergeOpenCodeLogin(loginDatabase('example', { value: JSON.stringify({
+        ...JSON.parse(refresh), scope: 'different', scopes: ['additional'], accountId: 'updated', extra: 'remote',
+    }) }));
+    const root = makeStore({ 'opencode.db': original, 'storage/x': 'state' });
+    const broker = new CredentialBroker({ lock: { lockRoot: path.join(scratch, 'opencode2-locks') } });
+    const bundle = broker.materialize([{ id: 'opencode-data', provider: 'opencode', store: 'data', canonicalRoot: root }]);
+    assert.deepEqual(bundle.stores[0].files.map(file => file.path), ['opencode.db']);
+    const results = await broker.commit(bundle, [
+        { storeId: 'opencode-data', path: 'opencode.db', content: returned, mtimeMs: Date.now() + 5_000 },
+    ]);
+    assert.deepEqual(results.map(result => [result.path, result.outcome]), [['opencode.db', 'written']]);
+    const saved = fs.readFileSync(path.join(root, 'opencode.db'));
+    const [row] = readLoginDatabase(saved, 'SELECT value FROM credential') as Array<{ value: string }>;
+    assert.deepEqual(JSON.parse(row.value), { ...seeded, ...JSON.parse(refresh), accountId: 'updated' });
+});
+
+test('a small personal database is not a login snapshot or a write-back target', async () => {
+    const original = loginDatabase('example', { extraSql: "INSERT INTO session_v2 VALUES ('history')" });
+    const root = makeStore({ 'opencode.db': original });
+    const broker = new CredentialBroker({ lock: { lockRoot: path.join(scratch, 'opencode-personal-locks') } });
+    const bundle = broker.materialize([{ id: 'opencode-data', provider: 'opencode', store: 'data', canonicalRoot: root }]);
+    assert.deepEqual(bundle.stores[0].files, []);
+    assert.deepEqual(bundle.stores[0].outputs, []);
+    await broker.commit(bundle, [{ storeId: 'opencode-data', path: 'opencode.db', content: loginDatabase('other'), mtimeMs: Date.now() }]);
+    assert.deepEqual(fs.readFileSync(path.join(root, 'opencode.db')), original);
+});
+
+test('large OpenCode 1.x history never travels with its login files', async () => {
+    const big = largeLegacyLoginDatabase();
+    assert.ok(big.length > 1024 * 1024);
+    const root = makeStore({ 'opencode.db': big, 'auth.json': '{"example":{"type":"api","key":"fixture"}}', 'account.json': '{}' });
+    const target = path.join(root, 'opencode.db');
+    const requests = [{ id: 'opencode-data', provider: 'opencode', store: 'data', canonicalRoot: root }] as const;
+    const broker = new CredentialBroker({ lock: { lockRoot: path.join(scratch, 'opencode2-big-locks') } });
+    const names = ['account.json', 'auth.json', 'opencode.db'];
+    assert.deepEqual(fs.readdirSync(root).sort(), names);
+    const bundle = broker.materialize(requests);
+    assert.deepEqual(bundle.stores[0].files.map(file => file.path), ['auth.json', 'account.json']);
+    assert.deepEqual(bundle.stores[0].outputs, ['auth.json', 'account.json']);
+    assert.deepEqual(bundle.stores[0].skipped, [{ path: 'opencode.db', reason: 'oversized' }]);
+    // The classification does not create journals or touch history.
+    assert.deepEqual(fs.readdirSync(root).sort(), names);
+    assert.deepEqual(fs.readFileSync(target), big);
+
+    const close = openHistoryInWal(target);
+    try {
+        assert.ok(fs.existsSync(target + '-wal') && fs.existsSync(target + '-shm'));
+        const before = fs.readFileSync(target + '-wal');
+        const live = broker.materialize(requests);
+        assert.deepEqual(live.stores[0].files.map(file => file.path), ['auth.json', 'account.json']);
+        assert.deepEqual(live.stores[0].outputs, ['auth.json', 'account.json']);
+        assert.deepEqual(fs.readFileSync(target + '-wal'), before, 'inspection does not write or checkpoint the WAL');
+    } finally { close(); }
+    const closed = fs.readFileSync(target);
+    assert.deepEqual(fs.readdirSync(root).sort(), names);
+    assert.deepEqual(broker.materialize(requests).stores[0].outputs, ['auth.json', 'account.json']);
+    assert.deepEqual(fs.readdirSync(root).sort(), names, 'reading an idle WAL-mode database does not create sidecars');
+    assert.deepEqual(fs.readFileSync(target), closed);
+});
+
+for (const suffix of ['-wal', '-journal']) test(`OpenCode 1.x history is recognised when opening it changes only the ctime of its ${suffix} file`, t => {
+    const root = makeStore({
+        'opencode.db': loginDatabase('legacy', { legacy: true, empty: true }),
+    });
+    const target = path.join(root, 'opencode.db');
+    const close = suffix === '-wal' ? openHistoryInWal(target) : () => {};
+    if (suffix === '-journal') fs.writeFileSync(target + suffix, Buffer.alloc(512));
+    try {
+        const lstat = fs.lstatSync;
+        let field: 'ctimeMs' | 'mtimeMs' = 'ctimeMs';
+        let reads = 0;
+        t.mock.method(fs, 'lstatSync', (file: fs.PathLike) => {
+            const stat = lstat(file);
+            if (file === target + suffix) stat[field] += ++reads;
+            return stat;
+        });
+        assert.equal(isLegacyOpenCodeStoreFile(root, 'opencode.db'), true);
+        assert.equal(reads, 2);
+        field = 'mtimeMs';
+        assert.equal(isLegacyOpenCodeStoreFile(root, 'opencode.db'), false);
+    } finally { close(); }
+});
+
+test('open OpenCode 1.x history also leaves the config-tree fallback login available', () => {
+    const root = makeStore({
+        'opencode.json': '{}',
+        'xdg-data/opencode/opencode.db': loginDatabase('legacy', { legacy: true, empty: true }),
+        'xdg-data/opencode/auth.json': '{"example":{"type":"api","key":"fixture"}}',
+        'xdg-data/opencode/account.json': '{}',
+    });
+    const close = openHistoryInWal(path.join(root, 'xdg-data/opencode/opencode.db'));
+    try {
+        const broker = new CredentialBroker({ lock: { lockRoot: path.join(scratch, 'opencode-config-legacy-locks') } });
+        const bundle = broker.materialize([{ id: 'opencode-config', provider: 'opencode', store: 'config', canonicalRoot: root }]);
+        const logins = ['xdg-data/opencode/auth.json', 'xdg-data/opencode/account.json'];
+        assert.deepEqual(bundle.stores[0].files.map(file => file.path), ['opencode.json', ...logins]);
+        assert.deepEqual(bundle.stores[0].outputs, logins);
+    } finally { close(); }
+});
+
+test('OpenCode never stages leftover legacy logins or write-back paths for an authoritative or unknown database', async () => {
+    const { mergeOpenCodeLogin } = await import('../packages/core/src/agents/credentials/openCodeLoginDatabase.ts');
+    const managed = mergeOpenCodeLogin(loginDatabase());
+    const config = makeStore({ 'xdg-data/opencode/auth.json': '{}', 'xdg-data/opencode/account.json': '{}', 'opencode.json': '{}' });
+    const data = makeStore({ 'auth.json': '{"old":{"type":"api","key":"fixture"}}', 'account.json': '{}' });
+    const broker = new CredentialBroker({ lock: { lockRoot: path.join(scratch, 'opencode-source-locks') } });
+    const requests = [
+        { id: 'config', provider: 'opencode', store: 'config', canonicalRoot: config },
+        { id: 'data', provider: 'opencode', store: 'data', canonicalRoot: data },
+    ] as const;
+    const target = path.join(data, 'opencode.db');
+    for (const [db, expected] of [
+        [loginDatabase('old', { empty: true }), []],
+        [Buffer.from('unrecognized'), []],
+        [loginDatabase('personal'), []],
+        [managed, ['opencode.db']],
+    ] as const) {
+        fs.writeFileSync(target, db);
+        for (const order of [requests, [...requests].reverse()]) {
+            const bundle = broker.materialize(order);
+            const staged = bundle.stores.find(store => store.id === 'data')!;
+            const fallback = bundle.stores.find(store => store.id === 'config')!;
+            assert.deepEqual(staged.files.map(file => file.path), expected);
+            assert.deepEqual(staged.outputs, expected);
+            assert.deepEqual(fallback.files.map(file => file.path), ['opencode.json']);
+            assert.deepEqual(fallback.outputs, []);
+        }
+    }
+    fs.writeFileSync(target + '-wal', 'synthetic');
+    assert.deepEqual(broker.materialize(requests).stores.flatMap(store => store.outputs), []);
+    fs.unlinkSync(target + '-wal');
+    fs.writeFileSync(target, loginDatabase('legacy', { legacy: true, empty: true }));
+    assert.deepEqual(broker.materialize(requests).stores[1].files.map(file => file.path), ['auth.json', 'account.json']);
+});
+
 test('every provider manifest declares at least one refreshable or secret credential source', () => {
     for (const manifest of providerCredentialManifests()) {
         assert.ok(refreshableCredentialPaths(manifest).length > 0 || (manifest.secretEnvFiles?.length ?? 0) > 0, `${manifest.provider} ${manifest.store}`);
@@ -489,7 +638,7 @@ test('every provider manifest declares at least one refreshable or secret creden
 });
 
 test('runAgent mounts the per-run copy, passes secrets by name and writes the refreshed token back', async () => {
-    const root = makeStore({ '.credentials.json': 'claude-v1', 'projects/x/s.jsonl': '{}' });
+    const root = makeStore({ '.credentials.json': claudeCredentialFiles['claude-v1'], 'projects/x/s.jsonl': '{}' });
     const spec = specWith([{ provider: 'claude', source: root, target: '/home/node/.claude' }]);
     calls.length = 0;
     let observedStore = '';
@@ -497,7 +646,7 @@ test('runAgent mounts the per-run copy, passes secrets by name and writes the re
         const volume = call.args[call.args.indexOf('-v', call.args.indexOf('-v') + 1) + 1];
         observedStore = volume.split(':')[0];
         assert.deepEqual(listFiles(observedStore), ['.credentials.json']);
-        refreshIn(observedStore, '.credentials.json', 'claude-v2');
+        refreshIn(observedStore, '.credentials.json', claudeCredentialFiles['claude-v2']);
     };
     try {
         await runAgent(null, spec, {});
@@ -507,7 +656,7 @@ test('runAgent mounts the per-run copy, passes secrets by name and writes the re
     assert.equal(calls.length, 1);
     assert.ok(observedStore.startsWith(runRoot + path.sep));
     assert.ok(!calls[0].args.some(arg => arg.startsWith(`${root}:`)), 'the canonical store is not mounted');
-    assert.equal(fs.readFileSync(path.join(root, '.credentials.json'), 'utf8'), 'claude-v2');
+    assert.equal(fs.readFileSync(path.join(root, '.credentials.json'), 'utf8'), claudeCredentialFiles['claude-v2']);
     assert.equal(fs.existsSync(observedStore), false);
 
     const vibeRoot = makeStore({ '.env': 'MISTRAL_API_KEY=mk-run', 'config.toml': '' });
@@ -627,6 +776,45 @@ test('explicit per-run refuses a store the worker cannot write instead of mounti
         access.mock.restore();
     }
     assert.equal(fs.readFileSync(path.join(codexRoot, 'auth.json'), 'utf8'), 'codex-v1');
+});
+
+test('same-name runs receive independent opaque staging directories', async () => {
+    const target = '/home/node/.codex';
+    const spec = specWith([{ provider: 'codex', source: makeStore({ 'auth.json': 'fixture' }), target }]);
+    const first = stageAgentRunCredentials(spec, { environment: brokerEnvironment })!;
+    const second = stageAgentRunCredentials(spec, { environment: brokerEnvironment })!;
+    try {
+        assert.notEqual(first.stagingDir, second.stagingDir);
+        for (const run of [first, second]) {
+            assert.equal(path.dirname(run.stagingDir), runRoot);
+            assert.match(path.basename(run.stagingDir), /^run-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+            assert.equal(stagedSource(run.spec, target), path.join(run.stagingDir, 'codex-config'));
+            assert.ok(fs.statSync(path.join(run.stagingDir, STAGING_LEASE_FILE)).isFile());
+        }
+        await first.complete();
+        assert.equal(fs.existsSync(first.stagingDir), false);
+        assert.ok(fs.existsSync(path.join(second.stagingDir, STAGING_LEASE_FILE)));
+        assert.equal(fs.readFileSync(path.join(stagedSource(second.spec, target), 'auth.json'), 'utf8'), 'fixture');
+    } finally {
+        await Promise.all([first.complete(), second.complete()]);
+    }
+    assert.equal(fs.existsSync(second.stagingDir), false);
+});
+
+test('sweeping still reclaims abandoned legacy-named staging directories', () => {
+    const root = fs.mkdtempSync(path.join(scratch, 'legacy-sweep-'));
+    const legacy = path.join(root, 'codex-issue-1-abc-012345abcdef');
+    const lease = path.join(legacy, STAGING_LEASE_FILE);
+    fs.mkdirSync(legacy);
+    fs.writeFileSync(lease, 'fixture');
+    const now = Date.now();
+    const ancient = (now - 2 * STALE_STAGING_LEASE_MS) / 1000;
+    fs.utimesSync(legacy, ancient, ancient);
+    sweepStaleStaging(root, now);
+    assert.ok(fs.existsSync(legacy), 'the fresh legacy lease is respected');
+    fs.utimesSync(lease, ancient, ancient);
+    sweepStaleStaging(root, now);
+    assert.equal(fs.existsSync(legacy), false);
 });
 
 test('a failed write-back keeps the staged copy with its refreshed token instead of deleting it', async () => {

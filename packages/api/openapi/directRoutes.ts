@@ -44,6 +44,10 @@ export const DIRECT_ROUTE_REGISTRATIONS: readonly RegisteredRoute[] = [
   // Plugin webhooks: the unguessable installation key, then the webhook's own verification scheme.
   { method: 'post', path: '/api/plugins/:installationKey/hooks/:webhookName', auth: 'public', source: 'server.ts' },
   { method: 'get', path: '/api/compatibility', auth: 'public', source: 'server.ts' },
+  // A runner's enrolment exchange: the one-time enrolment token in the body is the credential.
+  { method: 'post', path: '/api/runners/enrol', auth: 'public', source: 'server.ts' },
+  // A provisioned machine's one-time bootstrap code is the credential.
+  { method: 'post', path: '/api/runners/bootstrap', auth: 'public', source: 'server.ts' },
   // Agent run containers authenticate with a request signed by SYSTEM_TASK_SECRET.
   { method: 'post', path: '/api/internal/agent-runs/:runId/mcp-grants', auth: 'public', source: 'server.ts' },
   { method: 'post', path: '/api/internal/agent-runs/:runId/mcp-grants/revoke', auth: 'public', source: 'server.ts' },
@@ -80,6 +84,7 @@ export const DIRECT_ROUTE_REGISTRATIONS: readonly RegisteredRoute[] = [
   { method: 'get', path: '/.well-known/oauth-authorization-server', auth: 'public', source: 'mcp/server.ts' },
   // `mcpAuthRouter` (MCP SDK), mounted at the application root by mcp/server.ts.
   { method: 'get', path: '/.well-known/oauth-protected-resource/api/mcp', auth: 'public', source: 'mcp/server.ts' },
+  { method: 'get', path: '/.well-known/oauth-protected-resource/api/mcp/dot', auth: 'public', source: 'mcp/dotWorkerRoutes.ts' },
   { method: 'get', path: '/authorize', auth: 'public', source: 'mcp/server.ts' },
   { method: 'post', path: '/authorize', auth: 'public', source: 'mcp/server.ts' },
   { method: 'post', path: '/token', auth: 'public', source: 'mcp/server.ts' },
@@ -91,6 +96,12 @@ export const DIRECT_ROUTE_REGISTRATIONS: readonly RegisteredRoute[] = [
   { method: 'post', path: '/api/mcp', auth: 'mcp', source: 'mcp/server.ts' },
   { method: 'get', path: '/api/mcp', auth: 'mcp', source: 'mcp/server.ts' },
   { method: 'delete', path: '/api/mcp', auth: 'mcp', source: 'mcp/server.ts' },
+  { method: 'post', path: '/api/mcp/dot', auth: 'dotWorker', source: 'mcp/dotWorkerRoutes.ts' },
+  { method: 'get', path: '/api/mcp/dot', auth: 'dotWorker', source: 'mcp/dotWorkerRoutes.ts' },
+  { method: 'delete', path: '/api/mcp/dot', auth: 'dotWorker', source: 'mcp/dotWorkerRoutes.ts' },
+  // A Dot worker downloads the read-only snapshot of its current assignment with its current worker token.
+  { method: 'post', path: '/api/agent-runtime/repository-image-controller', auth: 'controllerSignature', source: 'server.ts' },
+  { method: 'post', path: '/api/mcp/dot/checkout/:id', auth: 'dotWorker', source: 'mcp/dotWorkerRoutes.ts' },
   { method: 'get', path: '/mcp/consent', auth: 'browserSession', source: 'mcp/browser.ts' },
   { method: 'post', path: '/mcp/consent', auth: 'browserSession', source: 'mcp/browser.ts' },
   { method: 'get', path: '/mcp/apps', auth: 'browserSession', source: 'mcp/browser.ts' },

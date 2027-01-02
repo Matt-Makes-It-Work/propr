@@ -1,5 +1,5 @@
 import { currentVibeModel } from '@propr/shared';
-import { executeWithExtensions } from '../../extensions/extensionLaunch.js';
+import { executeWithExtensions, isExtensionAgentLaunch } from '../../extensions/extensionLaunch.js';
 import { retireProviderRuntime } from '../../diagnostics/managedLogRuntime.js';
 import { assertToolPolicySupported, vibeToolPolicyArgs, withPromptOnlyToolPolicy } from '../agentToolPolicy.js';
 import fs from 'fs';
@@ -13,7 +13,8 @@ import type { AgentRunSpec } from '../runtime/types.js';
 import { assembleVibeRunSpec } from './utils/vibeRunSpec.js';
 import { verifyWorktreeStructure, verifyWorktreePostExecution, setWorktreeOwnership, UsageLimitError } from '../../claude/claudeHelpers.js';
 import { isAgentCapacityError } from '../agentCapacity.js';
-import { resolveConfigPath, loadSettings, AgentConfigPathUnavailableError } from '../../config/configManager.js';
+import { AgentConfigPathUnavailableError, resolveVibeExecutionConfigPath } from '../../config/agentConfigPaths.js';
+import { loadSettings } from '../../config/configManager.js';
 import { persistLlmLog, createLlmLogFromAnalysis, buildTaskWorkRef, buildAnalysisWorkRef, formatUsageMetrics, resolveTaskLogAttribution } from '../../utils/llmLogger.js';
 import { attachComputeUsage, buildAnalysisSafetySuffix, executeWithUsageTracking } from './utils/index.js';
 import { parseVibeConversationLog, parseVibeOutput } from './utils/vibeOutputParser.js';
@@ -114,7 +115,7 @@ export class VibeAgent implements Agent {
             });
             const { result, usageMetrics } = await executeWithUsageTracking(
                 'vibe',
-                async () => runAgent(this.config, runSpec, { agentAlias: this.config.alias, extensionAgentLaunch: !!options.extensions, diagnostics: this.diagnosticContext(runtimeHomePath, mistralApiKey, githubToken, toolPolicy),
+                async () => runAgent(this.config, runSpec, { agentAlias: this.config.alias, extensionAgentLaunch: isExtensionAgentLaunch(options), diagnostics: this.diagnosticContext(runtimeHomePath, mistralApiKey, githubToken, toolPolicy),
                     // MCP tokens and the VIBE_MCP_SERVERS catalog reach the runtime through its process environment.
                     ...(toolPolicy && { extraEnvVars: vibeToolPolicyArgs(toolPolicy).env }),
                     timeout: this.timeoutMs,
@@ -379,7 +380,7 @@ export class VibeAgent implements Agent {
      */
     private resolveOptionalConfigPath(): { configPath?: string; unavailable?: AgentConfigPathUnavailableError } {
         try {
-            return { configPath: resolveConfigPath(process.env.VIBE_CONFIG_PATH || this.config.configPath) };
+            return { configPath: resolveVibeExecutionConfigPath(this.config) };
         } catch (error) {
             if (error instanceof AgentConfigPathUnavailableError) return { unavailable: error };
             throw error;

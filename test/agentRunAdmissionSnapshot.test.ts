@@ -8,7 +8,7 @@
  * unavailable Redis fails the suite instead of skipping it.
  */
 import assert from 'node:assert/strict';
-import { ADMISSION_DAEMON_PREFIX } from '../packages/core/src/agents/agentRunAdmissionConfigState.js';
+import { admissionConfigurationIdentity } from '../packages/core/src/agents/agentRunAdmissionConfigState.js';
 import { after, before, test } from 'node:test';
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -117,6 +117,25 @@ const snapshot = (config: AdmissionConfig | null, env: NodeJS.ProcessEnv = { PRO
     readAgentRunAdmissionSnapshot({ client: client(), config, env });
 const agentOf = (report: Awaited<ReturnType<typeof snapshot>>, alias: string) => report.agents.find(agent => agent.alias === alias)!;
 
+test('runner hold age counts separately charged slots, not shared children, lease deadlines or wait times', integration(), async () => {
+    const config = { instance: instance('held-age'), limit: 3 };
+    const [key] = agentAdmissionKeys(config.instance);
+    const add = (token: string, data: object) => client().hset(key, token, JSON.stringify({ runner: 'alias', state: 'recovering', deadline: 9, ...data }));
+    const read = async () => (await readAgentRunAdmissionSnapshot({ client: client(), config, includeRunnerSlotAges: true })).runners[0];
+    await add('new', { admitted: 3000 });
+    await add('nested', { parent: 'other', runnerShared: false, admitted: 2000 });
+    await add('shared', { parent: 'new', runnerShared: true, admitted: 1000 });
+    assert.equal((await read()).inUse, 2);
+    assert.equal((await read()).oldestHeldAt, 2000);
+    assert.equal((await snapshot(config)).runners[0].oldestHeldAt, undefined, 'not exposed by the general admission report');
+    await add('legacy', {});
+    assert.equal((await read()).oldestHeldAt, null);
+    await add('legacy', { admitted: 'invalid' });
+    assert.equal((await read()).oldestHeldAt, null);
+    await client().hdel(key, 'legacy', 'nested');
+    assert.equal((await read()).oldestHeldAt, 3000);
+});
+
 test('counts under contention: holders, waits split by global limit and agent ceiling, and recorded tasks', integration(), async () => {
     const name = instance('contention');
     const config: AdmissionConfig = { instance: name, limit: 3, aliasLimits: { local: 1 } };
@@ -135,7 +154,7 @@ test('counts under contention: holders, waits split by global limit and agent ce
         holders: undefined, unattributedHolders: 0, nested: { total: 0, chargedUnderParent: 0, countedAgainstOtherAgent: 0 }, waiting: undefined, deferred: 0,
     });
     assert.deepEqual(report.global!.holders, { reserved: 0, running: 2, draining: 0, recovering: 0, total: 2 });
-    assert.deepEqual(report.global!.waiting, { total: 1, globalLimit: 0, agentCeiling: 1, recovering: 0, starting: 0 });
+    assert.deepEqual(report.global!.waiting, { total: 1, globalLimit: 0, agentCeiling: 1, runnerLimit: 0, recovering: 0, starting: 0 });
     assert.equal(agentOf(report, 'local').ceiling, 1);
     assert.equal(agentOf(report, 'local').inUse, 1);
     assert.equal(agentOf(report, 'local').waiting.agentCeiling, 1);
@@ -150,8 +169,8 @@ test('counts under contention: holders, waits split by global limit and agent ce
     await until(() => overflow.every(item => item.reasons.includes('global_limit')) && second.reasons.at(-1) === 'global_limit', 'global-limit waits');
     report = await snapshot(config);
     assert.equal(report.global!.inUse, 3);
-    assert.deepEqual(report.global!.waiting, { total: 4, globalLimit: 4, agentCeiling: 0, recovering: 0, starting: 0 });
-    assert.deepEqual(agentOf(report, 'cloud').waiting, { total: 3, globalLimit: 3, agentCeiling: 0, recovering: 0, starting: 0 });
+    assert.deepEqual(report.global!.waiting, { total: 4, globalLimit: 4, agentCeiling: 0, runnerLimit: 0, recovering: 0, starting: 0 });
+    assert.deepEqual(agentOf(report, 'cloud').waiting, { total: 3, globalLimit: 3, agentCeiling: 0, runnerLimit: 0, recovering: 0, starting: 0 });
 
     // A released holder leaves the report and its detail is gone.
     await local!.finish();
@@ -202,7 +221,7 @@ test('a waiter whose waiting entry lapsed during a blocked recovery is reported 
         await until(async () => (await waitingTask())?.waitReason === 'alias_limit', 'the waiter reported again', 5_000);
         for (let i = 0; i < 3; i++) {
             const report = await snapshot(config);
-            assert.deepEqual(report.global!.waiting, { total: 1, globalLimit: 0, agentCeiling: 1, recovering: 0, starting: 0 }, 'not unattributed starting work');
+            assert.deepEqual(report.global!.waiting, { total: 1, globalLimit: 0, agentCeiling: 1, runnerLimit: 0, recovering: 0, starting: 0 }, 'not unattributed starting work');
             assert.deepEqual(agentOf(report, 'local').tasks.find(task => task.taskId === 'task-local-2'), original, 'same agent, task, reason and original start');
             await delay(30);
         }
@@ -382,7 +401,7 @@ test('stored configuration: a changed limit at the same generation is reported a
     assert.deepEqual(await configuration(raised), { status: 'mismatch', admitting: false, stored: null });
 
     // No stored configuration while a holder record remains: recovery, and with it every launch, is refused.
-    await client().set(configKey, JSON.stringify({ limit: 5, daemon: `${ADMISSION_DAEMON_PREFIX}${DAEMON}`, generation: 1 }));
+    await client().set(configKey, admissionConfigurationIdentity({ limit: 5, generation: 1 }));
     const holder = await prepareAdmittedAgent(['run', 'agent'], { ...options, config: raised });
     try {
         await client().del(configKey);
@@ -391,7 +410,7 @@ test('stored configuration: a changed limit at the same generation is reported a
         assert.deepEqual(missing.global!.configuration, { status: 'missing', admitting: false, stored: null });
         assert.equal(missing.global!.inUse, 1);
     } finally {
-        await client().set(configKey, JSON.stringify({ limit: 5, daemon: `${ADMISSION_DAEMON_PREFIX}${DAEMON}`, generation: 1 }));
+        await client().set(configKey, admissionConfigurationIdentity({ limit: 5, generation: 1 }));
         await holder!.finish();
     }
 });

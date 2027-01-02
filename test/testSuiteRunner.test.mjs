@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import {
     NATIVE_WORKSPACE_PARTS,
     TIMEOUT_MARGIN_RATIO,
@@ -28,6 +29,9 @@ import {
     verifyShardSummaries,
 } from '../scripts/run-test-suite.mjs';
 import { RENDERER_WORKSPACES } from '../apps/desktop/scripts/prepare-renderer.mjs';
+
+// The fixture repository holds 13 Node test files and two native workspaces.
+const FIXTURE_UNIT_COUNT = 13 + 2 * NATIVE_WORKSPACE_PARTS;
 
 const writeJson = (path, value) => writeFileSync(path, JSON.stringify(value));
 
@@ -196,7 +200,7 @@ describe('release test-suite runner', () => {
         try {
             const unsharded = planRun({ root });
             const allKeys = unsharded.allUnits.map(unitKey);
-            assert.equal(allKeys.length, 21);
+            assert.equal(allKeys.length, FIXTURE_UNIT_COUNT);
             for (const workspace of ['apps/desktop', 'apps/web']) {
                 for (let part = 1; part <= NATIVE_WORKSPACE_PARTS; part += 1) {
                     assert.ok(allKeys.includes(`workspace:${workspace}#${part}/${NATIVE_WORKSPACE_PARTS}`));
@@ -217,7 +221,7 @@ describe('release test-suite runner', () => {
                         owners.set(unitKey(unit), index);
                     }
                     const sizes = shard.units.length;
-                    assert.ok(sizes >= Math.floor(21 / count) && sizes <= Math.ceil(21 / count));
+                    assert.ok(sizes >= Math.floor(FIXTURE_UNIT_COUNT / count) && sizes <= Math.ceil(FIXTURE_UNIT_COUNT / count));
                 }
                 assert.deepEqual([...owners.keys()].sort(), [...allKeys].sort());
             }
@@ -240,8 +244,9 @@ describe('release test-suite runner', () => {
             Array.from({ length: NATIVE_WORKSPACE_PARTS }, (_value, index) => `${workspace}#${index + 1}/${NATIVE_WORKSPACE_PARTS}`)
         )).sort());
         // propr-ui outlasted the per-unit timeout as one unit on a two-CPU
-        // worker; its parts must spread across the CI shards.
-        assert.ok(workspaceParts.every(parts => parts.length === nativeWorkspaces.length), JSON.stringify(workspaceParts));
+        // worker; its parts must spread evenly across the CI shards.
+        assert.equal(NATIVE_WORKSPACE_PARTS % 4, 0);
+        assert.ok(workspaceParts.every(parts => parts.length === nativeWorkspaces.length * NATIVE_WORKSPACE_PARTS / 4), JSON.stringify(workspaceParts));
     });
 
     test('runs each native workspace part through the package runner shard option', () => {
@@ -296,7 +301,7 @@ describe('release test-suite runner', () => {
         try {
             const manifest = buildManifest(planRun({ root, shard: { index: 2, count: 4 } }));
             assert.deepEqual(manifest.shard, { index: 2, count: 4 });
-            assert.equal(manifest.totalUnits, 21);
+            assert.equal(manifest.totalUnits, FIXTURE_UNIT_COUNT);
             assert.ok(manifest.units.every(unit => Object.keys(unit).sort().join() === 'id,kind'));
         } finally {
             rmSync(root, { recursive: true, force: true });
@@ -308,6 +313,44 @@ describe('release test-suite runner', () => {
         });
         assert.equal(listed.status, 0, listed.stderr);
         assert.deepEqual(JSON.parse(listed.stdout).shard, { index: 4, count: 4 });
+    });
+
+    test('nightly relocation excludes only the outer unit, not units in nested runner calls', () => {
+        const root = mkdtempSync(join(tmpdir(), 'propr-runner-relocation-'));
+        try {
+            mkdirSync(join(root, 'scripts'));
+            mkdirSync(join(root, 'test'));
+            copyFileSync(new URL('../scripts/run-test-suite.mjs', import.meta.url), join(root, 'scripts/run-test-suite.mjs'));
+            symlinkSync(fileURLToPath(new URL('../node_modules', import.meta.url)), join(root, 'node_modules'), 'junction');
+            writeJson(join(root, 'package.json'), { workspaces: [] });
+            writeFileSync(join(root, 'test/relocated.test.mjs'), "throw new Error('relocated unit ran');");
+            // A nested manifest needs to discover BOTH units. The outer run,
+            // however, must run this probe alone and must actually execute it.
+            writeFileSync(join(root, 'test/probe.test.mjs'), [
+                "import { execFileSync } from 'node:child_process';",
+                "import { writeFileSync } from 'node:fs';",
+                "const out = execFileSync(process.execPath, ['scripts/run-test-suite.mjs', '--list', '--shard=1/1']);",
+                "writeFileSync('nested.json', out);",
+            ].join('\n'));
+            const env = {
+                ...process.env,
+                PROPR_TEST_SUITE_RELOCATED_FILE: 'test/relocated.test.mjs',
+                PROPR_TEST_SHARD_INDEX: '',
+                PROPR_TEST_SHARD_COUNT: '',
+                PROPR_TEST_REDIS_ISOLATION: '',
+                PROPR_TEST_SUMMARY_FILE: join(root, 'outer.json'),
+                GITHUB_STEP_SUMMARY: '',
+            };
+            delete env.NODE_TEST_CONTEXT;
+            const run = spawnSync(process.execPath, ['scripts/run-test-suite.mjs'], { cwd: root, env, encoding: 'utf8' });
+            assert.equal(run.status, 0, run.stdout + run.stderr);
+            const outer = JSON.parse(readFileSync(join(root, 'outer.json'), 'utf8'));
+            assert.deepEqual(outer.results.map(({ id, status }) => [id, status]), [['test/probe.test.mjs', 'passed']]);
+            const nested = JSON.parse(readFileSync(join(root, 'nested.json'), 'utf8'));
+            assert.deepEqual(nested.units.map(({ id }) => id), ['test/probe.test.mjs', 'test/relocated.test.mjs']);
+        } finally {
+            rmSync(root, { recursive: true, force: true });
+        }
     });
 
     test('verifies shard summaries cover the suite exactly once', () => {

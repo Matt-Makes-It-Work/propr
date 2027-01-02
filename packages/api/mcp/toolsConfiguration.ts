@@ -3,7 +3,7 @@ import { selectedRepository } from './repositoryBranch.js';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { loadAgents, loadSyntheticAgents, loadMonitoredReposRaw, AGENT_DEFAULTS, AGENT_TYPES, AgentRegistry } from '@propr/core';
-import { AGENT_TANK_MODES, getManagedAgentConfigPath, isAgentLoginSupported, syntheticAgentConfigSchema, REASONING_LEVELS } from '@propr/shared';
+import { AGENT_TANK_MODES, AGENT_TANK_ORIGIN_ERROR, AGENT_TANK_ORIGIN_MAX_LENGTH, DOT_SUBAGENT_REASONING_EFFORTS, getManagedAgentConfigPath, isAgentLoginSupported, isAgentTankOrigin, syntheticAgentConfigSchema, REASONING_LEVELS } from '@propr/shared';
 import type { createConfigRoutes } from '../routes/configRoutes.js';
 import { configRevision } from '../routes/configRevision.js';
 import { loadAgentCliVersionStates } from '../routes/configRoutesAgents.js';
@@ -20,6 +20,8 @@ const agentPatch = {
   supportedModels: z.array(configurationId).min(1).max(100).optional(), defaultModel: configurationId.optional(),
   modelCustomLabels: z.record(configurationId, z.string().max(100)).optional(),
   modelReasoningLevels: z.record(configurationId, z.enum(REASONING_LEVELS)).optional(),
+  dotSubagentDefaults: z.object({ model: z.string().max(64).optional(), reasoningEffort: z.enum(DOT_SUBAGENT_REASONING_EFFORTS).optional() })
+    .strict().optional().describe('Dot only. Advisory preferences for subagents, not the root Dot model. Known model IDs limit available efforts; custom IDs require worker support. Send {} to clear. Never include a credential.'),
   cliVersionType: z.enum(['default', 'tag', 'specific']).optional(), cliVersion: z.string().regex(/^[a-zA-Z0-9.+_-]{1,100}$/).optional(),
 };
 const safeAgent = (agent: Awaited<ReturnType<typeof loadAgents>>[number]) => Object.fromEntries(
@@ -98,7 +100,9 @@ export function addConfigurationTools(tools: McpTool[], deps: ToolDeps, config: 
       // Optional because it is meaningless outside external mode; the refine
       // below makes it required exactly when it matters, so the tool cannot be
       // called into an inconsistent state.
-      url: z.url().max(2048).refine(value => { const url = new URL(value); return ['http:', 'https:'].includes(url.protocol) && !url.username && !url.password && !url.search && !url.hash && url.pathname === '/'; }, 'Use an HTTP(S) origin without credentials, path, query or fragment').optional(),
+      url: z.url({ error: AGENT_TANK_ORIGIN_ERROR, abort: true })
+        .max(AGENT_TANK_ORIGIN_MAX_LENGTH, { error: AGENT_TANK_ORIGIN_ERROR, abort: true })
+        .refine(isAgentTankOrigin, AGENT_TANK_ORIGIN_ERROR).optional(),
     }).strict().refine(
       args => args.mode !== 'external' || typeof args.url === 'string',
       { message: 'url is required when mode is "external"' },

@@ -4,6 +4,7 @@ import path from 'node:path';
 import {
   AGENT_DEFAULTS,
   buildAgentLoginCommand,
+  claudeCodeConnectorEnvironment,
   getAgentLoginDescriptor,
   getManagedAgentConfigPath,
   getManagedAgentConfigRelativePath,
@@ -191,7 +192,7 @@ export function buildAgentLoginCreateArgs(
   }
 
   const managedCredentials = isManagedAgentConfigPath(agent.configPath);
-  const environment = Object.entries(descriptor.environment ?? {})
+  const environment = Object.entries({ ...descriptor.environment, ...claudeCodeConnectorEnvironment(agent.type) })
     .flatMap(([key, value]) => ['-e', `${key}=${value}`]);
   const additionalMounts = descriptor.additionalCredentialStore === 'opencode-data'
     ? ['-v', `${resolveOpenCodeDataPath(credentialPath, managedCredentials)}:/home/node/.local/share/opencode:rw`]
@@ -225,10 +226,11 @@ export function buildAgentLoginCreateArgs(
 type RunDocker = (args: string[]) => Promise<DockerCommandResult>;
 
 /** Make the agent image available to the local Docker daemon, pulling it when it is missing. */
-export async function ensureAgentLoginImage(runDocker: RunDocker, image: string, output: (chunk: string) => void): Promise<void> {
+export async function ensureAgentLoginImage(runDocker: RunDocker, image: string, output: (chunk: string) => void, cancelled?: () => boolean): Promise<void> {
   try {
     await runDocker(['image', 'inspect', image]);
   } catch {
+    if (cancelled?.()) return;
     output(`Agent image ${image} is not available locally; pulling it now…\n`);
     try {
       await runDocker(['pull', image]);

@@ -5,7 +5,7 @@ import { listRegisteredRoutes, routeKey } from './registeredRoutes.js';
 import { ROUTE_DOCS } from './routeDocs.js';
 import { GOAL_TASK_GUARD_MOUNTS } from './directRoutes.js';
 import { apiQuerySets, apiSchemas, ErrorEnvelope, LegacyError } from './schemas.js';
-import type { RegisteredRoute, RouteAuth, RouteDoc } from './types.js';
+import type { HeaderDoc, RegisteredRoute, ResponseDoc, RouteAuth, RouteDoc } from './types.js';
 
 type JsonSchema = Record<string, unknown>;
 type Operation = Record<string, unknown>;
@@ -38,7 +38,7 @@ const TAGS: { name: string; description: string; prefixes: string[] }[] = [
   { name: 'Configuration', description: 'Instance settings. Most routes require a management permission.', prefixes: ['/api/config', '/api/catalog', '/api/instance'] },
   { name: 'Agents', description: 'Agent login, images, runtime packages and health.', prefixes: ['/api/agents', '/api/agent-runtime'] },
   { name: 'Automations', description: 'Saved automation definitions, their runs, reports and approvals. The agent-definitions and agent-runs paths are deprecated compatibility aliases.', prefixes: ['/api/automation-definitions', '/api/automation-runs', '/api/agent-definitions', '/api/agent-runs', '/api/internal/agent-runs'] },
-  { name: 'Administration', description: 'Instance members and MCP administration.', prefixes: ['/api/admin'] },
+  { name: 'Administration', description: 'Instance members, remote runners and MCP administration.', prefixes: ['/api/admin', '/api/runners'] },
   { name: 'MCP', description: 'The Model Context Protocol endpoint, its OAuth 2.1 authorization server and its browser pages.', prefixes: ['/api/extensions/mcp', '/api/mcp', '/mcp', '/.well-known', '/authorize', '/token', '/register', '/revoke'] },
   { name: 'Webhooks', description: 'GitHub webhook intake.', prefixes: ['/webhook'] },
 ];
@@ -46,8 +46,10 @@ const TAGS: { name: string; description: string; prefixes: string[] }[] = [
 const SECURITY: Record<RouteAuth, Record<string, string[]>[]> = {
   member: [{ sessionCookie: [] }, { bearerAuth: [] }],
   public: [],
+  controllerSignature: [], // Signed canonical JSON body, not an HTTP bearer.
   instanceToken: [{ bearerAuth: [] }],
   mcp: [{ mcpOAuth: ['read'] }],
+  dotWorker: [{ dotWorkerBearer: [] }],
   extensionGrant: [{ extensionBearer: [] }],
   webhook: [{ webhookSignature: [] }],
   browserSession: [{ sessionCookie: [] }],
@@ -68,7 +70,7 @@ The caller's GitHub account must be allowed on the instance. Operations with \`x
 
 ## Errors
 
-New routes answer every error with the \`ErrorEnvelope\` (\`code\`, \`message\`, optional \`hint\`). Existing routes still return the ad-hoc \`LegacyError\` (\`{ "error": "…" }\`) and are marked \`x-legacy-error: true\`.
+New JSON routes answer errors with the \`ErrorEnvelope\` (\`code\`, \`message\`, optional \`hint\`). Existing routes still return the ad-hoc \`LegacyError\` (\`{ "error": "…" }\`) and are marked \`x-legacy-error: true\`. Specialized non-JSON endpoints document their own response shapes.
 
 ## Coverage
 
@@ -141,6 +143,14 @@ function queryParameters(doc: RouteDoc): unknown[] {
   });
 }
 
+function describeHeader(header: HeaderDoc): Record<string, unknown> {
+  return {
+    required: header.required ?? false,
+    description: header.description,
+    schema: { type: 'string', ...(header.maxLength ? { maxLength: header.maxLength } : {}), ...(header.pattern ? { pattern: header.pattern } : {}) },
+  };
+}
+
 function parameters(route: RegisteredRoute, doc: RouteDoc | undefined): unknown[] {
   const path = pathParameterNames(route.path).map(({ name, wildcard }) => {
     const description = doc?.pathParams?.[name] ?? (wildcard ? 'Remaining path; may contain `/`.' : undefined);
@@ -149,9 +159,7 @@ function parameters(route: RegisteredRoute, doc: RouteDoc | undefined): unknown[
   const headers = (doc?.headers ?? []).map(header => ({
     name: header.name,
     in: 'header',
-    required: header.required ?? false,
-    description: header.description,
-    schema: { type: 'string', ...(header.maxLength ? { maxLength: header.maxLength } : {}) },
+    ...describeHeader(header),
   }));
   return [...path, ...(doc ? queryParameters(doc) : []), ...headers];
 }
@@ -177,17 +185,22 @@ function requestBody(doc: RouteDoc, key: string): Record<string, unknown> | unde
   return { required: true, ...(description ? { description } : {}), content };
 }
 
+function responseContent(response: ResponseDoc, doc: RouteDoc | undefined, status: string, key: string) {
+  if (response.schema) return { [response.contentType ?? 'application/json']: { schema: schemaRef(response.schema, `${key} ${status} response`) } };
+  // An OpenAPI 3.1 media type without a schema represents the raw binary body.
+  if (response.contentType) return { [response.contentType]: response.binary ? {} : { schema: { type: 'string' } } };
+  if (Number(status) >= 400 && doc?.errors !== 'empty') return errorContent(doc);
+}
+
 function responses(route: RegisteredRoute, doc: RouteDoc | undefined, key: string): Record<string, unknown> {
   const result: Record<string, unknown> = {};
   const documented = doc?.responses ?? { 200: { description: 'Success. The response body is not documented yet.' } };
   for (const [status, response] of Object.entries(documented)) {
-    const isError = Number(status) >= 400;
-    const content = response.schema
-      ? { [response.contentType ?? 'application/json']: { schema: schemaRef(response.schema, `${key} ${status} response`) } }
-      : response.contentType ? { [response.contentType]: { schema: { type: 'string' } } }
-        : isError ? errorContent(doc) : undefined;
-    result[status] = { description: response.description, ...(content ? { content } : {}) };
+    const content = responseContent(response, doc, status, key);
+    const headers = response.headers && Object.fromEntries(response.headers.map(header => [header.name, describeHeader(header)]));
+    result[status] = { description: response.description, ...(headers ? { headers } : {}), ...(content ? { content } : {}) };
   }
+  if (doc?.errors === 'empty') return result;
   const prefix = doc?.errors === 'envelope' ? 'Envelope' : 'Legacy';
   if (['member', 'instanceToken', 'mcp'].includes(route.auth) && !result['401']) {
     result['401'] = { $ref: `${RESPONSE_PREFIX}${prefix}Unauthorized` };
@@ -253,7 +266,7 @@ function buildOperation(route: RegisteredRoute): Operation {
     'x-propr-auth': route.auth,
     ...(route.permission ? { 'x-propr-permission': route.permission } : {}),
     ...(doc ? {} : { 'x-undocumented': true }),
-    ...(doc?.errors === 'envelope' ? {} : { 'x-legacy-error': true }),
+    ...(!doc?.errors || doc.errors === 'legacy' ? { 'x-legacy-error': true } : {}),
   };
 }
 
@@ -338,6 +351,7 @@ export function buildOpenApiDocument(routes: RegisteredRoute[] = listRegisteredR
           description: 'A GitHub token (when `ENABLE_BEARER_AUTH` is not `false`) or a desktop/CLI instance token (`propr_it_…`).',
         },
         extensionBearer: { type: 'http', scheme: 'bearer', description: 'Ephemeral, run-scoped extension gateway token. Not a GitHub, Connect or MCP OAuth grant.' },
+        dotWorkerBearer: { type: 'http', scheme: 'bearer', description: 'A Dot worker OAuth access token with dedicated /api/mcp/dot audience and dot-worker scope, or a legacy registered worker bearer. Browser, GitHub, instance and ordinary MCP credentials do not authorize Dot checkout.' },
         mcpOAuth: {
           type: 'oauth2',
           description: 'OAuth 2.1 access token issued to MCP clients by `/authorize` and `/token` (PKCE, public clients). Every token carries `read`, which is all `/api/mcp` itself requires; each MCP tool then checks its own scope, as listed in the MCP guide (docs/features/mcp).',

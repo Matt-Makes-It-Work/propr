@@ -35,8 +35,9 @@ delivery rules (`packages/plugins/_shared/`); only the message format differs.
 3. Under **Connections**, paste the URL into **Default webhook URL**. ProPR
    stores it sealed and never shows it again. It is required to enable the
    plugin; the other webhook URLs are optional.
-4. Optionally add workflows of other channels as **Webhook URL 2** to **4** and
-   map repositories to them in **Repository destinations**.
+4. Under **Connections**, choose **Add webhook URL** to add another channel's
+   webhook. Give it a name, then select that name in **Repository destinations**
+   for each repository that should use it.
 5. In **Settings**, keep or narrow **Events to post**, and set **ProPR address**
    so the card links to the task.
 6. **Enable** the plugin.
@@ -49,6 +50,8 @@ It is stored as a [webhook URL connection](../features/plugins.md#webhook-url-co
 plugin's handler: ProPR substitutes it when the request is sent and removes it
 from the response, logs and error messages. A URL is accepted only on
 any `*.environment.api.powerplatform.com` host with a path under `/powerautomate/automations/direct/workflows/` (Workflows), and any `*.logic.azure.com` host with a path under `/workflows/` (Azure Logic Apps HTTP triggers; Power Automate stopped accepting its old `logic.azure.com` trigger URLs). Clearing the connection stops the plugin posting there.
+
+The instance limit for additional named webhook destinations is 25 by default (1–64 under **Settings → Integrations & MCP → Plugin destination limits**). It is counted separately per chat plugin. Lowering it preserves saved URLs and existing repository routes; Default and legacy URLs do not consume named slots.
 
 ## What is posted
 
@@ -63,8 +66,14 @@ any `*.environment.api.powerplatform.com` host with a path under `/powerautomate
 | `task.failed` | A task fails, with its coded failure category, agent, model, attempts and duration. |
 | `epic_queue.blocked` | An epic queue is blocked, with the issue it is blocked at. |
 | `epic_queue.completed` | An epic queue completes. |
+| `runner.connected` | An enrolled runner connects, with the agents that use it: *Runner `gpu-box` connected (used by claude-prod, codex)*. |
+| `runner.disconnected` | An enrolled runner disconnects: *Runner `gpu-box` disconnected (used by claude-prod, codex)*. |
+| `runner.at_limit` | A runner has had no free slot, with launches waiting on it, for the alert window (5 minutes unless `PROPR_RUNNER_AT_LIMIT_ALERT_SECONDS` sets another), once per episode: *Runner `gpu-box` has been at its limit (4/4, 3 waiting) for 6m*. |
+| `runner.provision_failed` | A provider plugin could not provision a machine for a provider-backed runner: *Runner `cloud-pool`: provider plugin hetzner/cx could not provision a machine (attempt 3, giving up): …*, ending with the provider's error. |
 
-All nine are selected by default. The review threshold is the **Review
+A new installation selects all of them but `runner.connected`. An installation
+made before runner events existed keeps its saved selection: select the runner
+events in **Events to post** to receive them. The review threshold is the **Review
 threshold** setting and uses the 1–10 review scale. Leave it empty to use
 the review's own goal, or 8 for an ordinary review. A score equal to the threshold is "at or above".
 
@@ -74,27 +83,33 @@ They are built only from numbers, identifiers, coded states (such as
 `timed_out` or `goal_reached`) and links made from the repository name. They
 never contain code, diffs, logs, prompt text, agent or tool output, pull
 request or issue titles, free-text reasons (such as the Ultrafix reason or why
-an epic queue is blocked) or credentials. A test sends every event with
+an epic queue is blocked) or credentials. The one exception is a failed
+provision's error from the provider plugin, which is reduced to one line of at
+most 200 characters, with URLs cut to their scheme and host and anything that
+looks like a credential replaced with `[redacted]`. A test sends every event with
 sentinel values in each of those places and checks that none reaches a
 message, a log line or a result (`packages/plugins/test/chatNotifications.test.ts`).
 
 ### Destinations
 
-Each plugin has four webhook URL connections: **Default webhook URL**
-(`default-webhook`) and **Webhook URL 2** to **4** (`webhook-2` to `webhook-4`).
-Every event goes to the default webhook unless **Repository destinations**
-names another one for its repository:
+Unlisted repositories use **Default webhook URL**. Under **Repository
+destinations**, choose a saved webhook by name for an individual repository, or
+choose **None** to mute it. Repository names are compared without letter case.
+Existing `webhook-2`, `webhook-3` and `webhook-4` mappings still work; there is no
+need to re-enter those URLs.
 
-| Repository (`owner/repo`) | Destination |
-| --- | --- |
-| `acme/web` | `webhook-2` |
-| `acme/sandbox` | `none` |
+Named URLs are write-only. To move a repository to a different URL, add the
+new destination and update its mapping explicitly. Removing a destination
+leaves any old mapping unavailable: its events are not sent to the default
+webhook and do not count as delivery failures. A retry stays bound to its
+original named destination; it is skipped if the repository has since been
+reassigned or muted. Newly added destinations do not receive earlier events.
+To limit the plugin to some repositories altogether, use its repository limit.
 
-Repository names are compared without letter case. `none` posts nothing for
-that repository. A destination that is not one of `default-webhook`,
-`webhook-2`, `webhook-3`, `webhook-4` or `none` fails the delivery with a
-message naming the repository. To limit the plugin to some repositories
-altogether, use the plugin's repository limit on the Plugins page.
+Runner events concern the whole ProPR instance, not a repository: they always
+go to the default webhook, whatever **Repository destinations** says, carry no
+GitHub links, and are posted even when the plugin is limited to some
+repositories.
 
 ## Message format
 
@@ -160,10 +175,10 @@ than four requests a second to a webhook are throttled with `429`.
 
 | Setting | Description |
 | --- | --- |
-| **Events to post** (`events`) | The events above; all by default. |
+| **Events to post** (`events`) | The events above; all but `runner.connected` by default. |
 | **Review threshold** (`reviewThreshold`) | 1 to 10. Leave empty to use the review's goal, or 8 for an ordinary review. |
 | **ProPR address** (`proprUrl`) | The address people open ProPR at. Messages link to the task when it is set. |
-| **Repository destinations** (`repositoryDestinations`) | `owner/repo` → `webhook-2`, `webhook-3`, `webhook-4` or `none`. |
+| **Repository destinations** (`repositoryDestinations`) | `owner/repo` → a named webhook, Default or None. |
 
 ## Testing it
 

@@ -42,8 +42,9 @@ import { resolveUltrafixHistoryMeta } from './ultrafixJobHelpers.js';
 import { isVisualPreviewUploadAuthenticationError, publishPullRequestCommentVisualPreviews } from '../github/visualPreviewAttachments.js';
 import type { PullRequestPublication, PublicationSalvage } from './prPublication.js';
 import type { FollowupHandoffRecord } from './followupHandoffStore.js';
-import { normalCompletionHandoffMarkers } from './followupHandoffMarker.js';
+import { formatFollowupPublicationComment, normalCompletionHandoffMarkers } from './followupHandoffMarker.js';
 import { markExecutionHandoffCommitted, markExecutionHandoffCommentPublished, markExecutionHandoffPushed } from './prCommentHandoffIntegration.js';
+import { assertFollowupHandoffOwnsPublication } from './prCommentHandoffOwnership.js';
 import { recordPushSalvageEvent } from './pushSalvageTimeline.js';
 import { savePublicationCheckpoint } from './prContinuation.js';
 import { followUpWorkHistoryMetadata } from './prCommentPostExecutionHistory.js';
@@ -60,7 +61,7 @@ export interface PostExecutionState {
     startingWorkComment: { data: { id: number; html_url: string } } | null;
     /** Durable publication handoff; advanced as commit, push and comment complete. */
     followupHandoff?: FollowupHandoffRecord | null;
-    /** Set once a checkpoint observed a recovery successor adopt the handoff. */
+    /** Set once this attempt can no longer prove it owns publication. */
     followupHandoffOwnershipLost?: boolean;
 }
 
@@ -275,8 +276,7 @@ async function publishCompletionComment(options: CompletionCommentPublicationOpt
     }, state.claudeResult);
     // The handoff marker lets restart recovery recognize this completion if the
     // worker dies before its durable checkpoint records the comment URL.
-    const prCommentTemplate = [normalCompletionHandoffMarkers(state.followupHandoff), context.publication.status, completionBody]
-        .filter(Boolean).join('\n\n');
+    const prCommentTemplate = formatFollowupPublicationComment(completionBody, normalCompletionHandoffMarkers(state.followupHandoff), context.publication.status);
     const prCommentBody = appendVisualPreviewSection(prCommentTemplate, visualPreviewSection);
 
     if (visualPreviewEvidence.assets.length === 0) {
@@ -330,7 +330,7 @@ async function preparePostExecutionPreviews(state: ReadyPostExecutionState, repo
  * Fork heads publish through continuations and keep the salvage path.
  */
 function conflictIntegrator(params: PostExecutionParams) {
-    const { state, context, stateManager, taskId, redisClient, job } = params;
+    const { state, context, stateManager, taskId, redisClient, job, prProcessingLockKey, prProcessingLockToken } = params;
     const { worktreeInfo, octokit } = state;
     if (!worktreeInfo || !octokit || context.publication.target?.isFork !== false) return undefined;
     // Lazy import: the conflict agent's dependencies load only when a push conflicts.
@@ -340,6 +340,7 @@ function conflictIntegrator(params: PostExecutionParams) {
         getGithubToken: async () => (await octokit.auth({ type: 'installation' }) as { token: string }).token,
         stateManager, taskId, correlationId: job.data.correlationId ?? taskId, correlatedLogger: context.correlatedLogger, redisClient,
         checkpointCommit: commitHash => markExecutionHandoffCommitted(state, commitHash),
+        beforePinnedPush: () => assertFollowupHandoffOwnsPublication(state, redisClient, prProcessingLockKey, prProcessingLockToken),
     }, worktreePath);
 }
 

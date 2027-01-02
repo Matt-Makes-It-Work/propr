@@ -1,3 +1,4 @@
+import { repositoryImageSourceRouteEntries } from './repositoryImageSourceRouteRegistry.js';
 import type { createAgentExecutionCapabilityRoutes } from './routes/agentExecutionCapabilityRoutes.js';
 import type { Express, RequestHandler } from 'express';
 import type * as routes from './routes/index.js';
@@ -9,6 +10,7 @@ import { SUMMARY_PATH_ROUTE_PATH, SUMMARY_TREE_ROUTE_PATH } from './routes/summa
 import { createTaskDeleteRouteEntries } from './taskDeleteRouteRegistry.js';
 import { createIntegrationSignalRouteEntries, type IntegrationSignalRouteDeps } from './integrationSignalRouteRegistry.js';
 import { createEpicQueueRouteEntries } from './epicQueueRouteRegistry.js';
+import { createAgentConfigRouteEntries } from './agentConfigRouteRegistry.js';
 import { createAgentLoginRouteEntries } from './agentLoginRouteRegistry.js';
 import {
   requireAgentTankUsageAccess, requireManageAgents, requireManageMembers,
@@ -108,10 +110,7 @@ export function createManagementRouteEntries({
     ['post', '/api/config/ai-primary-tag', requireManageSettings, configRoutes.postAiPrimaryTag],
     ['get', '/api/config/primary-processing-labels', requireManageSettings, configRoutes.getPrimaryProcessingLabels],
     ['post', '/api/config/primary-processing-labels', requireManageSettings, configRoutes.postPrimaryProcessingLabels],
-    ['get', '/api/config/agents', requireManageAgents, configRoutes.getAgents],
-    ['post', '/api/config/agents', requireManageAgents, configRoutes.postAgents],
-    ['get', '/api/config/synthetic-agents', requireManageAgents, configRoutes.getSyntheticAgents],
-    ['post', '/api/config/synthetic-agents', requireManageAgents, configRoutes.postSyntheticAgents],
+    ...createAgentConfigRouteEntries(configRoutes),
     ['get', '/api/config/summarization', requireManageSettings, configRoutes.getSummarizationSettings],
     ['post', '/api/config/summarization', requireManageSettings, configRoutes.postSummarizationSettings],
     ['get', '/api/config/repos/indexing-status', requireManageSettings, configRoutes.getRepositoriesIndexingStatus],
@@ -152,6 +151,7 @@ export function createManagementRouteEntries({
     ['get', '/api/admin/mcp/logs', requireManageSettings, adminMcpRoutes.getLogs],
     ['get', '/api/admin/mcp/logs/stats', requireManageSettings, adminMcpRoutes.getLogStats],
 
+    ...repositoryImageSourceRouteEntries(agentRuntimeRoutes, operatorRateLimiter),
     ['get', '/api/agent-runtime/packages', requireManageRuntime, agentRuntimeRoutes.getRuntimePackages],
     ['get', '/api/agent-runtime/packages/search', requireManageRuntime, agentRuntimeRoutes.searchRuntimePackages],
     ['post', '/api/agent-runtime/packages/validate', requireManageRuntime, agentRuntimeRoutes.validateRuntimePackages],
@@ -287,7 +287,7 @@ export function createOperationalRouteEntries(deps: OperationalRouteDeps): Route
     // Deprecated compatibility alias.
     ['post', '/api/agent-runs/:runId/reject', automationDefinitionRoutes.rejectRun],
     ['get', '/api/status', statusRoutes.getStatus],
-    ['get', '/api/tasks', taskRoutes.getTasks],
+    ['get', '/api/tasks', taskRoutes.getTasks], ['get', '/api/tasks/feed-state', taskRoutes.getFeedStates],
     ['get', '/api/tasks/revert-preview', taskRoutes.getRevertPreview],
     ['post', '/api/tasks/revert', taskRoutes.revertChanges],
     ['post', '/api/tasks/:taskId/followup', taskRoutes.postFollowup],

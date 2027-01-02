@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { after, afterEach, describe, test } from 'node:test';
 import knex, { type Knex } from 'knex';
-import type { SyntheticAgentConfig } from '@propr/shared';
+import { DOT_AUTOMATION_REFUSAL, type SyntheticAgentConfig } from '@propr/shared';
 import {
   SyntheticPoolExhaustedError,
   SyntheticRoutingService,
@@ -16,6 +16,9 @@ import type {
   AnalyzeOptions,
 } from '../src/agents/types.js';
 import { db as globalDatabase } from '../src/db/connection.js';
+import { ExecutionAbortedError } from '../src/claude/docker/dockerExecutionOwnership.js';
+import { isNonRetryableSyntheticFailure } from '../src/services/syntheticRoutingTypes.js';
+import { physicalUsageLimit } from '../src/services/syntheticUsageLimit.js';
 import { up as createSyntheticRoutingCursors } from '../src/db/migrations/20260830000000_create_synthetic_routing_cursors.js';
 
 import { AliasSpecificAgentTankSnapshotProvider } from '../src/services/syntheticUsageSnapshotProvider.js';
@@ -26,6 +29,7 @@ const MEMBER_A = '11111111-1111-4111-8111-111111111111';
 const MEMBER_B = '22222222-2222-4222-8222-222222222222';
 
 class FakeAgent implements Agent {
+  readonly goalCapable = false;
   analyzeCalls: AnalyzeOptions[] = [];
   taskCalls: AgentTaskOptions[] = [];
   analysisResults: Array<AnalysisResult | Error> = [];
@@ -119,7 +123,99 @@ after(async () => {
   await globalDatabase.destroy();
 });
 
+describe('synthetic failure classification', () => {
+  test('ordinary logs are not failure evidence', () => {
+    const benignLogs = [
+      'PASS task was cancelled: persists the final state',
+      'PASS operation aborted by user: removes the temporary directory',
+      'PASS security policy: rejects the prohibited input',
+      'PASS invalid configuration: renders the form error',
+      'PASS prompt is too long: displays the context warning',
+      'PASS context token limit: formats the help message',
+      'PASS nested agent execution refused: records the guard',
+    ];
+    for (const logs of benignLogs) {
+      assert.equal(isNonRetryableSyntheticFailure({ error: 'Provider usage quota exceeded', logs }), false, logs);
+      assert.equal(isNonRetryableSyntheticFailure({ message: 'Provider connection failed', logs }), false, logs);
+      assert.equal(isNonRetryableSyntheticFailure({ logs }), false, logs);
+    }
+    assert.equal(isNonRetryableSyntheticFailure({ toString: () => benignLogs[0] }), false, 'arbitrary object stringification is not an error report');
+  });
+
+  test('analysis adapter wrappers do not make quoted, contradictory or terminated failures quota evidence', () => {
+    const line = 'Analysis failed: Error: Usage limit reached';
+    for (const failure of [
+      { error: 'Analysis failed: the provider mentioned Usage limit reached' },
+      { error: 'Analysis failed: Analysis failed: Usage limit reached' },
+      { error: 'Analysis failed: Error: Usage limit reached: authentication failed' },
+      { error: 'Analysis failed: Error: Usage limit reached\nProvider logs follow' },
+      { error: line, terminationReason: 'user_cancelled' },
+      { error: line, status: 403 },
+      { error: 'Provider request failed', logs: line },
+    ]) assert.equal(physicalUsageLimit(failure, 'codex'), undefined, JSON.stringify(failure));
+  });
+
+  test('explicit terminal names, codes, reasons and error text still stop failover', () => {
+    const terminal: unknown[] = [
+      new ExecutionAbortedError(),
+      { name: 'IndexingCancelledError' }, { errorName: 'AgentAdmissionNestingError' },
+      { name: 'SecurityException' }, { errorName: 'ContextTokenLimitError' },
+      { name: 'AgentCapacityError' }, { errorName: 'AgentCapacityWaitTimeoutError' },
+      { code: 'SECURITY_POLICY_VIOLATION' }, { errorCode: 'INVALID_CONFIGURATION' }, { errorCode: 'PROMPT_TOO_LARGE' },
+      { terminationReason: 'USER_CANCELLED' }, { terminationReason: 'user_canceled' },
+      { message: 'Operation cancelled by operator' }, { error: 'Task was aborted' },
+      { error: 'Invalid configuration' }, { message: 'Security policy refused the requested operation' },
+      { error: 'Prompt is too long' }, { error: 'Context token limit exceeded' },
+      { message: 'Waiting for agent capacity' }, 'Execution aborted by user request',
+    ];
+    for (const failure of terminal) {
+      assert.equal(isNonRetryableSyntheticFailure(failure), true, JSON.stringify(failure));
+    }
+    for (const failure of [
+      { name: 'AbortError', message: 'Connection closed' },
+      { code: 'ABORT_ERR', message: 'Provider timeout' },
+      { errorCode: 'ERR_CANCELED', error: 'Upstream stream interrupted' },
+      { error: 'Provider quota exceeded' }, undefined,
+    ]) assert.equal(isNonRetryableSyntheticFailure(failure), false, JSON.stringify(failure));
+  });
+});
+
 describe('SyntheticRoutingService', () => {
+  test('policy rechecks live pool membership both before the first selection and on fallback', async () => {
+    const db = await database();
+    const pool = config();
+    const large = direct('large', 'claude-opus-4-6');
+    const small = direct('small', 'gpt-5-mini');
+    const dotModel = 'dot-gpt-6.3-astra';
+    const dot = new FakeAgent({ ...direct('dot-worker', dotModel).config, type: 'dot' });
+    const router = service(db, pool, [large, small, dot]);
+    const addDot = () => pool.models[0].members.push({
+      id: '33333333-3333-4333-8333-333333333333', directAgentAlias: 'dot-worker', model: dotModel, enabled: true, priority: 0,
+    });
+
+    await router.assertDotInvocationSupported('pool', 'smart', 'automation');
+    const restricted = () => router.begin({ requestedAgentAlias: 'pool', requestedModel: 'smart', rejectDotFor: 'automation' });
+    addDot();
+    await assert.rejects(restricted().assertSubscriptionUsageAvailable(), { message: DOT_AUTOMATION_REFUSAL });
+    await assert.rejects(restricted().select(), { message: DOT_AUTOMATION_REFUSAL });
+    await assert.rejects(router.assertDotInvocationSupported('pool', 'smart', 'automation'), { message: DOT_AUTOMATION_REFUSAL });
+    assert.equal((await db('synthetic_routing_cursors')).length, 0, 'no selection or charge for a live mixed pool');
+    pool.models[0].members.pop();
+    const firstAttempt = large.executeTask.bind(large);
+    large.executeTask = async options => {
+      addDot();
+      large.taskResults.push(new Error('mock provider failure after pool edit'));
+      return firstAttempt(options);
+    };
+    await assert.rejects(restricted().executeTask({
+      prompt: 'offline fixture', taskId: 'policy-run', worktreePath: '/tmp/mock', githubToken: '',
+      issueRef: { repoOwner: 'test', repoName: 'repo', number: 1 },
+    }), { message: DOT_AUTOMATION_REFUSAL });
+    assert.equal(large.taskCalls.length, 1);
+    assert.equal(small.taskCalls.length, 0, 'do not silently send the request to another provider');
+    assert.equal(dot.taskCalls.length, 0);
+  });
+
   test('subscription preflight waits for transient telemetry without choosing a member or spending', async () => {
     const db = await database();
     const pool = config({ usageA: { sessionMaxPercent: 80 }, usageB: { weeklyMaxPercent: 80 } });
@@ -219,7 +315,11 @@ describe('SyntheticRoutingService', () => {
     ] })!;
     assert.equal((await select({ sessionMaxPercent: 1, weeklyMaxPercent: 11 })).physicalAgent, codex);
     assert.equal((await provider.getSnapshot(codex.config.alias))?.sessionResetsAt?.getTime(), +now + 3600_000);
-    status.windows = status.windows?.slice(0, 1);
+    status = { ...captured, usage: { weekly: { percentUsed: 80, resetsInSeconds: 86400 } } };
+    assert.equal((await provider.getSnapshot(codex.config.alias))?.weeklyResetsAt?.getTime(), +now + 86_400_000);
+    status = parseAgentTankStatus({ id: codex.config.alias, provider: 'codex', last_updated: now.toISOString(), windows: [
+      { type: 'five_hour', model: 'gpt-only', used_percent: 100 },
+    ] })!;
     await assert.rejects(select({ sessionMaxPercent: 80 }), /session usage is unavailable/);
     status = { ...captured, usage: { weekly: { percentUsed: 0 }, fiveHour: { percentUsed: -1 } } };
     assert.equal((await select({ weeklyMaxPercent: 1 })).physicalAgent, codex);
@@ -463,6 +563,101 @@ describe('SyntheticRoutingService', () => {
     );
     assert.equal(large.taskCalls.length, 1);
     assert.equal(small.taskCalls.length, 0);
+  });
+
+  test('provider quota failure with an incidental test log falls back to another eligible account', async () => {
+    const db = await database();
+    const pool = config({ priorityB: 100 });
+    pool.models[0].members[1].model = 'claude-opus-4-6';
+    const large = direct('large', 'claude-opus-4-6');
+    const small = direct('small', 'claude-opus-4-6');
+    const quota = 'Provider subscription usage limit reached';
+    large.taskResults.push({
+      success: false, error: quota,
+      logs: 'PASS Task was cancelled: previously persisted the draft\nPASS invalid configuration: shows the warning',
+      modifiedFiles: [], modelUsed: 'claude-opus-4-6', executionTimeMs: 1,
+    });
+    const router = service(db, pool, [large, small]);
+    const result = await router.begin({ requestedAgentAlias: 'pool' }).executeTask({
+      worktreePath: '/tmp/worktree', issueRef: { number: 1, repoOwner: 'fixture', repoName: 'repository' },
+      prompt: 'offline synthetic task fixture', githubToken: 'test-token', model: 'smart',
+    });
+
+    assert.equal(result.success, true);
+    assert.equal(large.taskCalls.length, 1);
+    assert.equal(small.taskCalls.length, 1, 'the second eligible account actually receives the task');
+    assert.equal(small.taskCalls[0].isRetry, true);
+    assert.equal(small.taskCalls[0].retryReason, quota, 'fallback reasons use the reported failure, not incidental logs');
+  });
+
+  test('analysis quota failure with an incidental log also falls back', async () => {
+    const db = await database();
+    const large = direct('large', 'claude-opus-4-6');
+    const small = direct('small', 'gpt-5-mini');
+    const failure = {
+      response: '', modelUsed: 'claude-opus-4-6', executionTimeMs: 1, success: false,
+      error: 'Provider usage quota exceeded', logs: 'PASS prompt is too long: help text is shown',
+    };
+    large.analysisResults.push(failure);
+    const result = await service(db, config({ priorityB: 100 }), [large, small])
+      .begin({ requestedAgentAlias: 'pool' }).analyze('offline synthetic analysis fixture');
+    assert.equal(result.success, true);
+    assert.equal(result.response, 'small');
+    assert.equal(large.analyzeCalls.length, 1);
+    assert.equal(small.analyzeCalls.length, 1);
+  });
+
+  test('analysis exhaustion retains quota evidence and the earliest reset from physical adapter failure lines', async () => {
+    const db = await database();
+    const large = direct('large', 'claude-opus-4-6');
+    const small = direct('small', 'gpt-5-mini');
+    const sooner = Math.floor(Date.now() / 1000) + 3600;
+    const later = sooner + 3600;
+    large.analysisResults.push({ response: '', modelUsed: large.config.defaultModel, executionTimeMs: 1, success: false,
+      error: `Analysis failed: You've hit your usage limit. Resets at timestamp ${later}.` });
+    small.analysisResults.push({ response: '', modelUsed: small.config.defaultModel, executionTimeMs: 1, success: false,
+      error: `Analysis failed: Error: You've hit your usage limit. Resets at timestamp ${sooner}.` });
+    const routing = service(db, config({ priorityB: 100 }), [large, small]);
+    await assert.rejects(routing.begin({ requestedAgentAlias: 'pool' }).analyze('offline synthetic quota fixture'), error => {
+      assert.ok(error instanceof SyntheticPoolExhaustedError);
+      assert.deepEqual(error.diagnostics.map(item => item.usageLimit), [
+        { provider: 'claude', resetTimestamp: later, minimumRetryDelayMs: undefined },
+        { provider: 'codex', resetTimestamp: sooner, minimumRetryDelayMs: undefined },
+      ]);
+      assert.equal(error.usageLimitRetry?.pool, true);
+      assert.equal(error.usageLimitRetry?.resetTimestamp, sooner);
+      assert.deepEqual(error.usageLimitRetry?.providers, ['claude', 'codex']);
+      return true;
+    });
+    assert.equal(large.analyzeCalls.length, 1);
+    assert.equal(small.analyzeCalls.length, 1);
+  });
+
+  test('returned cancellation, security, configuration and context failures still stop the actual task scheduler', async () => {
+    const terminalErrors = [
+      { result: { error: 'Execution aborted by user request' }, label: 'cancellation' },
+      { result: { error: 'Run refused', errorCode: 'SECURITY_POLICY_VIOLATION' }, label: 'security' },
+      { result: { error: 'Invalid configuration' }, label: 'configuration' },
+      { result: { error: 'Prompt is too long' }, label: 'context' },
+    ];
+    for (const { result: fields, label } of terminalErrors) {
+      const db = await database();
+      const large = direct('large', 'claude-opus-4-6');
+      const small = direct('small', 'gpt-5-mini');
+      const terminal: AgentExecutionResult = {
+        success: false, logs: 'Earlier attempt encountered a provider usage quota', modifiedFiles: [],
+        modelUsed: 'claude-opus-4-6', executionTimeMs: 1, ...fields,
+      };
+      large.taskResults.push(terminal);
+      const result = await service(db, config({ priorityB: 100 }), [large, small])
+        .begin({ requestedAgentAlias: 'pool' }).executeTask({
+          worktreePath: '/tmp/worktree', issueRef: { number: 1, repoOwner: 'fixture', repoName: 'repository' },
+          prompt: 'offline synthetic terminal fixture', githubToken: 'test-token', model: 'smart',
+        });
+      assert.equal(result, terminal, label);
+      assert.equal(large.taskCalls.length, 1, label);
+      assert.equal(small.taskCalls.length, 0, label);
+    }
   });
 
   test('implementation failover preserves virtual task identity and records each physical container', async () => {

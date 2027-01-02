@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { mock, test } from 'node:test';
+import { GitHubRateLimitError } from '../packages/core/src/auth/githubRateLimit.js';
 import * as pushSalvageExports from '../packages/core/src/git/pushSalvage.js';
 
 // Issue #3688: a run that committed work but opened no pull request was reported
@@ -11,7 +12,9 @@ const onBranchPushed = mock.fn(async () => undefined);
 const pushBranch = mock.fn(async () => undefined);
 const safeUpdateLabels = mock.fn(async () => ({ success: true, removed: ['AI-processing'], added: [], errors: [] }));
 const generateCompletionComment = mock.fn(async () => 'Generated report.');
-const createPullRequest = mock.fn(async (): Promise<unknown> => ({ success: true, pr: { number: 9, url: 'https://github.com/owner/repo/pull/9', title: 'PR' }, updatedLabels: [] }));
+const cleanupWorktree = mock.fn(async () => undefined);
+const prepareProviderReplacement = mock.fn(async () => 'fixture replacement');
+const createPullRequest = mock.fn(async (..._args: Parameters<typeof import('../src/jobs/issueJobHelpers.js').createPullRequest>): Promise<unknown> => ({ success: true, pr: { number: 9, url: 'https://github.com/owner/repo/pull/9', title: 'PR' }, updatedLabels: [] }));
 const handleNoCodeChanges = mock.fn(async () => ({ success: true, pr: null, updatedLabels: ['AI-done'] }));
 const validatePRCreation = mock.fn(async () => ({ isValid: false, pr: null }));
 const retryPRCreationViaAPI = mock.fn(async (): Promise<{ number: number } | null> => null);
@@ -21,7 +24,8 @@ await mock.module('timers/promises', { namedExports: { setTimeout: async () => u
 await mock.module('@propr/core', {
     namedExports: {
         ...pushSalvageExports,
-        cleanupWorktree: mock.fn(async () => undefined),
+        GitHubRateLimitError,
+        cleanupWorktree,
         cleanupPreparedVisualPreviewEvidence: mock.fn(async () => undefined),
         commitChanges,
         prepareVisualPreviewEvidence: mock.fn(async () => ({ evidence: { assets: [], toolSuggestions: [] } })),
@@ -53,8 +57,9 @@ await mock.module('../src/jobs/issueJobAutoAssignment.js', {
 });
 
 await mock.module('../src/jobs/issueJobPRRetry.js', { namedExports: { retryPRCreationViaAPI } });
+await mock.module('../src/jobs/providerReplacement.js', { namedExports: { prepareProviderReplacement } });
 
-const { performPostProcessing, handlePRValidation } = await import('../src/jobs/issueJobPostProcessing.js');
+const { performPostProcessing, handlePRValidation, performFinalValidation } = await import('../src/jobs/issueJobPostProcessing.js');
 
 const logger = { debug: mock.fn(), info: mock.fn(), warn: mock.fn(), error: mock.fn() } as never;
 const issueRef = { repoOwner: 'owner', repoName: 'repo', number: 3620 } as never;
@@ -69,7 +74,7 @@ function reset() {
     commitChanges.mock.mockImplementation(async () => COMMIT);
 }
 
-function run(request: ReturnType<typeof mock.fn>) {
+function run(request: ReturnType<typeof mock.fn>, extra: Partial<Parameters<typeof performPostProcessing>[0]> = {}) {
     return performPostProcessing({
         onBranchPushed,
         octokit: { request, auth: async () => ({ token: 'github-token' }) } as never,
@@ -87,8 +92,31 @@ function run(request: ReturnType<typeof mock.fn>) {
         jobId: 'job-3620',
         correlatedLogger: logger,
         visualPreviewSettings: { enabled: false, types: ['image'] } as never,
+        ...extra,
     });
 }
+
+test('a typed GitHub cooldown saves the exact publication request without failing the task or deleting the processing label', async () => {
+    reset();
+    const retryAt = Date.now() + 120_000;
+    const retainIssuePublication = mock.fn(async (_saved: unknown) => undefined);
+    const request = mock.fn(async () => ({ data: {} }));
+    createPullRequest.mock.mockImplementationOnce(async (_octokit, _issue, _worktree, options) => {
+        await options.preparePublication?.({ title: 'Prepared title', body: 'Prepared body', baseBranch: 'main' });
+        throw new GitHubRateLimitError(retryAt);
+    });
+    const result = await run(request, { taskId: 'original-task', retainIssuePublication });
+    assert.equal(result.postProcessingResult, null);
+    assert.equal(result.issuePublication?.retryAt, retryAt);
+    assert.equal(result.issuePublication?.taskId, 'original-task');
+    assert.equal(result.issuePublication?.commit.commitHash, COMMIT.commitHash);
+    assert.match(result.issuePublication?.request.body ?? '', /^Prepared body\s+<!-- propr-issue-publication:/);
+    assert.equal(retainIssuePublication.mock.callCount(), 1);
+    assert.equal(pushBranch.mock.callCount(), 1);
+    assert.equal(createPullRequest.mock.callCount(), 1);
+    assert.equal(safeUpdateLabels.mock.callCount(), 0);
+    assert.deepEqual(commentBodies(request), []);
+});
 
 function commentBodies(request: ReturnType<typeof mock.fn>): string[] {
     return request.mock.calls
@@ -220,4 +248,82 @@ test('final validation keeps the failure when the pull request cannot be recreat
     });
 
     assert.equal(result, failed);
+});
+
+
+test('a checkpointed create refusal cannot reach the unchecked final recovery route', async () => {
+    reset();
+    const request = mock.fn(async () => ({ data: {} }));
+    createPullRequest.mock.mockImplementationOnce(async (_octokit, _issue, _worktree, options) => {
+        await options.preparePublication?.({ title: 'Prepared title', body: 'Prepared body', baseBranch: 'main' });
+        throw new Error('Pending publication would duplicate an existing pull request');
+    });
+    const output = await run(request, { taskId: 'original-task', retainIssuePublication: async () => undefined });
+    assert.equal(output.postProcessingResult?.noUncheckedPrRecovery, true);
+    await performFinalValidation({
+        ...output, worktreeInfo, issueRef, localRepoPath: '/tmp/worktree', claudeResult: successfulAgentResult(),
+        octokit: { request } as never, repoValidation: { isValid: true } as never,
+        correlatedLogger: logger, AI_PROCESSING_TAG: 'AI-processing', AI_DONE_TAG: 'AI-done', jobId: 'original', correlationId: 'fixture',
+    });
+    assert.equal(validatePRCreation.mock.callCount(), 0, 'does not adopt the first same-head PR');
+    assert.equal(retryPRCreationViaAPI.mock.callCount(), 0, 'does not make a second unchecked POST');
+});
+
+
+test('a confirmed first PR whose exact handoff cannot persist remains a publication-only retry', async () => {
+    reset();
+    const { IssuePublicationRetryRequired } = await import('../src/jobs/issuePublicationCheckpoint.js');
+    const retainIssuePublication = mock.fn(async (_saved: unknown) => undefined);
+    const request = mock.fn(async () => ({ data: {} }));
+    createPullRequest.mock.mockImplementationOnce(async (_octokit, _issue, _worktree, options) => {
+        await options.preparePublication?.({ title: 'Prepared title', body: 'Prepared body', baseBranch: 'main' });
+        await options.confirmPublication?.(88);
+        return { success: true, pr: { number: 88 }, updatedLabels: [] };
+    });
+    const output = await run(request, {
+        taskId: 'original-task', retainIssuePublication,
+        finishIssueUpdates: async () => { throw new IssuePublicationRetryRequired('fixture Redis refusal'); },
+    });
+    assert.equal(output.issuePublication?.pullRequestNumber, 88);
+    assert.equal(output.postProcessingResult, null);
+    assert.equal(retainIssuePublication.mock.callCount(), 2);
+    assert.equal(safeUpdateLabels.mock.callCount(), 0);
+    assert.deepEqual(commentBodies(request), []);
+});
+
+
+test('staged final validation and publication deferral cannot call legacy worktree cleanup', async () => {
+    cleanupWorktree.mock.resetCalls();
+    const request = mock.fn(async () => ({ data: {} }));
+    const options = { worktreeInfo, issueRef, localRepoPath: '/tmp/worktree', claudeResult: undefined,
+        octokit: { request } as never, repoValidation: { isValid: true } as never, postProcessingResult: null, commitResult: null,
+        correlatedLogger: logger, AI_PROCESSING_TAG: 'AI-processing', AI_DONE_TAG: 'AI-done', jobId: 'original', correlationId: 'fixture' };
+    await performFinalValidation({ ...options, retainReservedWorktree: true });
+    await performFinalValidation({ ...options, worktreeInfo: undefined, retainReservedWorktree: true });
+    assert.equal(cleanupWorktree.mock.callCount(), 0);
+    await performFinalValidation(options);
+    assert.equal(cleanupWorktree.mock.callCount(), 1, 'legacy default retains existing cleanup');
+    cleanupWorktree.mock.resetCalls();
+    const defer = mock.module('../src/jobs/issuePublication.js', { namedExports: { deferIssuePublication: async () => { throw new Error('fixture deferred'); } } });
+    try {
+        const { finishPublicationDeferral } = await import('../src/jobs/issuePublicationTransition.js');
+        const publication = { job: {}, issuePublication: {}, worktreeInfo, localRepoPath: '/tmp/worktree', claudeResult: null,
+            context: { issueRef, jobId: 'original', correlatedLogger: logger, lifecycle: { worktreeAuthority: {} } } } as never;
+        await assert.rejects(finishPublicationDeferral(publication), /fixture deferred/);
+        assert.equal(cleanupWorktree.mock.callCount(), 0, 'staged deferral retains checkout even on error');
+        await assert.rejects(finishPublicationDeferral({ ...publication as object, context: { issueRef, jobId: 'original', correlatedLogger: logger } } as never), /fixture deferred/);
+        assert.equal(cleanupWorktree.mock.callCount(), 1, 'legacy deferral still cleans up');
+    } finally { defer.restore(); }
+});
+
+
+test('staged unpublishable outcome does not prepare a legacy provider replacement', async () => {
+    reset(); prepareProviderReplacement.mock.resetCalls();
+    const request = mock.fn(async () => ({ data: {} }));
+    const failed = { ...successfulAgentResult(), success: false, error: 'fixture provider failure' };
+    const staged = await run(request, { claudeResult: failed, taskId: 'original-task', retainReservedWorktree: true });
+    assert.equal(staged.postProcessingResult?.success, false);
+    assert.equal(prepareProviderReplacement.mock.callCount(), 0);
+    await run(request, { claudeResult: failed, taskId: 'ordinary-task' });
+    assert.equal(prepareProviderReplacement.mock.callCount(), 1);
 });

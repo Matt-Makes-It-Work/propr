@@ -11,7 +11,7 @@ import {
 import { getEventPublisher } from './eventPublisher.js';
 import {
     buildTaskStateTransition, buildTaskStateMutation, compareAndSetTaskStateData,
-    compareAndSetTaskState, publishTaskStateTransition, journalTaskStateCreation,
+    compareAndSetTaskState, publishTaskStateTransition, journalTaskStateCreation, buildTaskHistoryMetadataMutation, type TaskHistoryMetadataMarker,
 } from './workerStateTransition.js';
 import { scanNonTerminalTaskStates } from './workerStateScan.js';
 
@@ -346,27 +346,26 @@ export class WorkerStateManager {
      * @param taskId - Task identifier
      * @param historyState - State name to find in history
      * @param metadata - Metadata to merge
-     * @returns Updated state
+     * @param expectedLatestMarker - If set, update only while the matching entry remains current
+     * @returns Updated state, or the unchanged state if the marker no longer matches
      */
-    async updateHistoryMetadata(taskId: string, historyState: TaskState, metadata: Record<string, unknown> = {}): Promise<TaskStateData> {
+    async updateHistoryMetadata(
+        taskId: string, historyState: TaskState, metadata: Record<string, unknown> = {},
+        expectedLatestMarker?: TaskHistoryMetadataMarker,
+    ): Promise<TaskStateData> {
         const key = this.getTaskKey(taskId);
         for (let attempt = 0; attempt < MAX_ATOMIC_UPDATE_ATTEMPTS; attempt++) {
             const stateJson = await this.redis.get(key);
             if (!stateJson) throw new Error(`Task state not found for taskId: ${taskId}`);
 
             const current = JSON.parse(stateJson) as TaskStateData;
-            const historyIndex = current.history.findLastIndex(h => h.state === historyState);
-            if (historyIndex < 0) {
+            const state = buildTaskHistoryMetadataMutation(current, historyState, metadata, expectedLatestMarker);
+            if (state === 'missing_history') {
                 logger.warn({ taskId, historyState }, 'Could not find history entry to update metadata');
                 return current;
             }
+            if (!state) return current;
 
-            const state = buildTaskStateMutation(current, next => {
-                next.history[historyIndex].metadata = {
-                    ...next.history[historyIndex].metadata,
-                    ...metadata,
-                };
-            });
             const updated = await compareAndSetTaskStateData(this.redis, {
                 key,
                 stateExpiry: this.stateExpiry,
@@ -448,7 +447,8 @@ export class WorkerStateManager {
      */
     async markTaskCompleted(taskId: string, result: TaskResult = {}): Promise<TaskStateData> {
         const metadata: UpdateMetadata = {
-            prResult: result, reason: result.terminalReason === 'blocked' ? 'Agent stopped and reported a blocker; nothing was published' : 'Task completed successfully',
+            prResult: result, reason: typeof result.publicationHold === 'string' ? result.publicationHold
+                : result.terminalReason === 'blocked' ? 'Agent stopped and reported a blocker; nothing was published' : 'Task completed successfully',
             ...(result.terminalReason === 'timed_out' || result.terminalReason === 'cost_cap_exceeded' || result.terminalReason === 'stalled' || result.terminalReason === 'degenerate_output' || result.terminalReason === 'blocked' ? { terminalReason: result.terminalReason as TaskTerminalReason } : {}),
             historyMetadata: {
                 pr: (result.prUrl && result.prNumber) ? { number: result.prNumber, url: result.prUrl } : null,

@@ -893,6 +893,29 @@ test('updateTaskState stores prResult metadata', async () => {
     await stateManager.close();
 });
 
+test('a publication hold records the PR locally without signalling a remote status update', async t => {
+    const { setPullRequestStatusSyncRunner } = await import('../packages/core/src/services/pullRequestStatus/pullRequestStatusSignal.js');
+    const sync = mock.fn();
+    setPullRequestStatusSyncRunner(sync);
+    t.after(() => setPullRequestStatusSyncRunner(null));
+    const existingState: TaskStateData = {
+        taskId: 'published-hold', issueRef: { number: 90, repoOwner: 'owner', repoName: 'repo' },
+        correlationId: 'corr', state: TaskStates.POST_PROCESSING, createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(), attempts: 0, history: [],
+    };
+    mockRedisInstance.get.mock.mockImplementation(async () => JSON.stringify(existingState));
+    const stateManager = new WorkerStateManager({ keyPrefix: TEST_KEY_PREFIX, stateExpiry: TEST_STATE_EXPIRY });
+    t.after(() => stateManager.close());
+    const publicationHold = 'PR #456 was published. Check the PR and issue labels in GitHub.';
+    const result = await stateManager.markTaskCompleted(existingState.taskId, { prNumber: 456, publicationHold });
+    assert.equal(result.prResult?.prNumber, 456);
+    assert.equal(result.state, TaskStates.COMPLETED);
+    assert.equal(result.history.at(-1)?.reason, publicationHold);
+    assert.equal(sync.mock.callCount(), 0);
+    await stateManager.markTaskCompleted(existingState.taskId, { prNumber: 456 });
+    assert.deepEqual(sync.mock.calls[0].arguments, ['owner/repo', 456]);
+});
+
 test('updateTaskState persists to Redis with TTL renewal', async () => {
     const existingState: TaskStateData = {
         taskId: 'task-redis-persist',
@@ -3256,4 +3279,30 @@ test('a failed task records withdrawal only when its live queued retry was remov
         const withPR = await manager.markTaskCancelled(failed.taskId, 'system', { terminalReason: 'cancelled_issue_closed', withdrawnQueuedRetry: true });
         assert.equal(withPR.state, TaskStates.FAILED);
     } finally { await manager.close(); }
+});
+
+test('a fenced history patch rechecks the marker after CAS loss even to another terminal row of the same state and timestamp', async () => {
+    const time = '2026-12-17T12:00:00.000Z';
+    const old: TaskStateData = {
+        taskId: 'review-fence', issueRef: { type: 'review', number: 42, repoOwner: 'fixture', repoName: 'repo' },
+        state: TaskStates.FAILED, version: 4, correlationId: 'review', createdAt: time, updatedAt: time, attempts: 0,
+        history: [{ state: TaskStates.FAILED, timestamp: time, reason: 'Old review', metadata: { reviewSettlementId: 'old' } }],
+    };
+    const replacement: TaskStateData = { ...old, version: 5, history: [...old.history,
+        { state: TaskStates.FAILED, timestamp: time, reason: 'New review', metadata: { reviewSettlementId: 'new' } }] };
+    mockRedisInstance.get.mock.mockImplementation(async () => JSON.stringify(replacement));
+    mockRedisInstance.get.mock.mockImplementationOnce(async () => JSON.stringify(old));
+    mockRedisInstance.eval.mock.resetCalls();
+    mockRedisInstance.eval.mock.mockImplementationOnce(async () => 0);
+    mockPublishTaskUpdate.mock.resetCalls();
+    const manager = new WorkerStateManager({ keyPrefix: TEST_KEY_PREFIX, stateExpiry: TEST_STATE_EXPIRY });
+    try {
+        const latest = await manager.updateHistoryMetadata(old.taskId, TaskStates.FAILED, { ultrafixOutcome: 'failed' },
+            { key: 'reviewSettlementId', value: 'old' });
+        assert.deepEqual(latest, replacement);
+        assert.equal(mockRedisInstance.eval.mock.calls.length, 1, 'no second CAS against the later terminal row');
+        assert.equal(mockPublishTaskUpdate.mock.calls.length, 0);
+    } finally {
+        mockRedisInstance.get.mock.mockImplementation(async () => null);
+    }
 });

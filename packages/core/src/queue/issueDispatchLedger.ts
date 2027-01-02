@@ -1,4 +1,7 @@
 import { randomUUID } from 'node:crypto';
+import { finishDurableIssueWithLocalStopObservation } from '../git/worktreeAttemptAuthority.js';
+import type { StagedLocalWorktreeStop } from '../agents/runtime/stagedWorktreeLocalStop.js';
+import { enrollIssueWorktreeClaim } from './issueDispatchWorktreeAuthority.js';
 import type { Knex } from 'knex';
 import { readIssueDispatchMode } from './issueDispatchCutover.js';
 import type { DispatchProcessIdentity } from './issueDispatchProcessProof.js';
@@ -7,6 +10,14 @@ const SLOTS = 'issue_dispatch';
 const ATTEMPTS = 'issue_dispatch_attempts';
 const JOBS = 'issue_dispatch_jobs';
 const LABEL_RECEIPTS = 'issue_dispatch_label_receipts';
+export const CONNECT_ISSUE_LABEL_RECEIPTS = 'connect_issue_label_receipts';
+
+export interface ConnectIssueLabelReceiptRow {
+    installation_id: string;
+    delivery_id: string;
+    binding: string;
+    seat_consumed: boolean;
+}
 
 export interface DispatchIdentity { issue: string; generation: number; dispatch_id: string }
 interface Attempt { id: string; issue: string; generation: number; request_key: string; intent: string; started_at: number | null; settled_at: number | null }
@@ -32,6 +43,7 @@ interface Request {
     intent: unknown;
     parentPayload: unknown;
     requireDurable?: boolean;
+    connectLabelReceipt?: ConnectIssueLabelReceiptRow;
 }
 export interface DispatchOwnership { identity: DispatchIdentity; jobId: string; token: string }
 type Bind = (trx: Knex.Transaction, identity: DispatchIdentity) => Promise<void>;
@@ -55,7 +67,7 @@ export function issueDispatchLedger(database: Knex, now = Date.now) {
             await trx<DispatchIdentity>(SLOTS).insert({ issue: input.issue, generation: 0 }).onConflict('issue').ignore();
             // The durable/legacy switch uses SQLite too. Check beneath the
             // writer lock, not only in the producer's earlier preparation.
-            if (input.requireDurable && await readIssueDispatchMode(trx) !== 'durable') {
+            if ((input.requireDurable || input.connectLabelReceipt) && await readIssueDispatchMode(trx) !== 'durable') {
                 throw new Error('Issue dispatch is not in durable mode');
             }
             const prior = await trx<Attempt>(ATTEMPTS).where({ issue: input.issue, request_key: input.requestKey }).first()
@@ -78,6 +90,10 @@ export function issueDispatchLedger(database: Knex, now = Date.now) {
             await trx<Attempt>(ATTEMPTS).insert({ id, issue: input.issue, generation, request_key: input.requestKey, intent: encode(input.intent) });
             await trx<Job>(JOBS).insert({ id: jobId, dispatch_id: id, execution_key: 'parent', kind: 'parent', payload: encode(input.parentPayload), state: 'pending' });
             await bind?.(trx, identity);
+            if (input.connectLabelReceipt) {
+                // Commit the billable ACK with its parent outbox row, not with a later Redis publish.
+                await trx(CONNECT_ISSUE_LABEL_RECEIPTS).insert({ ...input.connectLabelReceipt, dispatch_id: id });
+            }
             const advanced = await trx<DispatchIdentity>(SLOTS)
                 .where({ issue: input.issue, generation: input.observedGeneration }).whereNull('dispatch_id').update(identity);
             if (advanced !== 1) throw new Error('Issue dispatch generation changed inside reservation');
@@ -92,6 +108,10 @@ export function issueDispatchLedger(database: Knex, now = Date.now) {
         .where(q => q.whereNull('hold_until').orWhere('hold_until', '<=', now()));
     const ownedJob = (db: Knex, owner: DispatchOwnership) => exactJob(db, owner.identity, owner.jobId)
         .where({ state: 'running', claim_token: owner.token }).whereNull('last_finished_claim');
+
+    /** Staged: register this exact child after effects admission, before host work. */
+    const enrollWorktreeOwner = (owner: DispatchOwnership, processIdentity: DispatchProcessIdentity | null) =>
+        enrollIssueWorktreeClaim(database, owner, processIdentity);
 
     /** Admission is a single fenced write, including before a publish ACK. A
      * second delivery, or an expired lease without proof of termination, cannot
@@ -381,5 +401,8 @@ export function issueDispatchLedger(database: Knex, now = Date.now) {
 
     const ownsJob = async (owner: DispatchOwnership) => Boolean(await ownedJob(database, owner).first('id'));
 
-    return { ownsJob, readGeneration, reserve, admit, claimDelivery, deferredUntil, beginEffects, runningClaims, markUnresolved, revokeBeforeEffects, recordProjectedLabel, registerChildren, completeParent, saveRuntimePayload, bindTask, recordExecutionStart, recordExecutionStop, finish, recordProviderRetry, pendingProviderRetries, handoffExecution, allowRetry, settle, unsettled, readyForSettlement, publishPending };
+    const finishWithLocalStopObservation = (owner: DispatchOwnership, stop: StagedLocalWorktreeStop, detail: string) =>
+        finishDurableIssueWithLocalStopObservation(database, owner, stop, { detail, now: now() });
+
+    return { ownsJob, finishWithLocalStopObservation, readGeneration, reserve, admit, claimDelivery, enrollWorktreeOwner, deferredUntil, beginEffects, runningClaims, markUnresolved, revokeBeforeEffects, recordProjectedLabel, registerChildren, completeParent, saveRuntimePayload, bindTask, recordExecutionStart, recordExecutionStop, finish, recordProviderRetry, pendingProviderRetries, handoffExecution, allowRetry, settle, unsettled, readyForSettlement, publishPending };
 }

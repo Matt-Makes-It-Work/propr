@@ -1,6 +1,25 @@
 import { test, mock, describe, beforeEach } from 'node:test';
 import assert from 'node:assert';
 import type { PullRequestEvent, PushEvent } from '@octokit/webhooks-types';
+import { ALL_MODELS, DOT_MODEL_ID } from '@propr/shared';
+
+const dotConfig = { id: 'fixture-dot-id', alias: 'external-dot', type: 'dot', enabled: true, supportedModels: [DOT_MODEL_ID] };
+const localConfig = { id: 'fixture-local-id', alias: 'local', type: 'codex', enabled: true, supportedModels: ['gpt-6.3-astra'] };
+let dotConfigured = true;
+let storedDotId = dotConfig.id;
+let otherDotConfigured = false;
+const otherDotConfig = { ...dotConfig, id: 'other-dot-id', alias: 'other-dot' };
+let liveDotConfigured = true;
+await mock.module('../packages/core/src/agents/AgentRegistry.js', {
+    namedExports: {
+        AgentRegistry: { getInstance: () => ({
+            ensureInitialized: async () => {},
+            getAllAgents: () => [localConfig, ...(liveDotConfigured ? [dotConfig] : []), ...(otherDotConfigured ? [otherDotConfig] : [])].map(config => ({ config })),
+            getAllConfigs: async () => [localConfig, dotConfig],
+            getAgentByAlias: (alias: string) => liveDotConfigured && alias === dotConfig.alias ? { config: dotConfig } : undefined,
+        }) },
+    },
+});
 
 // Mock Octokit used by all helper functions
 const mockOctokit = {
@@ -86,7 +105,14 @@ const storedConfig = new Map<string, unknown>();
 const failingConfigReads = new Set<string>();
 await mock.module('../packages/core/src/config/configStore.js', {
     namedExports: {
-        getConfig: mock.fn(async (key: string, fallback: unknown) => (!failingConfigReads.has(key) && storedConfig.has(key) ? storedConfig.get(key) : fallback)),
+        getConfig: mock.fn(async (key: string, fallback: unknown, options?: { fresh?: boolean }) => {
+            if (key === 'agents') {
+                if (!options?.fresh) return [localConfig, dotConfig]; // Simulate the worker's stale config cache.
+                if (failingConfigReads.has(key)) throw new Error('agents read failed');
+                return [localConfig, { ...dotConfig, id: storedDotId, enabled: dotConfigured }, ...(otherDotConfigured ? [otherDotConfig] : [])];
+            }
+            return !failingConfigReads.has(key) && storedConfig.has(key) ? storedConfig.get(key) : fallback;
+        }),
         getConfigStrict: mock.fn(async (key: string, fallback: unknown) => {
             if (failingConfigReads.has(key)) throw new Error(`read failed: ${key}`);
             return storedConfig.has(key) ? storedConfig.get(key) : fallback;
@@ -96,10 +122,23 @@ await mock.module('../packages/core/src/config/configStore.js', {
     }
 });
 
+// Preserve the real loadAgents reader while isolating unrelated image/OAuth services.
+await mock.module('../packages/core/src/agents/version/versionService.js', {
+    namedExports: {
+        computeContentHash: mock.fn(),
+        generateAgentBundleImageTag: mock.fn(),
+        getAgentCliVersionMatrix: mock.fn(),
+    },
+});
+await mock.module('../packages/core/src/agents/dot/dotOAuthRegistration.js', {
+    namedExports: { hasActiveDotOAuthRegistration: async () => false },
+});
+
 // Trigger labels: processing label `AI`, PR label `propr`.
 await mock.module('../packages/core/src/config/configManager.js', {
     namedExports: {
         loadValidTriggerLabels: mock.fn(async () => ['AI', 'propr']),
+        hasValidTriggerLabel: async (labels: string[]) => labels.includes('AI') || labels.includes('propr'),
     }
 });
 
@@ -128,6 +167,7 @@ await mock.module('../packages/core/src/queue/taskQueue.js', {
 });
 
 // Import the module under test
+const { revalidateManualDotMergeRoute } = await import('../packages/core/src/config/manualDotMergeRoute.js');
 const { handlePullRequestConflictDetection, handlePushConflictDetection, handleMergeCommand } = await import('../packages/core/src/webhook/mergeConflictDetector.js');
 const { sweepConflictedPullRequests, getMergeConflictSweepIntervalMs, classifyMergeability, CONFLICT_PUSH_DEBOUNCE_MS, RESERVE_CONFLICT_ATTEMPT_SCRIPT, RELEASE_CONFLICT_ATTEMPT_SCRIPT } = await import('../packages/core/src/webhook/mergeConflictAutoResolve.js');
 
@@ -204,6 +244,7 @@ interface PullRequestState {
     baseSha?: string;
     labels?: Array<{ name: string }>;
     headRepo?: { full_name: string } | null;
+    baseRepo?: { id: number; html_url: string };
 }
 
 function pullRequest(options: PullRequestState = {}) {
@@ -214,13 +255,16 @@ function pullRequest(options: PullRequestState = {}) {
         mergeable_state: options.mergeableState ?? (options.mergeable === null ? 'unknown' : 'dirty'),
         draft: options.draft ?? false,
         head: { ref: 'feature-branch', sha: options.headSha ?? 'head-sha-123', repo: options.headRepo === undefined ? { full_name: 'test-owner/test-repo' } : options.headRepo },
-        base: { ref: 'main', sha: options.baseSha ?? 'base-sha-456' },
+        base: { ref: 'main', sha: options.baseSha ?? 'base-sha-456', repo: options.baseRepo },
         labels: options.labels ?? [{ name: 'AI' }],
     };
 }
 
 /** Mock a GraphQL page or successive per-PR REST reads. */
-function routeGitHub(reads: Record<number, PullRequestState[]>, list: number[] = Object.keys(reads).map(Number)) {
+function routeGitHub(
+    reads: Record<number, PullRequestState[]>, list: number[] = Object.keys(reads).map(Number),
+    graphRepo?: { fullDatabaseId: string; url: string },
+) {
     const counters = new Map<number, number>();
     mockOctokit.graphql.mock.mockImplementation(async (_query: string, params: { after: string | null; first: number }) => {
         const start = Number(params.after ?? 0);
@@ -233,7 +277,7 @@ function routeGitHub(reads: Record<number, PullRequestState[]>, list: number[] =
                 headRepository: pr.head.repo, baseRefName: pr.base.ref, baseRefOid: pr.base.sha,
             };
         });
-        return { repository: { pullRequests: { nodes, pageInfo: { hasNextPage: end < list.length, endCursor: String(end) } } } };
+        return { repository: { ...graphRepo, pullRequests: { nodes, pageInfo: { hasNextPage: end < list.length, endCursor: String(end) } } } };
     });
     mockOctokit.request.mock.mockImplementation(async (route: string, params: { pull_number?: number }) => {
         if (route === 'GET /repos/{owner}/{repo}/pulls/{pull_number}') {
@@ -265,6 +309,10 @@ function resetMocks() {
     mockQueueAdd.mock.resetCalls();
     mockQueueAdd.mock.mockImplementation(async () => {});
     for (const fn of Object.values(mockLoggerInstance)) fn.mock.resetCalls();
+    dotConfigured = true;
+    storedDotId = dotConfig.id;
+    otherDotConfigured = false;
+    liveDotConfigured = true;
     storedConfig.clear();
     failingConfigReads.clear();
     taskRows.length = 0;
@@ -290,6 +338,28 @@ describe('mergeConflictDetector - pull_request events', () => {
         assert.deepEqual({ outcome: result?.outcome, reason: result?.reason }, { outcome: 'skipped', reason: 'auto_resolve_disabled' });
         assert.equal(mockOctokit.request.mock.callCount(), 0);
         assert.deepEqual(skipReasons(), ['auto_resolve_disabled']);
+    });
+
+    test('only proven foreign ownership suppresses the conflict reservation and queue', async () => {
+        const baseRepo = { id: 713, html_url: 'https://github.com/current/repo-name' };
+        const policy = mock.fn(async () => (repository: unknown, number: unknown) => {
+            assert.deepEqual(repository, baseRepo);
+            return number === 42 ? 'foreign' as const : number === 43 ? 'self' as const : 'unknown' as const;
+        });
+        routeGitHub({ 42: [{ mergeable: null }, { baseRepo }], 43: [{ baseRepo }], 44: [{ baseRepo }] });
+        const redis = createMockRedis();
+        const event = (prNumber: number) => handlePullRequestConflictDetection(createMockPREvent({ prNumber }), redis, 'cid',
+            { ...deps, readPrOrigins: policy });
+        assert.equal((await event(42))?.reason, 'foreign_pr_origin');
+        assert.equal(redis.eval.mock.callCount(), 0, 'foreign PR consumes no attempt');
+        assert.equal(mockQueueAdd.mock.callCount(), 0);
+        const quiet = mockLoggerInstance.debug.mock.calls.find(call =>
+            (call.arguments[0] as { reason?: string }).reason === 'foreign_pr_origin');
+        assert.ok(quiet, 'the skip is still explainable at debug level');
+        assert.equal((await event(43))?.outcome, 'queued');
+        assert.equal((await event(44))?.outcome, 'queued');
+        assert.equal(redis.eval.mock.callCount(), 2);
+        assert.equal(mockQueueAdd.mock.callCount(), 2);
     });
 
     test('a repository override enables the feature when the instance default is off', async () => {
@@ -513,9 +583,30 @@ describe('mergeConflictDetector - push events', () => {
         const [, data] = mockQueueAdd.mock.calls[0].arguments as [string, Record<string, unknown>];
         assert.equal(data.triggerSource, 'push');
         assert.equal(mockOctokit.graphql.mock.callCount(), 1);
+        assert.doesNotMatch(String(mockOctokit.graphql.mock.calls[0].arguments[0]), /\bfullDatabaseId\b/);
         assert.deepEqual(mockOctokit.graphql.mock.calls[0].arguments[1], {
             owner: 'test-owner', repo: 'test-repo', base: 'main', first: 30, after: null,
         });
+        assert.equal(mockOctokit.request.mock.callCount(), 0);
+    });
+
+    test('push fan-out uses the authenticated base repository once per page and never adds REST reads', async () => {
+        const url = 'https://github.com/current/repo-name';
+        routeGitHub({ 42: [{}], 43: [{}] }, [42, 43], { fullDatabaseId: '4294967297', url });
+        const readPrOrigins = mock.fn(async () => (repository: unknown, number: unknown) => {
+            assert.deepEqual(repository, { id: 4_294_967_297, html_url: url });
+            return number === 42 ? 'foreign' as const : 'self' as const;
+        });
+        const redis = createMockRedis();
+        const results = await handlePushConflictDetection(createMockPushEvent(), redis, 'cid', { ...deps, readPrOrigins });
+        assert.deepEqual(results.map(result => [result.prNumber, result.outcome, result.reason]), [
+            [42, 'skipped', 'foreign_pr_origin'], [43, 'queued', undefined],
+        ]);
+        assert.equal(readPrOrigins.mock.callCount(), 1);
+        assert.equal(redis.eval.mock.callCount(), 1);
+        assert.equal(mockQueueAdd.mock.callCount(), 1);
+        assert.match(String(mockOctokit.graphql.mock.calls[0].arguments[0]), /\bfullDatabaseId url\b/);
+        assert.equal(mockOctokit.graphql.mock.callCount(), 1);
         assert.equal(mockOctokit.request.mock.callCount(), 0);
     });
 
@@ -588,6 +679,21 @@ describe('mergeConflictDetector - sweep', () => {
         assert.deepEqual(cursors(), [null, '30', null]);
     });
 
+    test('a sweep does not round an imprecise repository ID into another origin', async () => {
+        routeGitHub({ 42: [{}] }, [42], { fullDatabaseId: '9007199254740993', url: 'https://github.com/current/repo-name' });
+        const readPrOrigins = mock.fn(async () => (repository: unknown) => {
+            assert.equal(repository, undefined);
+            return 'unknown' as const;
+        });
+        const redis = createMockRedis();
+        const results = await sweepConflictedPullRequests({ repositories: ['test-owner/test-repo'], redisClient: redis,
+            deps: { ...deps, readPrOrigins } });
+        assert.equal(results[0]?.outcome, 'queued');
+        assert.equal(redis.eval.mock.callCount(), 1);
+        assert.equal(mockQueueAdd.mock.callCount(), 1);
+        assert.equal(mockOctokit.request.mock.callCount(), 0);
+    });
+
     test('a cursor past the end wraps on the next sweep without a second request', async () => {
         storedConfig.set('repos_to_monitor', [{ id: '1', name: 'test-owner/test-repo', enabled: true }]);
         routeGitHub({ 42: [{}] });
@@ -645,6 +751,79 @@ describe('mergeConflictDetector - handleMergeCommand', () => {
         const second = await handleMergeCommand({ ...command, correlationId: 'other-transport' });
         assert.ok(first?.jobId);
         assert.equal(second?.jobId, first.jobId);
+    });
+
+    test('a manual Dot-labeled PR pins the exact Dot account rather than the instance default', async () => {
+        const label = `llm-external-dot~${DOT_MODEL_ID}`;
+        routeGitHub({ 42: [{ labels: [{ name: 'AI' }, { name: label }] }] });
+        const result = await handleMergeCommand({ owner: 'test-owner', repoName: 'test-repo', prNumber: 42, redisClient: createMockRedis(), correlationId: 'cid' });
+        assert.equal(result?.outcome, 'queued');
+        assert.deepEqual((mockQueueAdd.mock.calls[0].arguments[1] as { manualDotRoute: unknown }).manualDotRoute, {
+            label, agentAlias: 'external-dot', agentId: 'fixture-dot-id', model: DOT_MODEL_ID,
+        });
+    });
+
+    for (const unavailable of [false, true]) {
+        test(`a manual Dot route ${unavailable ? 'disabled' : 'competing with another model'} does not enqueue a default merge`, async () => {
+            dotConfigured = !unavailable; // The live registry may still have the now-disabled account cached.
+            const labels = [{ name: 'AI' }, { name: `llm-external-dot~${DOT_MODEL_ID}` }];
+            if (!unavailable) labels.push({ name: 'llm-codex-astra' });
+            routeGitHub({ 42: [{ labels }] });
+            const result = await handleMergeCommand({ owner: 'test-owner', repoName: 'test-repo', prNumber: 42, redisClient: createMockRedis(), correlationId: 'cid' });
+            assert.equal(result?.reason, 'dot_merge_route_unavailable');
+            assert.equal(mockQueueAdd.mock.callCount(), 0);
+        });
+    }
+
+    test('manual Dot rejects replaced persisted identity and failed strict reads despite a live cached account', async () => {
+        const label = `llm-external-dot~${DOT_MODEL_ID}`;
+        const route = { label, agentAlias: dotConfig.alias, agentId: dotConfig.id, model: DOT_MODEL_ID };
+        const command = { owner: 'test-owner', repoName: 'test-repo', prNumber: 42, redisClient: createMockRedis(), correlationId: 'cid' };
+        routeGitHub({ 42: [{ labels: [{ name: 'AI' }, { name: label }] }] });
+        storedDotId = 'replacement-dot-id';
+        assert.equal((await handleMergeCommand(command))?.reason, 'dot_merge_route_unavailable');
+        await assert.rejects(revalidateManualDotMergeRoute(['AI', label], route), /one available Dot model/);
+        storedDotId = dotConfig.id;
+        failingConfigReads.add('agents');
+        assert.equal((await handleMergeCommand(command))?.reason, 'dot_merge_route_unavailable');
+        await assert.rejects(revalidateManualDotMergeRoute(['AI', label], route), /one available Dot model/);
+        assert.equal(mockQueueAdd.mock.callCount(), 0);
+
+        const local = ALL_MODELS.find(model => model.id !== DOT_MODEL_ID && model.githubLabel.startsWith('llm-'));
+        assert.ok(local);
+        routeGitHub({ 42: [{ labels: [{ name: 'AI' }, { name: local.githubLabel }] }] });
+        assert.equal((await handleMergeCommand(command))?.outcome, 'queued');
+        assert.equal((mockQueueAdd.mock.calls[0].arguments[1] as { manualDotRoute?: unknown }).manualDotRoute, undefined);
+    });
+
+    test('a generic Dot label is ambiguous with multiple custom accounts, but an explicit account label is valid', async () => {
+        otherDotConfigured = true;
+        const command = { owner: 'test-owner', repoName: 'test-repo', prNumber: 42, redisClient: createMockRedis(), correlationId: 'cid' };
+        routeGitHub({ 42: [{ labels: [{ name: 'AI' }, { name: 'llm-dot-astra' }] }] });
+        assert.equal((await handleMergeCommand(command))?.reason, 'dot_merge_route_unavailable');
+        assert.equal(mockQueueAdd.mock.callCount(), 0);
+        routeGitHub({ 42: [{ labels: [{ name: 'AI' }, { name: `llm-external-dot~${DOT_MODEL_ID}` }] }] });
+        assert.equal((await handleMergeCommand(command))?.outcome, 'queued');
+        assert.equal(mockQueueAdd.mock.callCount(), 1);
+    });
+
+    test('a manual Dot route requires the processing label both at admission and when revalidated', async () => {
+        const label = 'llm-dot-astra';
+        routeGitHub({ 42: [{ labels: [{ name: label }] }] });
+        const result = await handleMergeCommand({ owner: 'test-owner', repoName: 'test-repo', prNumber: 42, redisClient: createMockRedis(), correlationId: 'cid' });
+        assert.equal(result?.reason, 'not_propr_pull_request');
+        assert.equal(mockQueueAdd.mock.callCount(), 0);
+        const route = { label, agentAlias: dotConfig.alias, agentId: dotConfig.id, model: DOT_MODEL_ID };
+        assert.deepEqual((await revalidateManualDotMergeRoute(['AI', label], route)).route, route);
+        await assert.rejects(revalidateManualDotMergeRoute([label], route), /one available Dot model/);
+        await assert.rejects(revalidateManualDotMergeRoute(['AI', label], { ...route, agentId: 'removed' }), /one available Dot model/);
+    });
+
+    test('automatic detection keeps its existing default policy even on a Dot-labeled PR', async () => {
+        routeGitHub({ 42: [{ labels: [{ name: 'AI' }, { name: 'llm-dot-astra' }] }] });
+        const result = await handlePullRequestConflictDetection(createMockPREvent(), createMockRedis(), 'cid', deps);
+        assert.equal(result?.outcome, 'queued');
+        assert.equal((mockQueueAdd.mock.calls[0].arguments[1] as { manualDotRoute?: unknown }).manualDotRoute, undefined);
     });
 
     test('a human PR is refused with not_propr_pull_request', async () => {

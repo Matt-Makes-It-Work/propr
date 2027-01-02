@@ -10,8 +10,8 @@ import {
   DEFAULT_GOAL_CHECKPOINT_INTERVAL_MINUTES, GOAL_BASE_BRANCH_MAX_LENGTH, GOAL_LAUNCH_STRATEGIES, MAX_GOAL_CHECKPOINT_INTERVAL_MINUTES,
   MAX_GOAL_PARALLEL_TASKS, MIN_GOAL_CHECKPOINT_INTERVAL_MINUTES, MIN_GOAL_PARALLEL_TASKS, validateGoalCheckpointInterval,
 } from '@propr/shared';
-import type { AgentRunAdmissionSnapshot, AgentRuntimeCapabilityReport, FileChangesData } from '@propr/core';
-import { readGitHubTokenScopes, type EpicExternalBlocker, type EpicExecutionQueue, readIssueDispatchMode, loadAgents, loadSyntheticAgents, loadMonitoredReposRaw, readBackPlanDependencyLinks, createEpicExecutionQueue, getEpicExecutionQueue, summarizeEpicQueue, readyEpicExecutionQueue, cancelEpicExecutionQueue, cancelUnstartedEpicExecutionQueue, withdrawUnstartedEpicExecutionQueue, gateWaitingPlanStart } from '@propr/core';
+import type { AgentRunAdmissionSnapshot, AgentRuntimeCapabilityReport, FileChangesData, RunnerStatusService } from '@propr/core';
+import { readGitHubTokenScopes, type EpicExternalBlocker, type EpicExecutionQueue, readIssueDispatchMode, loadAgents, loadRoutableAgents, loadMonitoredReposRaw, readBackPlanDependencyLinks, createEpicExecutionQueue, getEpicExecutionQueue, summarizeEpicQueue, readyEpicExecutionQueue, cancelEpicExecutionQueue, cancelUnstartedEpicExecutionQueue, withdrawUnstartedEpicExecutionQueue, gateWaitingPlanStart } from '@propr/core';
 import { createPlannerRoutes } from '../routes/plannerRoutes.js';
 import { parseExistingExecutionConfig, persistDraftExecutionSettings } from '../routes/plannerExecutionSettings.js';
 import { establishPlanEpic } from '../routes/planIssueEpicQueue.js';
@@ -54,6 +54,7 @@ import { addManagementTools } from './toolsManagement.js';
 import { addNotificationTools } from './toolsNotifications.js';
 import { addActivityTools } from './toolsActivity.js';
 import { addAdmissionTools } from './toolsAdmission.js';
+import { addRunnerTools } from './toolsRunners.js';
 import { addWorkOverviewTools } from './toolsWorkOverview.js';
 import { addStatsTools } from './toolsStats.js';
 import { addDocsTools } from './toolsDocs.js';
@@ -123,7 +124,7 @@ export interface McpTool {
   authorize?: (context: Pick<ToolContext, 'principal' | 'args'>) => Promise<void>;
   run:  (context: ToolContext) => Promise<OperationResult>;
 }
-export interface ToolDeps { db: Knex; taskQueue: Queue; redisClient: RedisClientType; runtimeBuildQueue: Queue; policy: McpPolicy; scopedTokenPreflight?: typeof checkScopedAgentToken; /** Follow-up handoff recovery entry points; the real worker module unless a test injects stubs. */ followupHandoffs?: FollowupHandoffRouteDeps; taskSubmissionServices?: Parameters<typeof createTaskSubmissionRoutes>[0]['services']; goalServices?: Omit<Parameters<typeof createGoalRoutes>[0], 'db' | 'taskQueue' | 'redisClient'>; visualPreviews?: VisualPreviewToolServices; repoImprovements?: RepoImprovementsToolServices; automationRuns?: AutomationRunToolServices; /** @deprecated Use automationRuns. */ agentRuns?: AutomationRunToolServices; /** Readiness evaluator; core's evaluatePullRequestReadiness unless a test injects one. */ pullRequestReadiness?: ReadinessEvaluator ; /** Test hook for get_agent_run_admission; the core snapshot otherwise. */ agentRunAdmissionSnapshot?: () => Promise<AgentRunAdmissionSnapshot>; /** Test hook for the admission report's runtime section; the core capability report otherwise. */ agentRuntimeCapabilityReport?: () => Promise<AgentRuntimeCapabilityReport> }
+export interface ToolDeps { db: Knex; taskQueue: Queue; redisClient: RedisClientType; runtimeBuildQueue: Queue; policy: McpPolicy; scopedTokenPreflight?: typeof checkScopedAgentToken; /** Follow-up handoff recovery entry points; the real worker module unless a test injects stubs. */ followupHandoffs?: FollowupHandoffRouteDeps; taskSubmissionServices?: Parameters<typeof createTaskSubmissionRoutes>[0]['services']; goalServices?: Omit<Parameters<typeof createGoalRoutes>[0], 'db' | 'taskQueue' | 'redisClient'>; visualPreviews?: VisualPreviewToolServices; repoImprovements?: RepoImprovementsToolServices; automationRuns?: AutomationRunToolServices; /** @deprecated Use automationRuns. */ agentRuns?: AutomationRunToolServices; /** Readiness evaluator; core's evaluatePullRequestReadiness unless a test injects one. */ pullRequestReadiness?: ReadinessEvaluator ; /** Test hook for get_agent_run_admission; the core snapshot otherwise. */ agentRunAdmissionSnapshot?: () => Promise<AgentRunAdmissionSnapshot>; /** Test hook for the admission report's runtime section; the core capability report otherwise. */ agentRuntimeCapabilityReport?: () => Promise<AgentRuntimeCapabilityReport>; /** Test hook for the runner tools and the admission report's runner rows; this process's shared runner read model otherwise. */ runnerOperations?: RunnerStatusService }
 export const ok = (data: unknown): OperationResult => ({ status: 200, data });
 
 export { markMergedPullRequests, markMergedListPullRequests };
@@ -198,7 +199,7 @@ export function createToolCatalog(deps: ToolDeps): McpTool[] {
     return ok({ repositories: accessible.slice(args.offset, args.offset + args.limit), nextOffset: args.offset + args.limit < accessible.length ? args.offset + args.limit : null });
   } });
   tools.push({ name: 'list_models', description: 'List enabled agents and their actual supported models.', scope: 'read', readOnly: true, schema: z.object({}).strict(), run: async () => {
-    const [agents, synthetic] = await Promise.all([loadAgents(), loadSyntheticAgents()]);
+    const [agents, synthetic] = await Promise.all([loadAgents(), loadRoutableAgents()]);
     return ok({ agents: [...agents.filter(agent => agent.enabled).map(agent => ({ id: agent.id, alias: agent.alias, models: agent.supportedModels, defaultModel: agent.defaultModel })),
       ...synthetic.filter(agent => agent.enabled).map(agent => ({ id: agent.id, alias: agent.alias, models: agent.models.filter(model => model.enabled).map(model => model.id), defaultModel: agent.defaultModel }))] });
   } });
@@ -216,6 +217,7 @@ export function createToolCatalog(deps: ToolDeps): McpTool[] {
   addNotificationTools(tools, deps, notifications);
   addActivityTools(tools, deps);
   addAdmissionTools(tools, deps);
+  addRunnerTools(tools, deps);
   addScopedTokenPreflightTool(tools, deps);
   addWorkOverviewTools(tools, deps, listScope);
   addStatsTools(tools, deps, listScope);
@@ -656,7 +658,7 @@ async function validatePlanImplementation(principal: McpPrincipal, args: Args,
   // Reject comparisons before any claims or GitHub calls.
   planEpicDispatch({ issues: args.issues, planOrder: args.issues, useEpic: args.useEpic,
     epicExecution: args.epicExecution, epicAdvanceOn: args.epicAdvanceOn, modelCount: args.models.length, maxParallel: args.maxParallel });
-  const [agents, synthetic] = await Promise.all([loadAgents(), loadSyntheticAgents()]);
+  const [agents, synthetic] = await Promise.all([loadAgents(), loadRoutableAgents()]);
   for (const model of args.models) {
     const supported = agents.some(agent => agent.enabled && agent.alias === model.agent_alias && agentSupportsSavedModel(agent, model.model_name))
       || synthetic.some(agent => agent.enabled && agent.alias === model.agent_alias && agent.models.some(choice => choice.enabled && choice.id === model.model_name));

@@ -1,3 +1,6 @@
+import { createRepositoryImageControllerHandler } from './routes/repositoryImageControllerRoutes.js';
+import { registerFlyOriginProof } from './flyConnectOrigin.js';
+import { checkApiQueueLayouts } from '@propr/core';
 import { once } from 'node:events';
 import { createScopedTokenPreflightRoute } from './routes/scopedTokenPreflightRoutes.js';
 import { checkScopedAgentToken } from './services/scopedTokenPreflight.js';
@@ -32,6 +35,7 @@ import { installPlanStartRunner } from './services/planStartRunner.js';
 import { getMcpOriginSync, isMcpEnabledSync, invalidateMcpConfigCache, resolveMcpConfig } from './mcp/configResolver.js';
 import { startConnectMcpRegistration, type ConnectRegistrationManager } from './mcp/connectRegistration.js';
 import { getConnectMcpState } from './mcp/tunnelMode.js';
+import { startDotWakeDispatcher } from '@propr/core';
 import { createServer, Server as HttpServer } from 'http';
 import cors from 'cors';
 import { apiSecurityHeaders, bodyParserErrorHandler, installApiFinalHandler } from './apiErrorBoundary.js';
@@ -162,8 +166,13 @@ import { readUpdateRunningWork } from './services/proprUpdate/runningWork.js';
 import { createFlySelfUpdate, notifyFlyUpdateOutcome, reconcileFlyUpdateAtBoot } from './services/proprUpdate/flySelfUpdate.js';
 import { notifyAdministratorsOfFlyUpdate } from './services/proprUpdate/flyUpdateNotice.js';
 import { createInstanceSpritesRouteEntries } from './instanceSpritesRouteRegistry.js';
+import { readTrackedSprites } from './services/spritePoolStatus.js';
 import { createInstanceSpritesRoutes } from './routes/instanceSpritesRoutes.js';
+import { createRunnerRouteEntries } from './runnerRouteRegistry.js';
+import { createRunnerRoutes } from './routes/runnerRoutes.js';
+import { CONFIG_EVENT_CHANNEL as RUNNER_CONFIG_EVENT_CHANNEL, createRunnerOperations, setSharedRunnerOperations, sharedRunnerOperations } from './services/runnerOperations.js';
 import { createIdleActivityMiddleware, createWakeHandler, startApiIdleShutdown } from './idleShutdownIntegration.js';
+import { startRunnerSessions } from './runnerSessionSetup.js';
 import { registerDesktopApiBoundary } from './desktopApiBoundary.js';
 import {
   startVisualPreviewOAuthRefreshScheduler,
@@ -248,6 +257,7 @@ app.disable('x-powered-by');
 installApiFinalHandler(app);
 app.use(apiSecurityHeaders);
 app.use(refusePublicFleetData);
+registerFlyOriginProof(app);
 // Opt-in idle shutdown: in-flight requests keep the instance awake, and the
 // Connect wake ping (or any first request) names what woke it.
 app.use(createIdleActivityMiddleware(() => ioRedisClient));
@@ -362,6 +372,9 @@ app.use(bodyParserErrorHandler);
 // including auth-adjacent endpoints, cannot bypass it by ordering.
 app.use('/api', demoModeReadOnlyMiddleware);
 
+// Narrow pre-member route: independent controller body signature is mandatory.
+app.post('/api/agent-runtime/repository-image-controller', createOperatorRequestRateLimiter(), createRepositoryImageControllerHandler({ demo: () => demoMode }));
+
 const socketAuthMiddleware = setupAuth(app, demoMode);
 
 let redisClient: RedisClientType;
@@ -378,6 +391,7 @@ let desktopPairingCleanupTimer: NodeJS.Timeout | undefined;
 let visualPreviewOAuthRefreshScheduler: VisualPreviewOAuthRefreshScheduler | undefined;
 let connectMcpRegistration: ConnectRegistrationManager | undefined;
 let stopApiIdleShutdown: (() => Promise<void>) | undefined;
+let runnerSessions: ReturnType<typeof startRunnerSessions> | undefined;
 
 function createDemoTaskQueue(): Queue {
   return {
@@ -408,12 +422,13 @@ export async function initRedis(): Promise<void> {
   redisClient.on('error', (err) => console.error('Redis Client Error', err));
   await redisClient.connect();
   
+  await checkApiQueueLayouts(getIoRedisClient());
   const queueName = process.env.GITHUB_ISSUE_QUEUE_NAME || 'github-issue-processor';
   taskQueue = protectStorageQueue(new Queue(queueName, {
-    connection: { ...redisRuntimeConfig.options }
+    connection: getIoRedisClient()
   }));
   runtimeBuildQueue = new Queue(AGENT_RUNTIME_BUILD_QUEUE_NAME, {
-    connection: { ...redisRuntimeConfig.options }
+    connection: getIoRedisClient()
   });
   await runtimeBuildQueue.setGlobalConcurrency(1);
   
@@ -425,6 +440,7 @@ let readSystemStatus: (() => Promise<Record<string, unknown>>) | undefined;
 export function setupRoutes(): void {
   const statusRoutes = createStatusRoutes({
     redisClient,
+    ...(demoMode ? {} : { readRunners: () => sharedRunnerOperations(db).list() }),
     readAgentIntakeWarning: demoMode ? undefined : async () => {
       const blocker = await readIntakeBlocker();
       return blocker ? agentIntakePausedMessage(blocker) : undefined;
@@ -471,6 +487,20 @@ export function setupRoutes(): void {
   app.get('/api/instance/extensions/v1/oauth/client-metadata.json', extensionRoutes.clientMetadata);
   // MCP authenticates its own bearer tokens before the shared API guard.
   mountMcp(app, { db, taskQueue, redisClient, runtimeBuildQueue, scopedTokenPreflight: checkScopedAgentToken });
+  // INTENTIONALLY UNAUTHENTICATED: a runner's enrolment exchange. The
+  // one-time, short-lived enrolment token an administrator issued is the
+  // credential; it is compared in constant time and consumed on success.
+  // One runner read model per process: routes, MCP and the status snapshot share its caches and at-limit tracking.
+  setSharedRunnerOperations(createRunnerOperations({
+    database: db,
+    publishConfigUpdate: async () => {
+      await redisClient.publish(RUNNER_CONFIG_EVENT_CHANNEL, JSON.stringify({ type: 'config_update', subtype: 'settings_update', timestamp: Date.now() }));
+    },
+  }));
+  const runnerRoutes = createRunnerRoutes({ database: db });
+  app.post('/api/runners/enrol', createDiscoveryRequestRateLimiter(), runnerRoutes.enrol);
+  // A provisioned machine's one-time bootstrap code (runner providers) is the credential: it is redeemed once for the machine's enrolment token.
+  app.post('/api/runners/bootstrap', createDiscoveryRequestRateLimiter(), runnerRoutes.bootstrap);
   // Starts plans that wait for prerequisite plans once those land.
   if (!demoMode) installPlanStartRunner();
   // Worker-only: run-scoped MCP grants for agent containers, authenticated by
@@ -506,7 +536,7 @@ export function setupRoutes(): void {
   const llmLogsRoutes = createLlmLogsRoutes({ db });
   const plannerRoutes = createPlannerRoutes({ db });
   const relevanceRoutes = createRelevanceRoutes();
-  const agentRoutes = createAgentRoutes();
+  const agentRoutes = createAgentRoutes(redisClient);
   const agentLoginRoutes = createAgentLoginRoutes();
   // The all-time delivery and review-quality aggregations read every PR's history; both routes share one short-lived copy.
   const analyticsCache = createAnalyticsCache();
@@ -564,7 +594,11 @@ export function setupRoutes(): void {
     fly: createFlySelfUpdate({ store: updateStore, releases: releaseChecker, devChannel }),
     runningWork: () => readUpdateRunningWork(redisClient),
   });
-  const instanceSpritesRoutes = createInstanceSpritesRoutes({ redis: redisClient });
+  const instanceSpritesRoutes = createInstanceSpritesRoutes({
+    redis: redisClient,
+    credentials: async () => (await import('@propr/core')).instanceSpriteCredentials(),
+    readTrackedSprites: (key, prefix) => readTrackedSprites(redisClient, key, prefix),
+  });
   const visualPreviewAuthRoutes = createVisualPreviewAuthRoutes({
     managedStorage: createManagedPreviewStorageClient(() => redisClient.get(ROUTING_STATUS_REDIS_KEY)),
   });
@@ -580,7 +614,7 @@ export function setupRoutes(): void {
   storageSweep.unref();
   const agentVersionRoutes = createAgentVersionRoutes();
   const activeWorkRoutes = createActiveWorkRoutes({ db, taskQueue });
-  const taskSubmissionRoutes = createTaskSubmissionRoutes({ db, services: demoMode ? {} : { intake: queueSubmissionIntakeEvidence(() => taskQueue) } });
+  const taskSubmissionRoutes = createTaskSubmissionRoutes({ db, services: demoMode ? {} : { intake: queueSubmissionIntakeEvidence(() => taskQueue, getIoRedisClient) } });
   const goalRoutes = createGoalRoutes({ db, taskQueue, redisClient });
   const automationDefinitionRoutes = createAutomationDefinitionRoutes({ db, redisClient });
 
@@ -588,7 +622,7 @@ export function setupRoutes(): void {
 
   const operationalRoutes = createOperationalRouteEntries({
     activeWorkRoutes,
-    agentRunAdmissionRoutes: createAgentRunAdmissionRoutes({ db, taskQueue, redisClient }),
+    agentRunAdmissionRoutes: createAgentRunAdmissionRoutes({ db, taskQueue, redisClient, ...(demoMode ? {} : { readRunners: () => sharedRunnerOperations(db).list() }) }),
     automationDefinitionRoutes,
     dashboardRoutes,
     dockerRoutes,
@@ -636,6 +670,7 @@ export function setupRoutes(): void {
     ...createIdleShutdownRouteEntries(idleShutdownRoutes),
     ...createProprUpdateRouteEntries(proprUpdateRoutes),
     ...createInstanceSpritesRouteEntries(instanceSpritesRoutes),
+    ...createRunnerRouteEntries(runnerRoutes),
     createScopedTokenPreflightRoute(createOperatorRequestRateLimiter()),
     ...createManagementRouteEntries({
       adminRoutes,
@@ -730,7 +765,7 @@ function setupWebhookRoute(): void {
         webhookSecret: process.env.GH_WEBHOOK_SECRET,
         redis: redisClient,
         processor: async (payload, event, cid, deliveryId) => {
-          await processWebhookEvent(payload, event as WebhookEventType, cid, deliveryId);
+          await processWebhookEvent(payload, event as WebhookEventType, cid, { directDeliveryId: deliveryId });
         },
         correlationId,
         mergedPRTaskCanceller: {
@@ -857,17 +892,30 @@ async function start(options: StartApiServerOptions = {}): Promise<StartedApiSer
       // Re-resolve immediately: authRedirect and the CORS/header middleware read
       // the resolved state synchronously and cannot trigger a resolve themselves,
       // so dropping the cache alone would leave them on the pre-change values.
-      configReloadSubscription = await startConfigReloadSubscription(redisClient, async () => {
+      configReloadSubscription = await startConfigReloadSubscription(redisClient, async subtype => {
         invalidateConfigReadCache();
+        if (subtype === 'agent_runtime_update') {
+          const { AgentRegistry, loadAgentRunnerDefinitions } = await import('@propr/core');
+          await loadAgentRunnerDefinitions();
+          await AgentRegistry.getInstance().refresh({ afterConfigWrite: true, runtimeOnly: true });
+          return;
+        }
         invalidateMcpConfigCache();
         await resolveMcpConfig(db).catch(error => { console.error('Failed to resolve MCP configuration:', error); });
         // A Settings toggle can turn MCP through Connect on or off.
         void connectMcpRegistration?.trigger();
         await reloadConfigs();
       }, console, subtype => {
-        if (subtype === 'agents_update' || subtype === 'synthetic_agents_update') {
+        if (subtype === 'agents_update' || subtype === 'synthetic_agents_update' || subtype === 'agent_runtime_update') {
           invalidateStatusAgentCache?.();
           void import('@propr/core').then(core => core.revalidateAgentRunAdmissionPolicy());
+        } else if (subtype === 'repos_update') {
+          void import('@propr/core').then(async core => {
+            if (core.readDotWorkerConfig().length > 0) {
+              invalidateStatusAgentCache?.();
+              await core.AgentRegistry.getInstance().refresh();
+            }
+          }).catch(error => console.error('Failed to refresh Dot agent availability:', error));
         }
       });
       // Subscribe first, then enqueue the initial load through the same serial
@@ -945,6 +993,9 @@ async function start(options: StartApiServerOptions = {}): Promise<StartedApiSer
         countSessions: () => socketService.getConnectedClientCount(),
         log: { info: (details, message) => console.log(`[idle-shutdown] ${message}`, details) },
       });
+      // Dial-out runner sessions: their own WebSocket endpoint and authentication,
+      // outside the Express pipeline, so they are not idle-shutdown activity.
+      runnerSessions = startRunnerSessions({ server: httpServer, database: db, redis: getIoRedisClient() });
       await initializeUltrafix(getIoRedisClient());
       // A plan that lands here (its epic PR's webhook) closes its epic tracking issue.
       registerEpicTrackingIssueLandingSubscriber();
@@ -991,6 +1042,7 @@ async function start(options: StartApiServerOptions = {}): Promise<StartedApiSer
     await once(httpServer, 'listening');
     console.log(`Dashboard API server running at ${HOST}:${PORT}${demoMode ? '' : ' (with WebSocket support)'}`);
 
+    const dotWake = startDotWakeDispatcher(db, demoMode);
     const close = async (): Promise<void> => {
       stopIssueDispatchPublication?.();
       // Stop admissions and drain Fleet handlers before their dependencies close.
@@ -1009,11 +1061,13 @@ async function start(options: StartApiServerOptions = {}): Promise<StartedApiSer
       if (!demoMode) {
         shutdownTasks.push(
           { name: 'plugin webhook deliveries', close: () => pluginWebhooks?.runner.stop() ?? Promise.resolve() },
+          { name: 'Dot queue wake', close: () => dotWake.close() },
           { name: 'notification background service', close: () => notificationBackground?.close() ?? Promise.resolve() },
           { name: 'visual-preview OAuth refresh scheduler', close: () => visualPreviewOAuthRefreshScheduler?.close() ?? Promise.resolve() },
           { name: 'config reload subscriber', close: () => configReloadSubscription?.close() ?? Promise.resolve() },
           { name: 'ultrafix state redis', close: () => closeUltrafixStateRedis() },
           { name: 'idle shutdown activity', close: () => stopApiIdleShutdown?.() ?? Promise.resolve() },
+          { name: 'runner sessions', close: () => runnerSessions?.close() ?? Promise.resolve() },
           { name: 'socket service', close: () => closeSocketService() },
           { name: 'browser sessions', close: () => socketAuthMiddleware.close() },
           { name: 'io redis client', close: () => getIoRedisClient().quit() }

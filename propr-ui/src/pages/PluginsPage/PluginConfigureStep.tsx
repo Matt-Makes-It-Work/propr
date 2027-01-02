@@ -2,10 +2,11 @@ import { useEffect, useState, type ComponentProps } from 'react';
 import type { PluginView } from '../../api/pluginsApi';
 import { getInstanceCatalog } from '../../api/proprApi';
 import { ExtensionItemPicker } from '../SettingsPage/extensions/ExtensionItemPicker';
-import { PluginStep } from './PluginBits';
+import { PluginStep, type PluginStepDisplay } from './PluginBits';
+import { OutboundWebhookEndpoints, type OutboundEndpointActions } from './OutboundWebhookEndpoints';
 import { PluginSettingsForm } from './PluginSettingsForm';
 import { missingRequiredSettings } from './pluginSettingsUi';
-import { primaryButtonClass } from './pluginUi';
+import { primaryButtonClass, usesRepositoryLimit } from './pluginUi';
 
 const sameList = (a: string[], b: string[]) => a.length === b.length && a.every(item => b.includes(item));
 
@@ -41,33 +42,47 @@ function RepositoryLimit({ view, busy, repositories, unavailable, onSave }: {
 }
 
 /**
- * Configure: the settings form generated from the manifest, then Limit to repositories. Done once every required
- * setting has a saved value.
+ * Configure: the settings form generated from the manifest, then Limit to repositories when one of the plugin's
+ * contributions reads it (see `usesRepositoryLimit`). Done once every required setting has a saved value.
  */
-export function PluginConfigureStep({ view, busy, settingsError, onSaveSettings, onSaveRepositories }: {
+export function PluginConfigureStep({ step, view, busy, settingsError, onSaveSettings, onSaveRepositories, outboundActions }: {
+  step: PluginStepDisplay;
   view: PluginView; busy: boolean;
   /** The API's refusal of the last settings save. */
   settingsError: string;
   onSaveSettings: ComponentProps<typeof PluginSettingsForm>['onSave'];
   onSaveRepositories: (repositories: string[]) => Promise<boolean>;
+  outboundActions?: OutboundEndpointActions;
 }) {
   const choices = useRepositoryChoices();
   const { installation, manifest } = view;
-  const missing = missingRequiredSettings(view);
+  const outbound = view.outboundWebhookEndpoints;
+  const missing = outbound ? [] : missingRequiredSettings(view);
+  const runnerTypes = manifest?.contributes.runnerProviders?.length ?? 0;
+  // Shown while a saved limit remains, so it can still be cleared after a manifest change.
+  const limitShown = !manifest || usesRepositoryLimit(manifest) || Boolean(installation?.repositories?.length);
   return (
-    <PluginStep number={3} title="Configure" done={Boolean(installation) && missing.length === 0}>
+    <PluginStep step={step}>
       {!installation && <p className="text-slate-500">Install the plugin first.</p>}
       {installation && (
         <>
           {missing.length > 0 && <p role="status" className="text-amber-800">Set {missing.join(', ')} to enable the plugin.</p>}
-          {manifest && (
+          {outbound && outboundActions && <OutboundWebhookEndpoints list={outbound} repositoryOptions={choices.repositories} busy={busy} actions={outboundActions} />}
+          {!outbound && manifest && (
             // Keyed by the schema too: a refreshed manifest can add or retype a setting while the saved values stay the
             // same, and drafts made for the old schema have no field state for it.
             <PluginSettingsForm key={JSON.stringify([manifest.settings, installation.settings])} view={view} busy={busy} apiError={settingsError}
               repositories={choices.repositories} onSave={onSaveSettings} />
           )}
-          <RepositoryLimit key={(installation.repositories ?? []).join(',')} view={view} busy={busy} repositories={choices.repositories}
-            unavailable={choices.unavailable} onSave={onSaveRepositories} />
+          {runnerTypes > 0 && (
+            <p data-testid="plugin-runner-settings-note" className="text-slate-600">
+              Each runner of its {runnerTypes === 1 ? 'type' : 'types'} has its own settings, entered when you create the runner in Settings → Runners.
+            </p>
+          )}
+          {limitShown && (
+            <RepositoryLimit key={(installation.repositories ?? []).join(',')} view={view} busy={busy} repositories={choices.repositories}
+              unavailable={choices.unavailable} onSave={onSaveRepositories} />
+          )}
         </>
       )}
     </PluginStep>

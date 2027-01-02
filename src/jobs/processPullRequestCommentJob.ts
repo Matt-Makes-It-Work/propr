@@ -1,3 +1,5 @@
+import { usageLimitRetry } from '@propr/core/usage-limits';
+import { taskPageUrl } from './taskPageUrl.js';
 /* eslint-disable max-lines -- admission, execution, failure settlement and handoff ownership share one PR lease lifecycle */
 import { formatGitHubActor, formatTaskTerminalReason, taskRunExtensionRequest } from '@propr/shared';
 import { pluginCommandRequestText, pluginCommandRunExtensionBase } from './pluginCommandTask.js';
@@ -7,7 +9,7 @@ import { Job } from 'bullmq';
 import type { Logger } from 'pino';
 import {
     parentScopeFromCommentJob, runWithAgentAdmissionParent, preventWithdrawnJob, getAuthenticatedOctokit, hashTaskAttemptToken, logger, retryConfigs, runWithExecutionAbortSignal, withRetry,
-    getBotUsername, getStateManager, TaskStates, ensureGitRepository, createLogFiles, UsageLimitError, recordLLMMetrics,
+    getBotUsername, getStateManager, TaskStates, ensureGitRepository, createLogFiles, recordLLMMetrics,
     loadPrimaryProcessingLabels, loadRepositoryVisualPreviewSettings,
     refineWorkflowPreviews, repositoryWorkflowPrompt,
     type CommentJobData, type UnprocessedComment, type JobResult,
@@ -19,7 +21,7 @@ import {
 } from './prCommentJobHelpers.js';
 import { localizeContentImages } from './issueJobHelpers.js';
 import { hasUnverifiedPRCommentAttempt, assertVerifiedPRCommentAttempt } from './prCommentLaunchEvidence.js';
-import { pullRequestJobAllowed } from './prCommentLabelGate.js';
+import { eligibleCiComments, omitWithdrawnCiReports, pullRequestJobEligibility } from './prCommentLabelGate.js';
 import { isUnresolvedPRCommentModel, rethrowPRCommentModelAdmissionError } from './prCommentModelAdmissionError.js';
 import {
     buildCombinedComment, extractModelFromLabels, fetchAllComments, buildPrompt,
@@ -52,7 +54,7 @@ import {
 } from './prTaskTitleHelpers.js';
 import type { GitHubToken } from './githubTypes.js';
 import {
-    acquireCurrentPRProcessingLock, persistPRProcessingLockToken, releasePRProcessingLock, startPRProcessingLockHeartbeat,
+    acquireCurrentPRProcessingLock, isCurrentPRProcessingLock, persistPRProcessingLockToken, releasePRProcessingLock, startPRProcessingLockHeartbeat,
 } from './prProcessingLock.js';
 import { createPRCommentTaskStateIfMissing, evaluatePRCommentPreExecutionRecovery, handlePRCommentLockContention } from './prCommentCollisionRecovery.js';
 import { checkpointExecutionHandoffUsageLimitRetry, FollowupHandoffOwnershipLostError, gatePredecessorHandoff, markExecutionHandoffAgentExited, markExecutionHandoffCleanupPending, markExecutionHandoffContainer, recordExecutionHandoff, retireExecutionHandoffAfterCleanup, settleExecutionHandoffAfterError, stopAfterHandoffOwnershipLoss, writerOwnedWorktree } from './prCommentHandoffIntegration.js';
@@ -83,6 +85,7 @@ interface ValidationResult {
     reason?: string;
     prData?: PRData;
     validatedComments?: UnprocessedComment[];
+    withdrawnCiIds?: ReadonlySet<number>;
     unprocessedComments?: UnprocessedComment[];
     llm?: string | null;
     prCommentsForValidation?: PRComment[];
@@ -220,14 +223,20 @@ async function validatePRAndComments(octokit: Awaited<ReturnType<typeof getAuthe
     const allCommentsForValidation = await fetchAllComments(octokit, repoOwner, repoName, pullRequestNumber);
     // Separate issue comments for unprocessed detection (issue comments are first in the array from fetchAllComments)
     const prCommentsForValidation = allCommentsForValidation.filter(c => !('diff_hunk' in c));
-    const validatedComments = await validateAndFilterComments(commentsToProcess, allCommentsForValidation, pullRequestNumber, correlatedLogger);
-    if (validatedComments.length === 0) return { skip: true, reason: 'all_comments_deleted' };
-    // A processing label (e.g. 'AI') opts the PR in; without one only explicit requests run.
-    if (!await pullRequestJobAllowed(prData.data.labels, primaryProcessingLabels, { data: context.jobRequest ?? {}, comments: validatedComments, correlationId: context.correlationId })) return { skip: true, reason: 'missing_required_label' };
+    const existingComments = await validateAndFilterComments(commentsToProcess, allCommentsForValidation, pullRequestNumber, correlatedLogger);
+    if (existingComments.length === 0) return { skip: true, reason: 'all_comments_deleted' };
+    const ci = await eligibleCiComments(existingComments, prData.data.labels, prCommentsForValidation, botUsername);
+    if (!ci.eligible.length) return { skip: true, reason: 'missing_required_label' };
+    // A processing label opts the PR in. Filter withdrawn provider requests before
+    // evaluating unrelated explicit commands so neither policy widens the other.
+    const gate = await pullRequestJobEligibility(prData.data.labels, primaryProcessingLabels, { data: context.jobRequest ?? {}, comments: ci.eligible, correlationId: context.correlationId });
+    if (!gate.allowed) return { skip: true, reason: 'missing_required_label' };
+    const validatedComments = gate.eligible;
+    const withdrawnCiIds = gate.withdrawnIds || ci.withdrawnIds ? new Set([...(gate.withdrawnIds ?? []), ...(ci.withdrawnIds ?? [])]) : undefined;
     const unprocessedComments = filterUnprocessedComments(validatedComments, prCommentsForValidation, botUsername, { pullRequestNumber, correlatedLogger });
     if (unprocessedComments.length === 0) return { skip: true, reason: 'already_processed' };
     const llm = resolveRunModel(context, prData.data.labels, unprocessedComments);
-    return { skip: false, prData, validatedComments, unprocessedComments, llm, prCommentsForValidation };
+    return { skip: false, prData, validatedComments, withdrawnCiIds, unprocessedComments, llm, prCommentsForValidation };
 }
 
 /**
@@ -264,10 +273,6 @@ function checkTerminalStateAfterExecution(currentState: { state: string } | null
         }
         throw new Error(`Task already in terminal state: ${currentState.state}`);
     }
-}
-
-function getWebUiUrl(): string {
-    return process.env.WEB_UI_URL || process.env.FRONTEND_URL || 'https://gitfix.dev';
 }
 
 async function handleSkippedPRValidation(params: ExecuteProcessingParams, reason: string | undefined): Promise<JobResult> {
@@ -315,9 +320,9 @@ async function executeProcessing(params: ExecuteProcessingParams): Promise<JobRe
     llm = job.data.ultrafixMeta?.fixModel ?? resolvedLlm;
     const octokit = state.octokit, baseBranch = state.repositoryWorkflowBaseBranch = prData!.data.base.ref;
     const policy = await resolveAttemptRepositoryWorkflow(job.data, baseBranch, () => prepareRepositoryWorkflow({ octokit, repoOwner, repoName, baseBranch, correlationId }));
-    const taskUrl = `${getWebUiUrl()}/tasks/${encodeURIComponent(taskId)}`;
+    const taskUrl = taskPageUrl(taskId);
     // A fix request with nothing selected ends before admission, so it never holds repository capacity.
-    const allComments = await fetchAllComments(octokit, repoOwner, repoName, pullRequestNumber);
+    const allComments = omitWithdrawnCiReports(await fetchAllComments(octokit, repoOwner, repoName, pullRequestNumber), validation.withdrawnCiIds);
     const { isFixMode, fixSelection, resolution, selectedReviewComments, reviewCommentsSection } = await prepareFixReviewFeedback({
         job, allComments, repoOwner, repoName, pullRequestNumber, correlatedLogger, redisClient, proprLogin: getBotUsername(),
     });
@@ -360,7 +365,7 @@ async function executeProcessing(params: ExecuteProcessingParams): Promise<JobRe
         // agent defers here, before the starting comment, worktree and handoff exist.
         const { resolvePRCommentAdmissionAgent } = await import('./prCommentAgentUtils.js');
         const executionAgent = await resolvePRCommentAdmissionAgent(llm, correlatedLogger, state.unprocessedComments, job.data.ultrafixMeta);
-        const agentCapacity = await checkJobAgentCapacity(job, [executionAgent]);
+        const agentCapacity = await checkJobAgentCapacity(job, [executionAgent], { taskId });
         await admitAgentCapacity(job);
 
         await markSelectedUltrafixFindings(
@@ -458,6 +463,7 @@ async function executeProcessing(params: ExecuteProcessingParams): Promise<JobRe
             llm, worktreePath, branchName, prompt, pinnedAgent: job.data.ultrafixMeta?.pins?.fixer,
             pullRequestNumber, repoOwner, repoName, stateManager, correlatedLogger, githubToken: githubToken.token, taskId, redisClient,
             reasoningLevel: job.data.reasoningLevel, repositoryWorkflow, applyRepositoryWorkflow: true, expectedRuntime: agentRuntime,
+            dotPreviewImageAllowed: visualPreviewSettings.enabled && visualPreviewSettings.types.includes('image'),
             // Bind the launched container's immutable identity to the handoff, so
             // recovery never trusts a different container's evidence for this task.
             onContainerInfo: containerId => markExecutionHandoffContainer(state, containerId),
@@ -546,7 +552,7 @@ async function runReviewCommandMode(
     params: ExecuteProcessingParams & { context: Awaited<ReturnType<typeof initializePRJobContext>> },
     executionSignal: AbortSignal,
 ): Promise<JobResult> {
-    const { job, context, taskId, stateManager, llm, state, lockToken } = params;
+    const { job, context, taskId, stateManager, llm, state, lockKey, lockToken } = params;
     // Recovery can advance the continuation HEAD; gate its checks only after publication completes.
     const ultrafixDeferral = await shouldDeferUltrafixReview(job, redisClient, context.correlatedLogger);
     if (ultrafixDeferral) {
@@ -554,7 +560,10 @@ async function runReviewCommandMode(
         await stateManager.updateTaskState(taskId, TaskStates.COMPLETED, ultrafixReviewDeferralUpdate(ultrafixDeferral));
         return { status: 'deferred', reason: 'ultrafix_waiting_for_exact_head_checks' };
     }
-    return runWithExecutionAbortSignal(executionSignal, () => executeReviewProcessing({ job, context, llm, taskId, stateManager, state, redisClient, validatePRAndComments }), hashTaskAttemptToken(lockToken));
+    return runWithExecutionAbortSignal(executionSignal, () => executeReviewProcessing({
+        job, context, llm, taskId, stateManager, state, redisClient, validatePRAndComments,
+        isCurrentPRLease: () => isCurrentPRProcessingLock(redisClient, { lockKey, lockToken, signal: executionSignal }),
+    }), hashTaskAttemptToken(lockToken));
 }
 
 async function processAdmittedPRCommentJob(job: Job<CommentJobData>): Promise<JobResult> {
@@ -782,7 +791,7 @@ async function processLockedPRCommentJob(
             });
             if (cancelledState?.state === TaskStates.CANCELLED) return { status: 'cancelled', reason: cancelledState.terminalReason };
             if ((error as Error).message?.includes('aborted by user')) return { status: 'cancelled', reason: 'cancelled_by_user' };
-            if (!(error instanceof UsageLimitError)) throw nonRetryableRepositoryWorkflowError(error);
+            if (!usageLimitRetry(error, true)) throw nonRetryableRepositoryWorkflowError(error);
             return { status: 'requeued', reason: 'usage_limit' };
         } finally {
             await cleanupJob({ releaseLock, stateManager, lockKey, lockToken, taskId, octokit: state.octokit ?? undefined, localRepoPath: state.localRepoPath, worktreeInfo: writerOwnedWorktree(state), disposableWorktree: state.disposableWorktree, repoOwner, repoName, pullRequestNumber, jobBranchName: context.jobBranchName, jobLlm: context.llm, jobUserId: job.data.userId, jobReasoningLevel: job.data.reasoningLevel, correlatedLogger, redisClient, skipPendingCommentFollowup: capacityRefused, success: !executionFailed });

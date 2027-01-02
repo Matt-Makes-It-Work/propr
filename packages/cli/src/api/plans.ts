@@ -5,6 +5,7 @@
  * These functions provide a typed interface to list, create, and fetch plans.
  */
 
+import { encodeId, requireNonBlankId } from "../utils/identifiers.js";
 import { ApiClient, createApiClient, ApiResponse } from "./index.js";
 import type { RequestOptions } from "./types.js";
 
@@ -22,6 +23,7 @@ export type PlanStatus =
   | "review"
   | "generating"
   | "refining"
+  | "executing"
   | "executed"
   | "approved"
   | "merged"
@@ -110,6 +112,8 @@ export interface PlanIssueSpend {
   totalUsd: number;
   implementationUsd: number;
   pullRequestUsd: number;
+  /** Compute cost of the issue's runs (part of `totalUsd`). */
+  computeUsd?: number;
   taskCount: number;
 }
 
@@ -117,9 +121,10 @@ export interface PlanIssueSpend {
 export interface PlanSpend {
   draftId: string;
   totalUsd: number;
-  breakdown: { planningUsd: number; implementationUsd: number; pullRequestsUsd: number };
+  /** `computeUsd` is the list price of the plan's runs' measured sandbox usage, not the provider's invoice (absent from older servers). */
+  breakdown: { planningUsd: number; implementationUsd: number; pullRequestsUsd: number; computeUsd?: number };
   issues: PlanIssueSpend[];
-  epicPullRequest: { prNumber: number | null; totalUsd: number; taskCount: number };
+  epicPullRequest: { prNumber: number | null; totalUsd: number; computeUsd?: number; taskCount: number };
   /** The total is a lower bound: a linked task is still running or has no recorded cost. */
   lowerBound: boolean;
   pendingTaskCount: number;
@@ -310,7 +315,7 @@ export async function uploadPlanAttachment(planId: string, file: Blob, filename:
   const apiClient = await createApiClient();
   const body = new FormData();
   body.append("file", file, filename);
-  await apiClient.post(`/api/planner/drafts/${encodeURIComponent(planId)}/attachments`, { body });
+  await apiClient.post(`/api/planner/drafts/${encodeId(planId, "Plan ID")}/attachments`, { body });
 }
 
 /**
@@ -335,7 +340,7 @@ export async function getPlan(
 ): Promise<Plan> {
   const apiClient = client ?? (await createApiClient());
 
-  const response = await apiClient.get<Plan>(`/api/planner/drafts/${encodeURIComponent(planId)}`, request);
+  const response = await apiClient.get<Plan>(`/api/planner/drafts/${encodeId(planId, "Plan ID")}`, request);
 
   return response.data;
 }
@@ -359,7 +364,7 @@ export async function deletePlan(
 ): Promise<void> {
   const apiClient = client ?? (await createApiClient());
 
-  await apiClient.delete(`/api/planner/drafts/${encodeURIComponent(planId)}`);
+  await apiClient.delete(`/api/planner/drafts/${encodeId(planId, "Plan ID")}`);
 }
 
 /**
@@ -387,6 +392,7 @@ export async function abortPlan(
   planId: string,
   client?: ApiClient
 ): Promise<AbortPlanResponse> {
+  requireNonBlankId(planId, "Plan ID");
   const apiClient = client ?? (await createApiClient());
 
   const response = await apiClient.post<AbortPlanResponse>("/api/planner/abort", {
@@ -396,29 +402,34 @@ export async function abortPlan(
   return response.data;
 }
 
-/**
- * Response from finalizing a plan.
- */
-export interface FinalizePlanResponse {
-  success: boolean;
-  alreadyExecuted?: boolean;
-  issuesCreated: number;
-  results?: Array<{ issueNumber: number; title: string }>;
-}
+/** The current API accepts publication asynchronously; older servers (and an
+ * already-finalized no-op) can return explicit, synchronous results. */
+export type FinalizePlanResponse =
+  | { success: true; status: "executing"; message: string }
+  | {
+      success: boolean;
+      status?: Exclude<PlanStatus, "executing">;
+      message?: string;
+      alreadyExecuted?: boolean;
+      issuesCreated?: number;
+      results?: Array<{ issueNumber: number; title: string }>;
+    };
 
 /**
- * Finalizes a plan by creating GitHub issues from its plan items.
+ * Starts publishing GitHub issues from a plan. The current API returns as
+ * soon as execution is accepted, not when issue creation has completed.
  *
  * @param draftId - The unique identifier of the plan draft.
  * @param client - Optional ApiClient instance. If not provided, one will be created.
  * @param request - Optional cancellation signal and per-attempt timeout.
- * @returns A promise resolving to the finalization response.
+ * @returns A promise resolving to the accepted or explicit synchronous response.
  */
 export async function finalizePlan(
   draftId: string,
   client?: ApiClient,
   request: PlanRequestOptions = {}
 ): Promise<FinalizePlanResponse> {
+  requireNonBlankId(draftId, "Plan ID");
   const apiClient = client ?? (await createApiClient());
 
   const response = await apiClient.post<FinalizePlanResponse>(
@@ -455,6 +466,7 @@ export async function generatePlan(
   client?: ApiClient,
   request: PlanRequestOptions = {}
 ): Promise<{ success: boolean; message?: string }> {
+  requireNonBlankId(draftId, "Plan ID");
   const apiClient = client ?? (await createApiClient());
 
   const body: Record<string, unknown> = { draftId, ...options };
@@ -500,7 +512,7 @@ export async function listPlanIssues(
   const apiClient = client ?? (await createApiClient());
 
   const response = await apiClient.get<PlanIssue[]>(
-    `/api/planner/drafts/${encodeURIComponent(planId)}/issues`,
+    `/api/planner/drafts/${encodeId(planId, "Plan ID")}/issues`,
     request
   );
 

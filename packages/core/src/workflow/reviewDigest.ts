@@ -4,11 +4,12 @@
  * Pure: callers collect the changes and validation result.
  */
 import {
-    evaluateAcceptanceCriteria, isDependencyLockfile, isDependencyManifest, isDocumentationFile, isTestFile,
+    inspectAcceptanceReport, isDependencyLockfile, isDependencyManifest, isDocumentationFile, isTestFile,
     type AcceptanceCriterion, type AcceptanceCriterionResult,
 } from '@propr/shared';
 import { ALWAYS_PROTECTED_PATHS, compileProtectedPathGlob, type ProtectedPathMatcher } from './autoMergePolicy.js';
 import { findAddedDependencies } from './reviewDependencies.js';
+import { reviewManifestKind } from './reviewManifestDependencies.js';
 import type { RepositoryValidationResult } from './repositoryValidationResult.js';
 import { redactSecrets } from '../utils/secretRedaction.js';
 
@@ -26,6 +27,9 @@ export interface ReviewConfig {
     risk_paths?: string[];
 }
 
+/** Bounded result of reading complete before/after manifest context. */
+export interface ReviewDependencyScan { names: string[]; incomplete?: true }
+
 /** One changed file; `FileChange` from the worktree monitor satisfies it. */
 export interface ReviewDigestChange {
     path: string;
@@ -34,6 +38,8 @@ export interface ReviewDigestChange {
     status?: 'modified' | 'added' | 'deleted' | 'renamed';
     /** Unified diff of the file; read only to find new dependencies and never copied into the digest. */
     diff?: string;
+    /** Digest-only names, not expanded manifest contents. */
+    dependencyScan?: ReviewDependencyScan;
 }
 
 export interface ReviewDigestFile {
@@ -59,7 +65,7 @@ export interface ReviewDigestDependency {
 /** Serialisable digest; recorded on the task timeline as written. */
 export interface ReviewDigest {
     tiers: Record<ReviewRiskTier, ReviewDigestTier>;
-    newDependencies: { count: number; entries: ReviewDigestDependency[] };
+    newDependencies: { count: number; entries: ReviewDigestDependency[]; incomplete?: true };
     /** The run's structured validation result; null when no validation commands ran. */
     validation: RepositoryValidationResult | null;
     size: { files: number; linesAdded: number; linesRemoved: number };
@@ -68,11 +74,14 @@ export interface ReviewDigest {
      * absent when the issue has no criteria (and in digests recorded before them).
      */
     acceptanceCriteria?: AcceptanceCriterionResult[];
+    /** A parsing limit left the checklist or its evidence unavailable; not a compliance result. */
+    acceptanceCoverage?: 'checklist_unavailable' | 'report_unavailable';
 }
 
 /** The issue's criteria and the agent's report that states whether each is met. */
 export interface ReviewDigestAcceptanceInput {
     criteria: readonly AcceptanceCriterion[];
+    checklistIncomplete?: boolean;
     agentReport?: string | null;
 }
 
@@ -159,10 +168,22 @@ function count(value: number): number {
 }
 
 /** Criteria and statements are issue- and agent-controlled: redacted here, code-spanned when rendered. */
-function acceptanceCriteriaResults(acceptance: ReviewDigestAcceptanceInput): AcceptanceCriterionResult[] {
-    return evaluateAcceptanceCriteria(acceptance.criteria, acceptance.agentReport).map(result => ({
+function acceptanceCriteriaDetails(acceptance: ReviewDigestAcceptanceInput | undefined): Pick<ReviewDigest, 'acceptanceCriteria' | 'acceptanceCoverage'> {
+    if (acceptance?.checklistIncomplete) return { acceptanceCoverage: 'checklist_unavailable' };
+    if (!acceptance?.criteria.length) return {};
+    const { results, incomplete } = inspectAcceptanceReport(acceptance.criteria, acceptance.agentReport);
+    if (incomplete) return { acceptanceCoverage: 'report_unavailable' };
+    return { acceptanceCriteria: results.map(result => ({
         ...result, text: redactSecrets(result.text), ...(result.evidence && { evidence: redactSecrets(result.evidence) }),
-    }));
+    })) };
+}
+
+function dependenciesForChange(change: ReviewDigestChange): ReviewDependencyScan {
+    if (reviewManifestKind(change.path) && change.status !== 'deleted') {
+        // A contextless hunk cannot prove a package is new in these formats.
+        return change.dependencyScan ?? { names: [], incomplete: true };
+    }
+    return { names: findAddedDependencies(change) };
 }
 
 /**
@@ -182,6 +203,7 @@ export function buildReviewDigest(
     const classifier = createReviewRiskClassifier(riskConfig);
     const tiers: Record<ReviewRiskTier, ReviewDigestTier> = { high: { count: 0, files: [] }, normal: { count: 0, files: [] }, low: { count: 0, files: [] } };
     const dependencies: ReviewDigestDependency[] = [];
+    let dependencyCoverageIncomplete = false;
     let linesAdded = 0;
     let linesRemoved = 0;
     for (const change of [...unique.values()].sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))) {
@@ -194,13 +216,15 @@ export function buildReviewDigest(
         linesRemoved += file.linesRemoved;
         tiers[tier].count++;
         if (tiers[tier].files.length < REVIEW_DIGEST_MAX_RECORDED_FILES) tiers[tier].files.push(file);
-        for (const name of findAddedDependencies(change)) dependencies.push({ name: bounded(name, MAX_DEPENDENCY_NAME_LENGTH), manifest: file.path });
+        const scan = dependenciesForChange(change);
+        if (scan.incomplete) dependencyCoverageIncomplete = true;
+        for (const name of scan.names) dependencies.push({ name: bounded(name, MAX_DEPENDENCY_NAME_LENGTH), manifest: file.path });
     }
     return {
         tiers,
-        newDependencies: { count: dependencies.length, entries: dependencies.slice(0, REVIEW_DIGEST_MAX_RECORDED_DEPENDENCIES) },
+        newDependencies: { count: dependencies.length, entries: dependencies.slice(0, REVIEW_DIGEST_MAX_RECORDED_DEPENDENCIES), ...(dependencyCoverageIncomplete && { incomplete: true }) },
         validation: validationResult?.commands.length ? validationResult : null,
         size: { files: unique.size, linesAdded, linesRemoved },
-        ...(acceptance?.criteria.length && { acceptanceCriteria: acceptanceCriteriaResults(acceptance) }),
+        ...acceptanceCriteriaDetails(acceptance),
     };
 }

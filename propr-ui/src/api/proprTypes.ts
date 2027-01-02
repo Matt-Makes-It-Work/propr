@@ -1,6 +1,7 @@
 import type { SpritePoolStatus } from '@propr/shared';
 import type { ConnectInlinePreviewPolicy, GitHubAttachmentCapacity, GitHubAttachmentPlanOverride } from '@propr/shared';
-import type { AuthenticatedInstanceUser, ReasoningLevel } from '@propr/shared';
+import type { AuthenticatedInstanceUser, DotSubagentDefaults, ReasoningLevel } from '@propr/shared';
+export type { DotSubagentDefaults } from '@propr/shared';
 
 export type CurrentUser = AuthenticatedInstanceUser;
 export type {
@@ -147,8 +148,9 @@ export interface MonitoredRepo {
   nonBlockingChecks?: string[];
   /** Whether Inbox and push notifications are generated for this repository. Missing values are on. */
   notificationsEnabled?: boolean;
-  /** Repository-wide merge-conflict auto-resolve override; missing or null inherits the instance default. */
+  /** Repository-wide clean branch update override; missing or null inherits the instance default. */
   autoUpdateCleanBranches?: boolean | null;
+  /** Repository-wide merge-conflict auto-resolve override; missing or null inherits the instance default. */
   autoResolveMergeConflicts?: boolean | null;
   /** Whether ProPR assigns its finished pull requests. Missing values are off. */
   autoAssignPullRequests?: boolean;
@@ -213,11 +215,12 @@ export interface DeleteTaskResponse {
 
 export interface AgentConfig {
   id: string;
-  type: 'claude' | 'codex' | 'antigravity' | 'opencode' | 'vibe' | 'grok' | 'pi';
+  type: 'claude' | 'codex' | 'antigravity' | 'opencode' | 'vibe' | 'grok' | 'pi' | 'dot';
   alias: string;
   enabled: boolean;
   dockerImage: string;
-  runtime?: string;
+  /** One runner id, or runner ids in order of preference. */
+  runtime?: string | string[];
   configPath: string;
   supportedModels: string[];
   defaultModel?: string;
@@ -225,6 +228,8 @@ export interface AgentConfig {
   envVars?: Record<string, string>;
   modelCustomLabels?: Record<string, string>;
   modelReasoningLevels?: Record<string, ReasoningLevel>;
+  /** Optional instructions for Dot subagents; does not change the primary model. */
+  dotSubagentDefaults?: DotSubagentDefaults;
   cliVersionType?: CliVersionType;
   cliVersion?: string;
   cliVersionResolved?: string;
@@ -249,6 +254,8 @@ export interface SystemSettings {
   auto_followup_score_threshold?: number;
   deprecated_settings?: Record<string, string>;
   usage_tips_enabled?: boolean;
+  plugin_outbound_endpoint_limit?: number;
+  plugin_chat_destination_limit?: number;
   clean_branch_update_mode?: 'off' | 'failing_or_active' | 'all_open';
   auto_resolve_merge_conflicts?: boolean;
   /** Only users assigned to a task may start follow-up work on it. */

@@ -1,4 +1,4 @@
-import { executeWithExtensions } from '../../extensions/extensionLaunch.js';
+import { executeWithExtensions, isExtensionAgentLaunch } from '../../extensions/extensionLaunch.js';
 import { assertToolPolicySupported, openCodeToolPolicyArgs, withPromptOnlyToolPolicy } from '../agentToolPolicy.js';
 import { prepareAgentGitAccess, prepareAnalysisGitAccess } from '../agentGitAccess.js';
 import fs from 'fs';
@@ -12,7 +12,7 @@ import type { AgentRunSpec } from '../runtime/types.js';
 import { agentDockerImageExists } from '../../claude/docker/dockerImagePresence.js';
 import { verifyWorktreeStructure, verifyWorktreePostExecution, setWorktreeOwnership, UsageLimitError } from '../../claude/claudeHelpers.js';
 import { isAgentCapacityError } from '../agentCapacity.js';
-import { resolveConfigPath } from '../../config/configManager.js';
+import { resolveAgentLaunchConfigPath } from '../../config/agentConfigPaths.js';
 import { persistLlmLog, createLlmLogFromAnalysis, createLlmLogFromAgentExecution, buildTaskWorkRef, buildAnalysisWorkRef, formatUsageMetrics, resolveTaskLogAttribution } from '../../utils/llmLogger.js';
 import { buildAnalysisSafetySuffix, executeWithUsageTracking, type UsageTrackingMetrics } from './utils/index.js';
 import { attachComputeUsage } from '../runtime/computeUsage.js';
@@ -98,7 +98,7 @@ export class OpenCodeAgent implements Agent {
 
             const { result, usageMetrics } = await executeWithUsageTracking(
                 'opencode',
-                async () => runAgent(this.config, runSpec, { agentAlias: this.config.alias, extensionAgentLaunch: !!options.extensions, diagnostics: { provider: this.config.type, agent: this.config.id, configPath: this.config.configPath, credentials: this.config.envVars },
+                async () => runAgent(this.config, runSpec, { agentAlias: this.config.alias, extensionAgentLaunch: isExtensionAgentLaunch(options), diagnostics: { provider: this.config.type, agent: this.config.id, configPath: this.config.configPath, credentials: this.config.envVars },
                     // MCP tokens and stdio secrets reach the runtime through its process environment, by name only.
                     ...(toolPolicy && { extraEnvVars: openCodeToolPolicyArgs(toolPolicy).env }),
                     timeout: this.timeoutMs,
@@ -357,7 +357,7 @@ export class OpenCodeAgent implements Agent {
     }
 
     private createAnalysisConfigSnapshot(): string {
-        const sourceConfigPath = resolveConfigPath(this.config.configPath);
+        const sourceConfigPath = resolveAgentLaunchConfigPath(this.config);
         const snapshotPath = this.createAnalysisTempDir('config-');
         try {
             if (!this.isUsableAnalysisConfigPath(sourceConfigPath)) {
@@ -411,7 +411,7 @@ export class OpenCodeAgent implements Agent {
     private resolveAnalysisDataPath(): string | undefined {
         if (process.env.HOST_OPENCODE_DATA_DIR && !isManagedAgentConfigPath(this.config.configPath)) return undefined;
         if (this.config.envVars?.XDG_DATA_HOME) return undefined;
-        const sourceConfigPath = resolveConfigPath(this.config.configPath).replace(/\/+$/, '');
+        const sourceConfigPath = resolveAgentLaunchConfigPath(this.config).replace(/\/+$/, '');
         if (!sourceConfigPath.endsWith('/.config/opencode')) return undefined;
         return `${sourceConfigPath.slice(0, -'/.config/opencode'.length)}/.local/share/opencode`;
     }

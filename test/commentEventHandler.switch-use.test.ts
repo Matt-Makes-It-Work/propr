@@ -63,9 +63,10 @@ await mock.module('bullmq', {
                 getDelayed: mock.fn(async () => mockDelayedJobs),
                 getJobs: mock.fn(async () => [...mockActiveJobs, ...mockWaitingJobs, ...mockDelayedJobs]),
                 keys: { delayed: mockDelayedKey },
-                client: Promise.resolve({
+                toKey: () => mockDelayedKey,
+                getBackend: () => ({ client: Promise.resolve({
                     zscore: async (key: string, id: string) => key === mockDelayedKey && id in mockDelayedRunAt ? String(mockDelayedRunAt[id] * 0x1000) : null,
-                }),
+                }) }),
             };
         },
         QueueEvents: function QueueEvents() {
@@ -244,8 +245,8 @@ after(async () => {
 // Canonical models behind the bare aliases. Promoting a new default Claude
 // model retargets an alias, so the /switch and /use expectations read them from
 // here rather than repeating the ids.
-const CANONICAL_OPUS_MODEL = 'claude-opus-5-5';
-const CANONICAL_SONNET_MODEL = 'claude-sonnet-5-5';
+const CANONICAL_OPUS_MODEL = 'claude-opus-5-6';
+const CANONICAL_SONNET_MODEL = 'claude-sonnet-5-6';
 const CANONICAL_HAIKU_MODEL = 'claude-haiku-5-5';
 
 function createMockRedis() {
@@ -320,6 +321,37 @@ function assertOnlyDrainJobQueued(callIndex = 0) {
 }
 
 // ========== Tests ==========
+
+test('null-author PR comments are ignored before authorization, queue writes or edit withdrawal', async () => {
+    mockQueueAdd.mock.resetCalls();
+    mockOctokit.request.mock.resetCalls();
+    const remove = mock.fn(async () => {});
+    mockActiveJobs = [{ id: 'existing-comment-job', name: 'processPullRequestComment', data: {
+        pullRequestNumber: 42, repoOwner: 'testowner', repoName: 'testrepo',
+        comments: [{ id: 123, type: 'issue' }, { id: 123, type: 'review' }],
+    }, remove }];
+    mockWaitingJobs = []; mockDelayedJobs = [];
+    try {
+        for (const [eventType, event] of [
+            ['issue_comment', createPRCommentEvent('Please update the documentation.')],
+            ['pull_request_review_comment', createPRReviewCommentEvent('Please update the documentation.')],
+        ] as const) {
+            Object.assign(event.comment, { user: null, id: 123 });
+            const reprocess = mock.fn(async () => {});
+            const config = createTestConfig({ processCommentEvent: reprocess });
+            assert.deepEqual(await processCommentEvent(event, eventType, 'corr-no-author-create', config), { status: 'ignored', reason: 'filtered_author' });
+            await handleCommentEdited({ ...event, action: 'edited' } as typeof event, eventType, 'corr-no-author-edit', config);
+            assert.equal(config.redisClient.get.mock.callCount(), 0);
+            assert.equal(config.redisClient.set.mock.callCount(), 0);
+            assert.equal(config.redisClient.eval.mock.callCount(), 0);
+            assert.equal(reprocess.mock.callCount(), 0);
+        }
+        assert.equal(mockFilterCommentByAuthor.mock.callCount(), 0);
+        assert.equal(mockQueueAdd.mock.callCount(), 0);
+        assert.equal(mockOctokit.request.mock.callCount(), 0);
+        assert.equal(remove.mock.callCount(), 0);
+    } finally { mockActiveJobs = []; }
+});
 
 describe('commentEventHandler — automatic CI follow-up marker', () => {
     test('accepts the ProPR bot marker as a trigger and strips it from agent instructions', async () => {

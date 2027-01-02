@@ -11,6 +11,9 @@ import logger from '../../../utils/logger.js';
 import { logSpriteLeaseExpiry, readSpriteLeaseHolder, spriteLeaseExpiredError, SpriteLeaseExpired, SpriteLeaseReleased, type OwnedSpriteLease, type SpriteLeaseHolder } from './spritesLease.js';
 
 type Provider = Pick<SpritesClient, 'listAllSprites' | 'getSprite' | 'deleteSprite'>;
+
+/** How long an acknowledged delete may keep the Sprite visible before it counts as failed (tests shorten it). */
+export const spriteDeleteSettle = { ms: 20_000 };
 export type SpritePoolRedis = Pick<Redis, 'eval' | 'set' | 'get' | 'hsetnx' | 'hget' | 'hset' | 'hgetall'>;
 type Phase = 'idle' | 'inUse' | 'provisioning';
 type SpriteCreateFence = { retryAt: number };
@@ -96,6 +99,12 @@ local function countLogins()
     return logins
 end`;
 
+// The task pool size now (the Settings override, else PROPR_SPRITES_MAX or the default, within the token maximum) and the task Sprites counted.
+const capacityScript = `local meta, runners, setting = unpack(KEYS)
+${poolCapacity}
+local logins = countLogins()
+return {cap or -1, tokenCap or -1, redis.call('HLEN', runners) - logins, redis.call('GET', setting) or ''}`;
+
 const reserve = `local meta, runners, lease, waiting, deployment, setting = unpack(KEYS)
 local expectedMarker = ARGV[4]
 ${restoreMarker}
@@ -130,6 +139,8 @@ const removeRunner = `if redis.call('HDEL', KEYS[1], ARGV[1]) == 1 then
     end
     redis.call('HDEL', KEYS[3], 'create:' .. ARGV[1])`;
 const missing = `local phase = redis.call('HGET', KEYS[1], ARGV[1])
+local owner = redis.call('GET', KEYS[2])
+if ARGV[2] ~= '' and owner and owner ~= ARGV[2] then return 0 end
 if phase == 'idle' or phase == 'inUse' then
     ${removeRunner}
     redis.call('DEL', KEYS[2])
@@ -175,6 +186,17 @@ function isDeploymentMarker(value: unknown): value is string {
     return typeof value === 'string' && /^[0-9a-f]{16}$/.test(value);
 }
 
+async function listProviderSprites(provider: Provider, prefix: string) {
+    try { return await provider.listAllSprites(prefix); }
+    catch (error) {
+        // Retry logging may report the message and stack. Do not retain an
+        // SDK response body or cause, including when a pool's token expires.
+        const safe = new Error('Could not list Sprites with the configured token');
+        if (error instanceof Error && (error.name === 'AbortError' || error.name === 'TimeoutError')) safe.name = error.name;
+        throw safe;
+    }
+}
+
 async function deploymentMarker(redis: SpritePoolRedis, provider: Provider, env: NodeJS.ProcessEnv, key: string) {
     const digest = createHash('sha256').update(key).digest('hex').slice(0, 16);
     const file = path.join(env.DATA_DIR || path.join(process.cwd(), 'data'), 'sprites-deployment-' + digest);
@@ -191,7 +213,7 @@ async function deploymentMarker(redis: SpritePoolRedis, provider: Provider, env:
     if (!isDeploymentMarker(candidate)) throw new Error('Invalid persisted Sprite deployment marker');
     // A worker without a durable marker must not claim an organization with an
     // unrecognized deployment. A concurrent heartbeat may still restore its marker.
-    const unknownPrefixes = randomInstall ? (await provider.listAllSprites('propr-'))
+    const unknownPrefixes = randomInstall ? (await listProviderSprites(provider, 'propr-'))
         .flatMap(sprite => sprite.name.match(/^propr-[0-9a-f]{16}-/) ?? []) : [];
     const hasUnknownSprites = unknownPrefixes.length > 0;
     // A stable marker may have in-flight creates even when the provider listing is empty.
@@ -224,20 +246,33 @@ export class SpriteInventory {
     private constructor(
         private readonly redis: SpritePoolRedis,
         private readonly provider: Provider,
-        private readonly config: { key: string; prefix: string; marker: string; queueMinutes: number; orphanAgeMs: number; cap: number; tokenCap: number },
+        private readonly config: { key: string; prefix: string; marker: string; queueMinutes: number; orphanAgeMs: number; cap: number; tokenCap: number; rotatingCredentials: boolean },
         private disconnect?: () => void,
     ) {}
 
     get prefix() { return this.config.prefix; }
 
+    /**
+     * The task pool size every worker enforces (the Settings override, else `PROPR_SPRITES_MAX`, within
+     * `PROPR_SPRITES_TOKEN_MAX` less the login Sprite) and the task Sprites the pool counts now.
+     */
+    async capacity(): Promise<{ limit: number; source: string; used: number }> {
+        const [cap, tokenCap, used, override] = await this.redis.eval(capacityScript, 3, this.config.key, this.runners, spriteTaskPoolSizeKey(this.config.key)) as [number, number, number, string];
+        const limit = cap > 0 ? cap : this.config.cap;
+        const token = tokenCap > 0 ? tokenCap : this.config.tokenCap;
+        const configured = override ? `task pool size ${override} (Settings)` : `task pool size ${this.config.cap} (PROPR_SPRITES_MAX or the default)`;
+        const capped = override && Number(override) > limit ? `, capped at ${limit} by PROPR_SPRITES_TOKEN_MAX ${token} less the login Sprite` : '';
+        return { limit, source: configured + capped, used: Math.max(0, Number(used)) };
+    }
+
     get queueMinutes() { return this.config.queueMinutes; }
 
     async listTaskSprites() {
-        return (await this.provider.listAllSprites(this.prefix)).filter(sprite =>
+        return (await listProviderSprites(this.provider, this.prefix)).filter(sprite =>
             this.matches(sprite.name) && !sprite.name.startsWith(this.prefix + 'aux-'));
     }
 
-    static async open(provider: Provider, env: NodeJS.ProcessEnv, store?: SpritePoolRedis) {
+    static async open(provider: Provider, env: NodeJS.ProcessEnv, store?: SpritePoolRedis, rotatingCredentials = false) {
         const { poolSize: cap, tokenCap } = spriteCapacityConfig(env);
         const queueMinutes = positive(env.PROPR_SPRITES_QUEUE_TIMEOUT, 10, 'PROPR_SPRITES_QUEUE_TIMEOUT');
         const age = positive(env.PROPR_SPRITES_ORPHAN_AGE, 30, 'PROPR_SPRITES_ORPHAN_AGE') * 60_000;
@@ -253,10 +288,10 @@ export class SpriteInventory {
             // Stable across worker restarts and token rotation, unique even for two installs in one Fly org.
             const key = spritePoolKey(env.PROPR_INSTANCE_ID);
             const marker = await deploymentMarker(redis, provider, env, key);
-            const config = { key, cap, tokenCap, marker, queueMinutes, prefix: `propr-${marker}-`, orphanAgeMs: age };
+            const config = { key, cap, tokenCap, marker, queueMinutes, rotatingCredentials, prefix: `propr-${marker}-`, orphanAgeMs: age };
             const inventory = new SpriteInventory(redis, provider, config, () => owned?.disconnect());
             await redis.hset(key, 'cap', cap, 'tokenCap', tokenCap);
-            void inventory.sweep().catch(err => logger.warn({ err }, 'Sprite pool startup sweep failed'));
+            void inventory.sweep().catch(() => logger.warn('Sprite pool startup sweep failed'));
             return inventory;
         } catch (error) {
             owned?.disconnect();
@@ -312,7 +347,7 @@ export class SpriteInventory {
         if (typeof start === 'number') return { retryAt: start * 1000 };
         if (!Array.isArray(start)) return;
         const [generation, listedAt] = start as [string, number];
-        const listed = await this.provider.listAllSprites(this.prefix);
+        const listed = await listProviderSprites(this.provider, this.prefix);
         const present = new Set(listed.map(sprite => sprite.name).filter(name => this.matches(name)));
         const hasPrefix = listed.some(sprite => sprite.name.startsWith(this.prefix));
         const result = await this.redis.eval(publish, 2, key, this.runners, generation, listedAt, cap, hasPrefix ? 1 : 0, tokenCap, ...present);
@@ -426,15 +461,24 @@ export class SpriteInventory {
         await this.deleteConfirmed(name);
     }
 
+    // Sprites 2 deletes asynchronously: an acknowledged Sprite reads as `deleting` for a few
+    // seconds before it is gone, so confirm by polling instead of reading it once.
     private async deleteConfirmed(name: string) {
         let deleted = false;
         try {
             await this.provider.deleteSprite(name);
             deleted = true;
-            await this.provider.getSprite(name);
+            const deadline = Date.now() + spriteDeleteSettle.ms;
+            for (let wait = 250; ; wait = Math.min(wait * 2, 4_000)) {
+                await this.provider.getSprite(name);
+                if (Date.now() >= deadline) break;
+                await new Promise(resolve => setTimeout(resolve, Math.min(wait, Math.max(0, deadline - Date.now()))));
+            }
         } catch (error) {
             if (spriteGone(error)) return deleted;
-            throw error;
+            // Do not leak SDK response bodies. Errors outside this provider
+            // boundary (such as lease loss) retain their actual type/reason.
+            throw new Error('Could not confirm Sprite deletion');
         }
         throw new Error('Sprite still exists after deletion');
     }
@@ -458,7 +502,10 @@ export class SpriteInventory {
             if (phase === 'inUse' || phase === 'idle') {
                 try { await this.provider.getSprite(name); }
                 catch (error) {
-                    if (spriteGone(error)) await this.redis.eval(missing, 3, this.runners, this.lease(name), this.config.key, name);
+                    // A replacement token with narrower visibility may see another
+                    // worker's live Sprite as missing. Only its owning inventory can
+                    // remove that lease before expiry. Check ownership atomically.
+                    if (spriteGone(error)) await this.redis.eval(missing, 3, this.runners, this.lease(name), this.config.key, name, this.config.rotatingCredentials ? this.owner : '');
                 }
             } else await this.inspect(name, listing.listedAt);
         }

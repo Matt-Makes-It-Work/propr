@@ -14,7 +14,11 @@ import { isExportSecretName } from '../src/storage/databaseExportWorker.js';
 import { recoverExpiredExportLocks } from '../src/storage/databaseExportLease.js';
 const SQLite = createRequire(import.meta.url)('better-sqlite3');
 const allow = async () => {};
-async function fixture(t: test.TestContext) {
+const BLOCK_BYTES = 4096;
+async function fixture(t: test.TestContext, availableBytes = 2 * 1024 ** 3) {
+  // Exercise export admission independently of free space on the machine running the suite.
+  // SQLite, the export worker, and the filesystem operations themselves remain real.
+  t.mock.method(fs, 'statfs', async () => ({ bavail: Math.floor(availableBytes / BLOCK_BYTES), bsize: BLOCK_BYTES }));
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'database-export-'));
   const source = path.join(root, 'customer.sqlite');
   const db = new SQLite(source);
@@ -50,6 +54,8 @@ async function fixture(t: test.TestContext) {
   db.prepare('INSERT INTO extension_oauth_pending VALUES(?,?)').run('pending-state-hash', 'oauth-pkce-verifier-canary');
   db.prepare('INSERT INTO extension_oauth_audit(server_name, action, actor) VALUES(?,?,?)').run('documentation', 'connect', '1');
   db.prepare('INSERT INTO plugin_installations VALUES(?,?)').run('example-pack', JSON.stringify({ verbosity: 'quiet' }));
+  db.prepare('INSERT INTO plugin_secrets VALUES(?,?,?)').run('$runtime:sprites', 'active', 'sprite-current-sealed-canary');
+  db.prepare('INSERT INTO plugin_secrets VALUES(?,?,?)').run('$runtime:sprites', 'run:fixture', 'sprite-recovery-sealed-canary');
   db.prepare('INSERT INTO plugin_secrets VALUES(?,?,?)').run('example-pack', 'example-token', 'plugin-connection-secret-canary');
   db.prepare('INSERT INTO plugin_webhook_keys VALUES(?,?,?,?)').run('example-pack', 1, 'webhook-key-hash-canary', 'webhook-installation-key-canary');
   db.prepare('INSERT INTO plugin_audit(plugin_id, action, actor) VALUES(?,?,?)').run('example-pack', 'install', '1');
@@ -149,7 +155,7 @@ test('real WAL writer: coherent restorable customer database, integrity, metadat
       assert.equal(db.prepare('SELECT COUNT(*) AS n FROM plugin_secrets').get().n, 0);
       assert.equal(JSON.parse(db.prepare('SELECT settings FROM plugin_installations').get().settings).verbosity, 'quiet');
       assert.equal(db.prepare('SELECT action FROM plugin_audit').get().action, 'install');
-      assert.equal(data.includes(Buffer.from('plugin-connection-secret-canary')), false);
+      for (const canary of ['plugin-connection-secret-canary', 'sprite-current-sealed-canary', 'sprite-recovery-sealed-canary']) assert.equal(data.includes(Buffer.from(canary)), false);
       // The webhook installation key is the URL's unguessable segment: erased, so a restore gets a new one on first use.
       assert.equal(db.prepare('SELECT COUNT(*) AS n FROM plugin_webhook_keys').get().n, 0);
       assert.equal(data.includes(Buffer.from('webhook-installation-key-canary')), false);
@@ -215,12 +221,13 @@ test('ancestor replacement after admission is refused, cancellation releases adm
   assert.equal((await fs.readdir(path.join(f.root, 'exports'))).length, 0);
 });
 
-test('ENOSPC admission fails before creating an export job', async t => {
-  const f = await fixture(t);
-  t.mock.method(fs, 'statfs', async () => ({ bavail: 0, bsize: 4096 }));
-  await assert.rejects(f.start(), /Insufficient export space/);
-  assert.deepEqual(await fs.readdir(path.join(f.root, 'exports')), []);
-});
+for (const availableBytes of [0, 3 * 512 * 1024 ** 2 - BLOCK_BYTES]) {
+  test(`ENOSPC admission fails before creating an export job with ${availableBytes} bytes free`, async t => {
+    const f = await fixture(t, availableBytes);
+    await assert.rejects(f.start(), /Insufficient export space/);
+    assert.deepEqual(await fs.readdir(path.join(f.root, 'exports')), []);
+  });
+}
 
 test('download refuses hardlinked output and expired jobs', async t => {
   const f = await fixture(t); const job = await f.start(); await settled(f.exports, job.operationId);

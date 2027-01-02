@@ -110,6 +110,24 @@ describe('review input capacity resolution', () => {
         }).contextWindow, 200000);
     });
 
+    test('budgets both Claude 5.6 reviews for the pinned CLI and honors the 1M opt-out', () => {
+        for (const model of ['claude-opus-5-6', 'claude-sonnet-5-6']) {
+            const route = { agentType: 'claude', model, verifiedCliVersion: '2.1.357' };
+            for (const verifiedCliVersion of [undefined, 'unknown', '2.1.352']) {
+                const fallback = resolveReviewInputCapacity({ ...route, verifiedCliVersion });
+                assert.equal(fallback.contextWindow, 200000);
+                assert.equal(fallback.safeInputTokens, 148000);
+                assert.equal(fallback.source, 'fallback');
+            }
+            const capacity = resolveReviewInputCapacity(route);
+            assert.equal(capacity.source, 'runtime-verified');
+            assert.equal(capacity.contextWindow, 1000000);
+            assert.equal(resolveReviewInputCapacity({
+                ...route, runtimeEnv: { CLAUDE_CODE_DISABLE_1M_CONTEXT: '1' },
+            }).contextWindow, 200000);
+        }
+    });
+
     test('uses the verified Codex runtime window instead of the 1.05M catalog value', () => {
         const astra = resolveReviewInputCapacity({ agentType: 'codex', model: 'gpt-6-astra' });
         assert.equal(astra.source, 'runtime-verified');
@@ -119,14 +137,14 @@ describe('review input capacity resolution', () => {
         assert.equal(astra.safeInputTokens, 200800);
         assert.equal(astra.tokenizerProfile, 'openai-o200k');
 
-        // Codex 0.178.0 bundles GPT-6.1 Terra with a 500K default window.
+        // Codex 0.180.0 bundles GPT-6.1 Terra with a 500K default window.
         const terra = resolveReviewInputCapacity({ agentType: 'codex', model: 'gpt-6.1-terra' });
         assert.equal(terra.source, 'runtime-verified');
         assert.equal(terra.contextWindow, 500000);
         assert.equal(terra.runtimeOverheadReserve, 12000 + 50000);
         assert.equal(terra.safeInputTokens, 500000 - REVIEW_OUTPUT_TOKEN_RESERVE - 62000);
 
-        // Codex 0.178.0 bundles GPT-6.3 and GPT-6.2 Astra with the GPT-6 Astra
+        // Codex 0.180.0 bundles GPT-6.3 and GPT-6.2 Astra with the GPT-6 Astra
         // window and GPT-6.2 Sol and GPT-6.1 Sol with the 500K window of GPT-6.1 Terra.
         const astra63 = resolveReviewInputCapacity({ agentType: 'codex', model: 'gpt-6.3-astra' });
         assert.equal(astra63.source, 'runtime-verified');

@@ -13,10 +13,10 @@ import { getAuthenticatedOctokit, linkPRToPlanIssue } from '@propr/core';
 import { safeUpdateLabels } from '@propr/core';
 import { generateCompletionComment } from '@propr/core';
 import { redactSecrets } from '@propr/core';
-import { agentFailureLine, isUnfinishedRun, UNFINISHED_RUN_HEADLINE } from '@propr/shared';
+import { withGithubTaskBadge, agentFailureLine, isUnfinishedRun, UNFINISHED_RUN_HEADLINE } from '@propr/shared';
 import { validatePRCreation } from '@propr/core';
 import type { RepoValidationResult, PRValidationResult } from '@propr/core';
-import type { IssueJobData } from '@propr/core';
+import type { IssueJobData, IssuePublicationCheckpoint } from '@propr/core';
 import { createPullRequest, ensureEpicBaseBranchExists, type PostProcessingResult } from './issueJobHelpers.js';
 import { addPullRequestProcessingLabels, issuePullRequestLabels } from './pullRequestProcessingLabels.js';
 import { handleCreatedPlanIssuePR, handleNoCodeChanges } from './issueJobPostProcessingHelpers.js';
@@ -31,6 +31,7 @@ import { taskPageUrl } from './taskPageUrl.js';
 import { describeFailureCause } from './failureCause.js';
 import type { PostProcessingStep } from './postProcessingStep.js';
 import { formatErrorBlock, getErrorMessage, handlePostProcessingFailure } from './issueJobPostProcessingFailure.js';
+import { makeIssuePublicationCheckpoint, persistIssuePublication, protectCheckpointedResult, publicationCheckpointAfterDeferral } from './issuePublicationCheckpoint.js';
 
 type RepoValidation = RepoValidationResult;
 type PRValidation = PRValidationResult;
@@ -63,7 +64,7 @@ async function handleUnpublishableAgentFailure(options: {
     issueRef: IssueJobData;
     claudeResult: ClaudeCodeResponse;
     AI_PROCESSING_TAG: string;
-    correlatedLogger: Logger; taskId?: string;
+    correlatedLogger: Logger; taskId?: string; retainReservedWorktree?: boolean;
 }): Promise<PostProcessingResult> {
     const { octokit, issueRef, claudeResult, AI_PROCESSING_TAG, correlatedLogger, taskId } = options;
     const errorMessage = (claudeResult.error && agentFailureLine(claudeResult.error)) || 'The coding agent stopped before producing publishable work.';
@@ -83,13 +84,13 @@ async function handleUnpublishableAgentFailure(options: {
         number: issueRef.number,
         repoOwner: issueRef.repoOwner,
         repoName: issueRef.repoName,
-    }, { publishedAs: 'issue_comment', ...(taskId ? { taskUrl: taskPageUrl(taskId) } : {}) });
-    const replacementSection = await prepareProviderReplacement({ taskId, error: claudeResult.error ?? errorMessage, fromAgentExecution: true, terminationReason: resolveAgentTerminationReason(claudeResult) ?? null, correlatedLogger });
+    }, { publishedAs: 'issue_comment' });
+    const replacementSection = options.retainReservedWorktree ? '' : await prepareProviderReplacement({ taskId, error: claudeResult.error ?? errorMessage, fromAgentExecution: true, terminationReason: resolveAgentTerminationReason(claudeResult) ?? null, correlatedLogger });
     await octokit.request('POST /repos/{owner}/{repo}/issues/{issue_number}/comments', {
         owner: issueRef.repoOwner,
         repo: issueRef.repoName,
         issue_number: issueRef.number,
-        body: `❌ **AI processing failed before producing publishable work.**\n\n${formatFailureCause(errorMessage)}${formatErrorBlock('System Error', errorMessage)}${completionComment}${replacementSection}`,
+        body: withGithubTaskBadge(`❌ **AI processing failed before producing publishable work.**\n\n${formatFailureCause(errorMessage)}${formatErrorBlock('System Error', errorMessage)}${completionComment}${replacementSection}`, taskPageUrl(taskId)),
     });
 
     return { success: false, pr: null, updatedLabels: [], error: errorMessage };
@@ -103,7 +104,7 @@ async function handleUnpublishableAgentFailure(options: {
 async function settleUnpublishedOutcome(options: PostProcessOptions): Promise<PostProcessingResult | null> {
     const { octokit, issueRef, claudeResult, AI_PROCESSING_TAG, correlatedLogger, taskId } = options;
     if (!hasPublishableAgentWork(claudeResult)) {
-        return handleUnpublishableAgentFailure({ octokit, issueRef, claudeResult, AI_PROCESSING_TAG, correlatedLogger, taskId });
+        return handleUnpublishableAgentFailure({ octokit, issueRef, claudeResult, AI_PROCESSING_TAG, correlatedLogger, taskId, retainReservedWorktree: options.retainReservedWorktree });
     }
     if (!options.reportsBlockers) return null;
     return (await import('./issueJobBlocked.js')).settleReportedIssueBlocker(options);
@@ -114,7 +115,7 @@ type Octokit = {
 };
 
 export interface PostProcessOptions {
-    finishIssueUpdates?: FinishIssueUpdates;
+    finishIssueUpdates?: FinishIssueUpdates; retainReservedWorktree?: boolean;
     octokit: Octokit & Pick<Awaited<ReturnType<typeof getAuthenticatedOctokit>>, 'auth'>;
     issueRef: IssueJobData;
     worktreeInfo: WorktreeInfo;
@@ -137,6 +138,8 @@ export interface PostProcessOptions {
     issueUpdateCount?: number;
     /** Records a successfully published work branch for replacement attempts. */
     onBranchPushed?: () => Promise<void>;
+    /** Fences the pushed branch and rendered request before the first PR mutation. */
+    retainIssuePublication?: (saved: IssuePublicationCheckpoint) => Promise<void>;
     /** The task's starting commit, for the review digest. */
     diffBase?: string;
     /** `review` from the run's workflow snapshot. */
@@ -146,6 +149,7 @@ export interface PostProcessOptions {
 export interface PostProcessResult {
     commitResult: CommitResult | null;
     postProcessingResult: PostProcessingResult | null;
+    issuePublication?: IssuePublicationCheckpoint;
 }
 
 async function handleMissingCommit(options: PostProcessOptions): Promise<PostProcessingResult> {
@@ -164,7 +168,7 @@ async function handleMissingCommit(options: PostProcessOptions): Promise<PostPro
 
     return handleUnpublishableAgentFailure({
         octokit, issueRef, claudeResult, AI_PROCESSING_TAG,
-        correlatedLogger, taskId: options.taskId,
+        correlatedLogger, taskId: options.taskId, retainReservedWorktree: options.retainReservedWorktree,
     });
 }
 
@@ -173,6 +177,7 @@ async function openPullRequest(
     options: PostProcessOptions,
     commitResult: CommitResult,
     evidence: Awaited<ReturnType<typeof prepareVisualPreviewEvidence>>['evidence'],
+    publication: Pick<Parameters<typeof createPullRequest>[3], 'preparePublication' | 'confirmPublication'>,
 ): Promise<PostProcessingResult & { pr: NonNullable<PostProcessingResult['pr']> }> {
     const { octokit, issueRef, worktreeInfo, currentIssueData, claudeResult, modelName, repoValidation, PR_LABEL, correlatedLogger, taskId, stateManager } = options;
     // Check for cancellation before creating PR
@@ -184,9 +189,8 @@ async function openPullRequest(
         }
     }
 
-    // Self-heal a deleted epic base branch (e.g. after its Epic PR was
-    // closed) so the child PR isn't rejected with base "invalid" on rerun.
-    if (issueRef.baseBranch) {
+    const prepareBase = async () => {
+        if (!issueRef.baseBranch) return;
         await ensureEpicBaseBranchExists(octokit, {
             owner: issueRef.repoOwner,
             repo: issueRef.repoName,
@@ -194,7 +198,9 @@ async function openPullRequest(
             defaultBranch: repoValidation.repoData?.defaultBranch,
             correlatedLogger
         });
-    }
+    };
+    const { preparePublication, confirmPublication } = publication;
+    if (!preparePublication) await prepareBase();
 
     const result = await createPullRequest(
         octokit, issueRef, worktreeInfo,
@@ -213,6 +219,12 @@ async function openPullRequest(
             review: options.review,
             issueBody: currentIssueData.data.body,
             issueUpdateCount: options.issueUpdateCount,
+            confirmPublication,
+            ...(preparePublication && { preparePublication: async request => {
+                const checkpoint = await preparePublication(request);
+                await prepareBase();
+                return checkpoint;
+            } }),
         }
     );
     // Committed and pushed work without a pull request must never reach the success path.
@@ -231,6 +243,7 @@ export async function performPostProcessing(options: PostProcessOptions): Promis
     let postProcessingResult: PostProcessingResult | null = null;
     let preparedVisualPreview: Awaited<ReturnType<typeof prepareVisualPreviewEvidence>> | undefined;
     let step: PostProcessingStep | undefined;
+    let pendingPublication: Omit<IssuePublicationCheckpoint, 'retryAt'> | undefined;
 
     try {
         postProcessingResult = await settleUnpublishedOutcome(options);
@@ -280,12 +293,17 @@ export async function performPostProcessing(options: PostProcessOptions): Promis
         correlatedLogger.debug('Waiting for branch propagation...');
         await setTimeout(3000);
 
-        const openedPullRequest = await openPullRequest(options, commitResult, preparedVisualPreview.evidence);
-        postProcessingResult = openedPullRequest;
-        step = undefined;
-
+        const preparePublication = makeIssuePublicationCheckpoint(options, commitResult, saved => { pendingPublication = saved; });
+        const confirmPublication = async (prNumber: number) => {
+            if (!pendingPublication || !options.retainIssuePublication) return;
+            pendingPublication = { ...pendingPublication, pullRequestNumber: prNumber, unboundCreateRecovery: undefined };
+            await persistIssuePublication(options.retainIssuePublication, { ...pendingPublication, retryAt: 0 });
+        };
+        const openedPullRequest = await openPullRequest(options, commitResult, preparedVisualPreview.evidence, { preparePublication, confirmPublication });
+        postProcessingResult = protectCheckpointedResult(openedPullRequest, !!pendingPublication);
         // Publish the redirect before the done marker closes trigger-based intake.
         await handoffIssueUpdates(options, openedPullRequest.pr);
+        step = undefined;
         // Update plan issue status to 'under_review' now the PR exists
         await handleCreatedPlanIssuePR({ issueRef, currentIssueData, prNumber: openedPullRequest.pr.number, correlatedLogger, taskId });
 
@@ -295,9 +313,12 @@ export async function performPostProcessing(options: PostProcessOptions): Promis
         await autoAssignCompletedPullRequest(options, openedPullRequest);
 
     } catch (postProcessingError) {
+        const deferred = await publicationCheckpointAfterDeferral(step, pendingPublication, postProcessingError);
+        if (deferred) return { commitResult, postProcessingResult: null, issuePublication: deferred };
         // A user cancellation is not a failed step; the task is already cancelled.
         const failedStep = getErrorMessage(postProcessingError) === EXECUTION_ABORTED_MESSAGE ? undefined : step;
         postProcessingResult = await handlePostProcessingFailure(options, postProcessingError, { step: failedStep, commitResult });
+        postProcessingResult = protectCheckpointedResult(postProcessingResult, !!pendingPublication);
     } finally {
         try {
             await cleanupPreparedVisualPreviewEvidence(preparedVisualPreview);
@@ -398,7 +419,7 @@ export async function handlePRValidation(options: PRValidationOptions): Promise<
 }
 
 export interface CleanupOptions {
-    worktreeInfo: WorktreeInfo | undefined;
+    worktreeInfo: WorktreeInfo | undefined; retainReservedWorktree?: boolean;
     localRepoPath: string;
     claudeResult: ClaudeCodeResponse | null | undefined;
     postProcessingResult: PostProcessingResult | null;
@@ -409,7 +430,7 @@ export interface CleanupOptions {
 
 export async function cleanupWorktreeIfExists(options: CleanupOptions): Promise<void> {
     const { worktreeInfo, localRepoPath, claudeResult, postProcessingResult, jobId, issueRef, correlatedLogger } = options;
-    if (!worktreeInfo) return;
+    if (!worktreeInfo || options.retainReservedWorktree) return;
 
     try {
         const wasSuccessful = claudeResult?.success && postProcessingResult?.pr;
@@ -423,7 +444,7 @@ export async function cleanupWorktreeIfExists(options: CleanupOptions): Promise<
 }
 
 export interface FinalValidationOptions {
-    finishIssueUpdates?: FinishIssueUpdates;
+    finishIssueUpdates?: FinishIssueUpdates; retainReservedWorktree?: boolean;
     claudeResult: ClaudeCodeResponse | undefined;
     worktreeInfo: WorktreeInfo | undefined;
     issueRef: IssueJobData;
@@ -450,7 +471,7 @@ export async function performFinalValidation(options: FinalValidationOptions): P
     let resolvedPostProcessingResult = postProcessingResult;
 
     // A blocked run deliberately published nothing, so there is no pull request to find or recreate.
-    if (claudeResult?.success && worktreeInfo?.branchName && !postProcessingResult?.blocked) {
+    if (claudeResult?.success && worktreeInfo?.branchName && !postProcessingResult?.blocked && !postProcessingResult?.noUncheckedPrRecovery) {
         try {
             resolvedPostProcessingResult = await handlePRValidation({ ...options, claudeResult });
         } catch (validationError) {
@@ -463,6 +484,6 @@ export async function performFinalValidation(options: FinalValidationOptions): P
     if (!resolvedPostProcessingResult?.pr && (!commitResult || postProcessingResult?.pushFailure || postProcessingResult?.failedStep === 'push')) {
         await options.finishIssueUpdates?.(undefined);
     }
-    await cleanupWorktreeIfExists({ worktreeInfo, localRepoPath, claudeResult, postProcessingResult: resolvedPostProcessingResult, jobId, issueRef, correlatedLogger });
+    await cleanupWorktreeIfExists({ retainReservedWorktree: options.retainReservedWorktree, worktreeInfo, localRepoPath, claudeResult, postProcessingResult: resolvedPostProcessingResult, jobId, issueRef, correlatedLogger });
     return resolvedPostProcessingResult;
 }

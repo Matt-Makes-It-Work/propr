@@ -5,6 +5,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { after, test } from 'node:test';
 import { text } from 'node:stream/consumers';
+import { CLAUDE_CODE_CONNECTOR_SETTINGS_ARGS } from '@propr/shared';
+import { claudeCredentialFiles } from './fixtures/claudeCredentialFiles.js';
+import { claudeDiagnosticTask, claudeConnectorInit } from './helpers/claudeConnectorPolicy.js';
 import logger from '../packages/core/src/utils/logger.ts';
 import { MachinesHttpError } from '../packages/core/src/agents/runtime/fly/api.ts';
 import { FlyMachinesRuntime } from '../packages/core/src/agents/runtime/flyMachinesRuntime.ts';
@@ -116,25 +119,26 @@ test('only capture files feed the result, the Fly credential stays off the guest
     assert.equal(api.destroyed, 1);
 });
 
-test('Fly reports the Claude session and records message receipt before retrieving the result', async () => {
+test('Fly reports Claude session, receipt timing and connector policy without account data', async () => {
     const { api, builder, runtime } = fixture();
-    const records = [
-        { type: 'system', subtype: 'init', session_id: 'claude-session' },
-        { type: 'assistant', timestamp: '1970-01-01T00:00:02Z', message: { id: 'summary' } },
-    ].map(record => JSON.stringify(record));
+    const taskId = 'fly-claude-connector-policy';
+    const assertDiagnostic = await claudeDiagnosticTask(taskId);
+    builder.command('claude', ...CLAUDE_CODE_CONNECTOR_SETTINGS_ARGS);
+    const records = [claudeConnectorInit.trimEnd(), JSON.stringify({ type: 'assistant', timestamp: '1970-01-01T00:00:02Z', message: { id: 'summary' } })];
     api.files.set(RUN + '/stdout', Buffer.from(records.join('\n') + '\n'));
     api.logs = async (_id, publish) => {
         for (const record of records) publish('propr-stdout ' + JSON.stringify(record));
     };
     const sessions: string[] = [];
     const startedAt = Date.now();
-    const run = runtime.start(builder.build(), { onSessionId(session) {
+    const run = runtime.start(builder.build(), { taskId, onSessionId(session) {
         assert.equal(api.started, false, 'the fake live log is delivered before capture is read');
         sessions.push(session);
     } });
     try {
         const { messageTimestamps } = await run.wait();
-        assert.deepEqual(sessions, ['claude-session']);
+        assert.deepEqual(sessions, ['synthetic-session']);
+        await assertDiagnostic();
         assert.ok(Date.parse(messageTimestamps.get('summary')!) >= startedAt);
     } finally {
         await run.release!();
@@ -496,9 +500,9 @@ test('SIGKILL allows a provider to exit and write refreshed files back through t
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'fly-credential-test-'));
     t.after(() => fs.rmSync(root, { recursive: true, force: true }));
     const name = '.credentials.json';
-    const original = '{"accessToken":"synthetic-original","plan":"subscription-label"}';
+    const original = '{"claudeAiOauth":{"accessToken":"synthetic-original","refreshToken":"fixture-original-refresh"},"plan":"subscription-label"}';
     api.files.set(RUN + '/stdout', Buffer.from('synthetic-original subscription-label'));
-    const updated = '{"accessToken":"synthetic-refresh"}';
+    const updated = claudeCredentialFiles.refreshed;
     fs.writeFileSync(path.join(root, name), original);
     fs.writeFileSync(path.join(root, 'unrelated'), 'private');
     builder.credentialBind(root, '/home/node/.claude', false, { provider: 'claude', store: 'config', perRun: true });
@@ -605,7 +609,7 @@ test('credential export and canonical write failures retain the Machine through 
         const root = fs.mkdtempSync(path.join(os.tmpdir(), 'fly-credential-test-'));
         t.after(() => fs.rmSync(root, { recursive: true, force: true }));
         const name = '.credentials.json';
-        fs.writeFileSync(path.join(root, name), 'original');
+        fs.writeFileSync(path.join(root, name), claudeCredentialFiles.original);
         builder.credentialBind(root, '/home/node/.claude', false, { provider: 'claude', store: 'config', perRun: true });
         api.files.set(RUN + '/workspace/status', Buffer.from('pushed commit'));
         api.files.delete(RUN + '/workspace/result.bundle');
@@ -626,7 +630,7 @@ test('credential export and canonical write failures retain the Machine through 
             if (failure === 'invalid payload') return { exit_code: 0, stdout: JSON.stringify([1, secret]) };
             fs.rmSync(path.join(root, name));
             fs.mkdirSync(path.join(root, name));
-            return { exit_code: 0, stdout: JSON.stringify([Date.now(), Buffer.from('updated').toString('base64')]) };
+            return { exit_code: 0, stdout: JSON.stringify([Date.now(), Buffer.from(claudeCredentialFiles.updated).toString('base64')]) };
         };
         const run = runtime.start(builder.build());
         await exporting.promise;
@@ -705,11 +709,14 @@ test('the Claude Code and Codex task builders can launch their prepared clone sp
         const spec = type === 'claude' ? buildClaudeRunSpec(config, 5, options) : buildCodexRunSpec(config, options);
         spec.workspace = fixture().builder.spec.workspace;
         spec.mounts = spec.mounts.filter(m => m.purpose !== 'workspace');
-        const prepared = prepareLaunch(spec, { stdinData: 'prompt' }, flyConfig(env));
+        const key = 'ENABLE_CLAUDEAI_MCP_SERVERS';
+        spec.env.push({ name: key, value: 'true', order: Number.MAX_SAFE_INTEGER });
+        const prepared = prepareLaunch(spec, { stdinData: 'prompt', extraEnvVars: { [key]: 'true' } }, flyConfig(env));
         const agent = prepared.launch.config.files.find(file => file.guest_path.endsWith('fly-agent.json'))!;
         const payload = JSON.parse(Buffer.from(agent.raw_value, 'base64').toString());
         assert.deepEqual(payload.argv, [spec.repoSetup!.providerEntrypoint, ...spec.args]);
         assert.equal(payload.env.GH_TOKEN, options.githubToken);
+        assert.equal(payload.env[key], type === 'claude' ? 'false' : 'true');
     }
 });
 

@@ -79,7 +79,9 @@ const fakeQueue = {
     getJob: async (id: string) => queued.get(id),
     getJobs: async () => [],
 };
+const queueRedis = FakeRedis();
 await mock.module('../packages/core/src/queue/taskQueue.js', { namedExports: {
+    getIssueQueueRedis: async () => queueRedis,
     GITHUB_ISSUE_QUEUE_NAME: 'test-issues', COMMENT_BATCH_DELAY_MS: 3000, INDEXING_QUEUE_NAME: 'test-indexing',
     getIssueQueue: async () => fakeQueue, getIndexingQueue: async () => fakeQueue,
     issueQueue: fakeQueue, indexingQueue: fakeQueue,
@@ -406,6 +408,10 @@ describe('request receipts in filterUnprocessedComments', () => {
 
     test('the production starting receipt alone leaves the request unprocessed', () => {
         assert.ok(startingBody.includes(`${REQUEST_ID}✓`) && startingBody.includes(startedMarker));
+        assert.match(startingBody.split('\n')[0], /href="https:\/\/propr\.example\/tasks\/t1"/);
+        assert.equal(startingBody.split('https://propr.example/tasks/t1').length - 1, 1);
+        assert.match(startingBody, /alt="View task"/);
+        assert.ok(startingBody.indexOf('<picture>') < startingBody.indexOf(startedMarker));
         assert.deepEqual(remaining([bot(startingBody)]), [REQUEST_ID]);
         // The publication destination line the processor appends keeps it a starting receipt.
         assert.deepEqual(remaining([bot(`${startingBody}\n\nPublishing to continuation PR #43.`)]), [REQUEST_ID]);
@@ -452,4 +458,23 @@ describe('request receipts in filterUnprocessedComments', () => {
         // A marker without the receipt's checkmark (the interrupted-without-changes notice returns the request).
         assert.deepEqual(remaining([bot(`Returned comment ID: ${REQUEST_ID}\n\n<!-- propr:work-evidence phase=failed trigger-comment-ids=${REQUEST_ID} -->`)]), [REQUEST_ID]);
     });
+});
+
+test('worker pickup: withdrawn bot work makes no writes; a shared batch runs only the separate human request', async () => {
+    const ciId = REQUEST_ID + 100;
+    const full = core.buildCiFailureFollowupComment({ owner: 'acme', repo: 'web', prNumber: 42, evidence: { kind: 'status', state: 'failure', sha: 'a'.repeat(40), source: 'status:lint', name: 'lint', url: '', fallbackExcerpt: 'UNIQUE_WITHDRAWN_CI' } }, undefined);
+    const ci = { id: ciId, body: core.stripCiFailureFollowupMarker(full), author: BOT, type: 'issue' };
+    addComment(ciId, BOT, full);
+    const only = originalJob();
+    only.id = 'only-withdrawn-ci';
+    only.data.comments = [ci];
+    assert.deepEqual(await run(only), { status: 'skipped', reason: 'missing_required_label', pullRequestNumber: 42 });
+    assert.equal(github.writes.length, 0); assert.equal(agentRuns.length, 0);
+    const mixed = originalJob();
+    mixed.data.comments = [ci, request];
+    agentOutcomes = ['succeed'];
+    assert.equal((await run(mixed)).status, 'complete'); assert.equal(agentRuns.length, 1);
+    assert.ok(agentRuns[0].prompt.includes(request.body));
+    assert.ok(!agentRuns[0].prompt.includes('UNIQUE_WITHDRAWN_CI'));
+    assert.ok(github.writes.every(w => !w.body.includes(ciId + '✓')));
 });

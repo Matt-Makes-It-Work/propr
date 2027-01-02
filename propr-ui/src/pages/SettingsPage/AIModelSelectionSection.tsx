@@ -1,5 +1,8 @@
 import { getModelDisplayName } from '../../utils/modelDisplay';
-import React from 'react';
+import { reservedAccountAlias } from '@propr/shared';
+import { savedSelectionLabel } from '../../utils/accountGroupLabel';
+import UnavailableSelectionOption from '../../components/ui/UnavailableSelectionOption';
+import React, { useContext } from 'react';
 // CI trigger
 import { Brain, ClipboardCheck, Cpu } from 'lucide-react';
 import { DEFAULT_REVIEW_GUIDANCE } from '@propr/shared';
@@ -11,13 +14,13 @@ import {
   buildContextAnalysisOptions,
   buildPlanGenerationOptions,
   buildPrReviewOptions,
-  buildImplementationAgentOptions,
-  getModelLabel
+  buildImplementationAgentOptions
 } from './modelSelectionHelpers';
 import { buildReasoningLevelSelectOptions, formatReasoningLevelOption } from './reasoningLevelOptions';
 import ReviewContextSettings from './ReviewContextSettings';
 import { pathWithActiveHostedTunnelFlow } from '../../config/runtimeConfig';
 import { SettingsCheckboxField, SettingsField, SettingsSection } from './SettingsLayout';
+import { REVIEW_PANEL_SIZE_ANCHOR, REVIEW_PANEL_SIZE_FIELD, SettingsFieldJumpContext } from './settingsFieldJump';
 import { SETTINGS_CONTROL } from './settingsStyles';
 
 interface AIModelSelectionSettings {
@@ -50,7 +53,7 @@ interface AIModelSelectionSectionProps {
   catalogAgents?: InstanceCatalogAgent[];
   onSettingChange: (e: React.ChangeEvent<HTMLSelectElement | HTMLInputElement>) => void;
   onReviewPromptChange: (e: React.ChangeEvent<HTMLTextAreaElement>) => void;
-  onReviewPromptBlur: () => void;
+  onReviewPromptBlur: React.FocusEventHandler<HTMLTextAreaElement>;
   onReviewContextEnabledChange: (enabled: boolean) => void;
   onReviewContextBudgetPercentChange: (percent: number) => void;
   onReviewContextBudgetPercentCommit: (percent: number) => void;
@@ -74,6 +77,8 @@ const NoAgentsMessage = ({ label }: { label: string }) => (
     page first.
   </p>
 );
+
+const hasChoices = (available: boolean, value?: string | null) => available || !!value;
 
 const AIModelSelectionSection: React.FC<AIModelSelectionSectionProps> = ({
   settings,
@@ -126,13 +131,14 @@ const AIModelSelectionSection: React.FC<AIModelSelectionSectionProps> = ({
           htmlFor="default_agent_alias"
           helperText="The agent used for code implementation tasks when no specific agent is specified."
         >
-          {hasEnabledAgents ? (
+          {hasChoices(hasEnabledAgents, settings.default_agent_alias) ? (
             <select
               id="default_agent_alias"
               value={settings.default_agent_alias}
               onChange={(e) => onDefaultAgentChange(e.target.value)}
               className={SETTINGS_CONTROL}
             >
+              <UnavailableSelectionOption value={settings.default_agent_alias} options={implementationAgentOptions} />
               {implementationAgentOptions.map(opt => (
                 <option key={opt.value} value={opt.value}>
                   {opt.label}{opt.isRecommended ? ' (recommended)' : ''}
@@ -172,7 +178,7 @@ const AIModelSelectionSection: React.FC<AIModelSelectionSectionProps> = ({
           htmlFor="planner_context_model"
           helperText="Used for matching prompts to relevant files using semantic analysis."
         >
-          {hasEnabledAgents ? (
+          {hasChoices(hasEnabledAgents, settings.planner_context_model) ? (
             <select
               id="planner_context_model"
               name="planner_context_model"
@@ -181,6 +187,7 @@ const AIModelSelectionSection: React.FC<AIModelSelectionSectionProps> = ({
               className={SETTINGS_CONTROL}
             >
               <option value="">Select a model...</option>
+              <UnavailableSelectionOption value={settings.planner_context_model} options={contextAnalysisOptions} />
               {contextAnalysisOptions.map(opt => (
                 <option key={opt.value} value={opt.value}>
                   {opt.label}{opt.isRecommended ? ' (recommended)' : ''}
@@ -197,7 +204,7 @@ const AIModelSelectionSection: React.FC<AIModelSelectionSectionProps> = ({
           htmlFor="planner_generation_model"
           helperText="Used for generating detailed implementation plans from context."
         >
-          {hasEnabledAgents ? (
+          {hasChoices(hasEnabledAgents, settings.planner_generation_model) ? (
             <select
               id="planner_generation_model"
               name="planner_generation_model"
@@ -206,6 +213,7 @@ const AIModelSelectionSection: React.FC<AIModelSelectionSectionProps> = ({
               className={SETTINGS_CONTROL}
             >
               <option value="">Select a model...</option>
+              <UnavailableSelectionOption value={settings.planner_generation_model} options={planGenerationOptions} />
               {planGenerationOptions.map(opt => (
                 <option key={opt.value} value={opt.value}>
                   {opt.label}{opt.isRecommended ? ' (recommended)' : ''}
@@ -247,7 +255,7 @@ const AIModelSelectionSection: React.FC<AIModelSelectionSectionProps> = ({
           htmlFor="summarization_model"
           helperText="Used for repository indexing and, when enabled under Experimental → Opt-in features, dashboard AI summaries."
         >
-          {hasEnabledAgents ? (
+          {hasChoices(hasEnabledAgents, summarizationSettings.agent_alias) ? (
             <select
               id="summarization_model"
               value={summarizationSettings.agent_alias}
@@ -255,6 +263,7 @@ const AIModelSelectionSection: React.FC<AIModelSelectionSectionProps> = ({
               className={SETTINGS_CONTROL}
             >
               <option value="">Select a model...</option>
+              <UnavailableSelectionOption value={summarizationSettings.agent_alias} options={summarizationOptions} />
               {summarizationOptions.map(opt => (
                 <option key={opt.value} value={opt.value}>
                   {opt.label}{opt.isRecommended ? ' (recommended)' : ''}
@@ -271,7 +280,7 @@ const AIModelSelectionSection: React.FC<AIModelSelectionSectionProps> = ({
           htmlFor="summarization_fallback_model"
           helperText="Used once for a summarization batch when the primary model is quota-limited."
         >
-          {hasEnabledAgents ? (
+          {hasChoices(hasEnabledAgents, summarizationSettings.fallback_agent_alias) ? (
             <select
               id="summarization_fallback_model"
               value={summarizationSettings.fallback_agent_alias || ''}
@@ -280,7 +289,7 @@ const AIModelSelectionSection: React.FC<AIModelSelectionSectionProps> = ({
             >
               <option value="">No fallback model</option>
               {fallbackSummarizationOptions.map(opt => (
-                <option key={opt.value} value={opt.value}>
+                <option key={opt.value} value={opt.value} disabled={!opt.enabled}>
                   {opt.label}{opt.isRecommended ? ' (recommended)' : ''}
                 </option>
               ))}
@@ -301,7 +310,7 @@ const AIModelSelectionSection: React.FC<AIModelSelectionSectionProps> = ({
           htmlFor="pr_review_model"
           helperText="The model used to review pull requests and provide feedback."
         >
-          {hasEnabledAgents ? (
+          {hasChoices(hasEnabledAgents, settings.pr_review_model) ? (
             <select
               id="pr_review_model"
               name="pr_review_model"
@@ -310,6 +319,7 @@ const AIModelSelectionSection: React.FC<AIModelSelectionSectionProps> = ({
               className={SETTINGS_CONTROL}
             >
               <option value="">Use default agent model</option>
+              <UnavailableSelectionOption value={settings.pr_review_model} options={prReviewOptions} />
               {prReviewOptions.map(opt => (
                 <option key={opt.value} value={opt.value}>
                   {opt.label}{opt.isRecommended ? ' (recommended)' : ''}
@@ -361,7 +371,7 @@ const AIModelSelectionSection: React.FC<AIModelSelectionSectionProps> = ({
           htmlFor="analysis_model_fast"
           helperText="Used by /review to gather repository context before the review."
         >
-          {hasAgents ? (
+          {hasChoices(hasAgents, settings.analysis_model_fast) ? (
             <select
               id="analysis_model_fast"
               name="analysis_model_fast"
@@ -370,6 +380,7 @@ const AIModelSelectionSection: React.FC<AIModelSelectionSectionProps> = ({
               className={SETTINGS_CONTROL}
             >
               <option value="">Select a model...</option>
+              <UnavailableSelectionOption value={settings.analysis_model_fast} options={modelOptions} />
               {enabledOptions.length > 0 && (
                 <optgroup label="Enabled agents">
                   {enabledOptions.map(opt => (
@@ -401,45 +412,45 @@ function buildFallbackSummarizationOptions(
   catalogOptions: ReturnType<typeof buildAllModelOptions>
 ): ReturnType<typeof buildSummarizationOptions> {
   if (!fallbackValue || options.some(opt => opt.value === fallbackValue)) return options;
+  const unavailableGroup = reservedAccountAlias(fallbackValue.split(':')[0]);
   const selectedOption = allOptions.find(opt => opt.value === fallbackValue) || {
     value: fallbackValue,
-    label: catalogOptions.find(opt => opt.value === fallbackValue)?.label ?? savedModelLabel(fallbackValue),
-    enabled: true
+    label: (catalogOptions.find(opt => opt.value === fallbackValue)?.label ?? savedSelectionLabel(fallbackValue)) + (unavailableGroup ? " (unavailable)" : ""),
+    enabled: !unavailableGroup
   };
   return [selectedOption, ...options];
 }
 
-/** A display name for a saved `alias:model` value whose agent is no longer listed. */
-function savedModelLabel(value: string): string {
-  const separator = value.indexOf(':');
-  return separator > 0 ? getModelLabel(value.slice(0, separator), value.slice(separator + 1)) : value;
-}
-
-function ReviewPanelToggle({
-  usePanel,
-  panelSize,
-  onSettingChange,
-}: {
+function ReviewPanelToggle({ usePanel, panelSize, onSettingChange }: {
   usePanel: boolean;
   panelSize: number;
   onSettingChange: (e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement>) => void;
 }) {
+  const jump = useContext(SettingsFieldJumpContext);
+  const params = new URLSearchParams(typeof window === 'undefined' ? '' : window.location.search);
+  params.set('tab', 'ultrafix');
+  const href = pathWithActiveHostedTunnelFlow(`/settings?${params}#${REVIEW_PANEL_SIZE_ANCHOR}`, typeof window === 'undefined' ? '' : window.location.hostname);
   return (
-    <>
-      <SettingsCheckboxField
-        id="pr_review_use_panel"
-        name="pr_review_use_panel"
-        label="Use multi-agent review panel"
-        helperText="Run plain /review commands with multiple distinct reviewers using the configured review panel (reviewer count, pool, and author exclusion)."
-        checked={usePanel}
-        onChange={onSettingChange}
-      />
+    <SettingsCheckboxField
+      id="pr_review_use_panel"
+      name="pr_review_use_panel"
+      label="Use multi-agent review panel"
+      helperText="Run plain /review commands with multiple distinct reviewers using the configured review panel (reviewer count, pool, and author exclusion)."
+      checked={usePanel}
+      onChange={onSettingChange}
+    >
       {usePanel && panelSize < 2 && (
-        <p className="max-w-2xl text-[12px] leading-5 text-amber-700">
-          Reviewers per cycle is currently set to 1 under Ultrafix settings. Set it to 2 or more to run a multi-agent panel on /review.
+        <p className="mt-1.5 max-w-2xl text-[12px] leading-5 text-amber-700 [overflow-wrap:anywhere]">
+          Reviewers per cycle is currently set to 1. Set it to 2 or more in{' '}
+          <a href={href} className="font-medium underline underline-offset-2 hover:text-amber-900 focus-visible:outline-teal-600"
+            onClick={event => {
+              if (event.button === 0 && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey && jump?.(REVIEW_PANEL_SIZE_FIELD)) event.preventDefault();
+            }}>
+            Ultrafix &amp; escalation → Reviewers per cycle
+          </a>{' '}to run a multi-agent panel on /review.
         </p>
       )}
-    </>
+    </SettingsCheckboxField>
   );
 }
 

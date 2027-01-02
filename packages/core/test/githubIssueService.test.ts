@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict';
-import { test } from 'node:test';
+import { after, test } from 'node:test';
+import { closeConnection } from '../src/db/connection.js';
 import { createGitHubIssue } from '../src/services/githubIssueService.js';
+
+// A rejected creation is logged through the shared connection, which would keep the run alive.
+after(() => closeConnection());
 
 const noopLogger = {
   info() {},

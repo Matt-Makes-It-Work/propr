@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { after, describe, mock, test } from 'node:test';
 import type { Job } from 'bullmq';
 import type { Logger } from 'pino';
-import type { AutomationRunState } from '@propr/shared';
+import { DOT_AUTOMATION_REFUSAL, type AutomationRunState } from '@propr/shared';
 import type { AgentRunJobData, AgentTaskOptions, StoredAgentDefinition, StoredAgentRun } from '@propr/core';
 
 const {
@@ -105,6 +105,9 @@ function harness(options: { run?: StoredAgentRun; execute?: (options: AgentTaskO
       current = { ...current, actionTaskId, actingMutationsPending: true };
       return current;
     },
+    failUnclaimedAction: (_runId, reason) => current.actionTaskId === null
+      ? transitionRun(_runId, ['acting'], 'failed', { failureReason: reason })
+      : Promise.resolve(null),
     validateDefinition: async () => null,
     stateManager: () => ({
       createTaskStateIfAbsent: record('create'),
@@ -158,6 +161,36 @@ function harness(options: { run?: StoredAgentRun; execute?: (options: AgentTaskO
 }
 
 describe('processAgentActionJob', () => {
+  test('a Dot route in the real worker registry fails without an action claim, cost gate, workspace, or grant', async () => {
+    const { AgentRegistry } = await import('@propr/core');
+    for (const claimedDuringResolution of [false, true]) {
+      const h = harness();
+      const getAccess = mock.fn(h.deps.getGitHubAccess!);
+      const claimAction = mock.fn(h.deps.claimAction!);
+      const gate = mock.fn(h.deps.gate!);
+      const stub = mock.method(AgentRegistry, 'getInstance', () => ({
+        ensureInitialized: async () => {
+          if (claimedDuringResolution) await h.deps.claimAction!('run-1', TASK_ID);
+        },
+        getAgentByAlias: (alias: string) => alias === 'claude' ? { config: { type: 'dot' }, executeTask: h.executeTask } : undefined,
+      } as unknown as ReturnType<typeof AgentRegistry.getInstance>));
+      try {
+        const { resolveAgent: _unused, ...deps } = h.deps;
+        const outcome = await createAgentActionProcessor({ ...deps, getGitHubAccess: getAccess, claimAction, gate })(actionJob());
+        assert.equal(outcome.status, claimedDuringResolution ? 'skipped' : 'failed');
+        assert.equal(h.run().failureReason, claimedDuringResolution ? null : DOT_AUTOMATION_REFUSAL);
+        assert.equal(h.run().actionTaskId, claimedDuringResolution ? TASK_ID : null);
+        assert.deepEqual(h.stateCalls, []);
+        assert.deepEqual(h.grants.requested, []);
+        assert.equal(getAccess.mock.callCount(), 0);
+        assert.equal(claimAction.mock.callCount(), 0);
+        assert.equal(gate.mock.callCount(), 0);
+        assert.equal(h.prepareWorkspace.mock.callCount(), 0);
+        assert.equal(h.executeTask.mock.callCount(), 0);
+      } finally { stub.mock.restore(); }
+    }
+  });
+
   test('an acting run executes with the report and the ProPR MCP server, then completes with its summary', async () => {
     const h = harness();
     const result = await createAgentActionProcessor(h.deps)(actionJob());
@@ -366,6 +399,28 @@ describe('processAgentActionJob', () => {
     assert.match(h.run().failureReason ?? '', /unreachable/);
     assert.equal(h.executeTask.mock.callCount(), 0);
     assert.equal(h.cleanup.mock.callCount(), 1);
+  });
+
+  test('the action grant is planned for the agent\'s runner list and its configuration, so it skips a runner placement refuses for them', async () => {
+    const h = harness();
+    const agentConfig = { type: 'claude' as const, alias: 'claude', cliVersionType: 'specific' as const, cliVersion: '0.0.1-not-pinned' };
+    h.deps.resolveAgent = async () => ({ agent: { executeTask: h.executeTask } as never, alias: 'claude', model: 'opus', runtime: 'sprites,docker', agentConfig });
+    const request = mock.fn(async (_runId: string, phase: 'report' | 'action') => ({ grantId: 'grant-1', phase, url: 'http://api:4000/api/mcp', token: 'mcp-secret', expiresAt: NOW + 60_000, scopes: ['read'] }));
+    h.deps.mcpGrants = { request, revoke: async () => ({ revoked: true, grantId: 'grant-1', calls: 1, mutatingOperations: 0 }) };
+    await createAgentActionProcessor(h.deps)(actionJob());
+    assert.deepEqual(request.mock.calls[0].arguments, ['run-1', 'action', { runtime: 'sprites,docker', agentConfig }]);
+  });
+
+  test('the action grant is planned for the library items the definition adds explicitly, with the action phase\'s write authorization', async () => {
+    const h = harness({ run: actingRun({ definitionSnapshot: definition({ extensions: { servers: ['operator-tool'], skills: [] } }) }) });
+    const agentConfig = { type: 'claude' as const, alias: 'claude', cliVersionType: 'default' as const };
+    h.deps.resolveAgent = async () => ({ agent: { executeTask: h.executeTask } as never, alias: 'claude', model: 'opus', runtime: 'sprites,docker', agentConfig });
+    const request = mock.fn(async (_runId: string, phase: 'report' | 'action') => ({ grantId: 'grant-1', phase, url: 'http://api:4000/api/mcp', token: 'mcp-secret', expiresAt: NOW + 60_000, scopes: ['read'] }));
+    h.deps.mcpGrants = { request, revoke: async () => ({ revoked: true, grantId: 'grant-1', calls: 1, mutatingOperations: 0 }) };
+    await createAgentActionProcessor(h.deps)(actionJob());
+    assert.deepEqual(request.mock.calls[0].arguments, ['run-1', 'action', {
+      runtime: 'sprites,docker', agentConfig, extensions: { servers: ['operator-tool'], skills: [], repositories: ['acme/web', 'acme/api'], allowWrite: true },
+    }]);
   });
 
   test('the acting prompt permits merging only when the definition asks and the grant holds the merge scope', async () => {

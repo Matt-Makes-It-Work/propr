@@ -7,6 +7,53 @@
  */
 /* eslint-disable */
 
+/** Add a runner of an installed provider plugin's type. */
+export interface AddProviderRunnerRequest {
+  id: string;
+  plugin: string;
+  provider: string;
+  /** The provider's settings, keys as in its manifest. */
+  settings?: {
+    [key: string]: string | number | boolean;
+  };
+  maxMachines: number;
+  minWarm?: number;
+  runsPerMachine?: number;
+  idleSeconds?: number;
+  joinTimeoutSeconds?: number;
+  limit?: number;
+}
+
+/** Add a remote runner. */
+export interface AddRemoteRunnerRequest {
+  name: string;
+  /** Runner id; generated when omitted. */
+  id?: string;
+  kind?: "remote" | "ephemeral";
+  labels?: string[];
+  /** Enrolment token lifetime in seconds; default 3600 (one hour), at most one day. */
+  expiresInSeconds?: number;
+  /** `user@host` filled into the SSH form of the join command. */
+  sshTarget?: string;
+  /** The URL the runner dials; default PROPR_RUNNER_INSTANCE_URL, else API_PUBLIC_URL. */
+  instanceUrl?: string;
+}
+
+/** The new runner and how its machine joins. */
+export interface AddRemoteRunnerResponse {
+  runner: RunnerStatus | null;
+  join: {
+    /** The one-time enrolment token. Shown only in this response. */
+    token: string;
+    expiresAt: string;
+    instanceUrl: string;
+    /** `propr runner join <url> --token <token> --no-connect && propr runner install`, run on the machine. */
+    command: string;
+    /** The same over SSH, with the token in the remote command's environment. */
+    sshCommand: string;
+  };
+}
+
 /** Registered execution runtime capabilities, active runtime selections, and Fly.io beta notice state for the caller. */
 export interface AgentExecutionCapabilitySummary {
   defaultRuntime: string;
@@ -21,6 +68,8 @@ export interface AgentExecutionCapabilitySummary {
     mcpPrivateNetwork: boolean;
     mcpReachableUrl: boolean;
     mcpReverseForward: boolean;
+    /** ProPR MCP reaches the run over a forward on a remote runner connection. */
+    mcpRunnerForward?: boolean;
     /** Configuration guidance when agent runs cannot reach ProPR MCP. */
     mcpUnavailable?: string;
     reattach: boolean;
@@ -33,6 +82,10 @@ export interface AgentExecutionCapabilitySummary {
     };
     agentTypes: string[];
     cliVersion: "selectable" | "pinned" | "image";
+    /** By agent type, why the portable existing-config path cannot resolve on this runtime. */
+    existingConfigRefusals?: {
+      [key: string]: string;
+    };
   }>;
   agents: {
     id: string;
@@ -66,7 +119,7 @@ export interface AgentRunAdmissionAgent {
   tasks: AgentRunAdmissionTask[];
 }
 
-/** The stored admission configuration compared with the configured global limit and generation. The admission protocol prefix is checked; the Docker daemon identity is neither shown nor compared. */
+/** The stored admission configuration compared with the configured global limit and generation. The admission protocol is checked; runner identities (Docker daemon IDs) are neither shown nor compared. */
 export interface AgentRunAdmissionConfiguration {
   /** current: compatible protocol; the stored limit and generation equal the configured ones. uninitialized: nothing stored yet; the first admission stores the configured ones. pending_generation: compatible protocol and the configured generation is higher; the next admission attempt fences and removes every older reservation, then switches. mismatch: incompatible protocol, same generation with another limit, a lower generation, or an unreadable stored record; every launch is refused. A higher generation resolves limit/generation mismatches only within a compatible protocol. For incompatible protocols, draining and raising the generation are insufficient: follow "Rolling restarts with mixed versions" in the agent-run capacity operations docs. Drain with the existing version, stop every execution process, confirm Redis holders and physical Docker work are empty, then reset only the admission configuration key; never clear holder records to force an upgrade. missing: nothing stored while holder records remain; every launch is refused. */
   status: "current" | "uninitialized" | "pending_generation" | "mismatch" | "missing";
@@ -111,6 +164,8 @@ export interface AgentRunAdmissionReport {
     unavailable?: string;
   };
   agents: AgentRunAdmissionAgent[];
+  /** Holders and waiters per runner, from the same ledger as `agents`. */
+  runners: AgentRunAdmissionRunner[];
   spritePool?: {
     cap: number;
     inUse: number;
@@ -145,6 +200,31 @@ export interface AgentRunAdmissionReport {
   subscriptionUsage: string;
 }
 
+/** Admission state of one runner. Every runner shares the one global limit and the agent ceilings. */
+export interface AgentRunAdmissionRunner {
+  /** Runner id (`docker`, `sprites`, `fly-machines` or an operator-defined runner). */
+  runner: string;
+  /** The runner's operator limit; null = global limit only. */
+  limit: number | null;
+  /** What the limit is compared with: executions on this runner, except nested executions charged under a parent on the same runner. */
+  inUse: number;
+  holders: AgentRunAdmissionStateCounts;
+  nested: {
+    total: number;
+    chargedUnderParent: number;
+    countedAgainstLimit: number;
+  };
+  waiting: AgentRunAdmissionWaitingCounts;
+  /** The runner's connection (remote runners); absent when the runners could not be read. */
+  connection?: "connected" | "disconnected" | "pending" | "revoked" | "not_applicable";
+  /** The lower of the inferred and the operator limit; null when neither bounds the runner. */
+  effectiveLimit?: number | null;
+  /** Why launches wait on this runner, one sentence per reason with its count. */
+  waitReasons: string[];
+  /** Tasks running or waiting on this runner that the caller may see. */
+  tasks: AgentRunAdmissionTask[];
+}
+
 /** What the default agent runtime can enforce. Admission refuses a run whose spec needs a capability its runtime lacks. */
 export interface AgentRunAdmissionRuntime {
   /** Default agent runtime (an agent's own `runtime` setting can select another, checked the same way at launch). */
@@ -160,6 +240,8 @@ export interface AgentRunAdmissionRuntime {
     mcpPrivateNetwork: boolean;
     /** Runs can reach ProPR MCP at a reachable URL with a per-run token (the fallback without private networking). */
     mcpReachableUrl: boolean;
+    /** Runs on a remote runner reach ProPR MCP over a forward on the runner connection to the internal API. */
+    mcpRunnerForward?: boolean;
     reattach: boolean;
   };
   network: {
@@ -181,7 +263,7 @@ export interface AgentRunAdmissionRuntime {
   };
   mcp: {
     /** How runs granted ProPR MCP reach it on this runtime. */
-    transport: "private-network" | "reachable-url" | "ssh-reverse-forward" | "unavailable";
+    transport: "private-network" | "reachable-url" | "ssh-reverse-forward" | "runner-forward" | "unavailable";
     reason: string;
   };
   /** Whether runs on this runtime can capture visual previews. */
@@ -212,8 +294,10 @@ export interface AgentRunAdmissionStateCounts {
 export interface AgentRunAdmissionTask {
   taskId: string;
   alias: string | null;
+  /** The runner the execution runs (or will run) on. */
+  runner?: string;
   state: "reserved" | "running" | "draining" | "recovering" | "waiting";
-  waitReason?: "global_limit" | "alias_limit" | "recovering" | "starting";
+  waitReason?: "global_limit" | "alias_limit" | "runner_limit" | "recovering" | "starting";
   nested: boolean;
   since?: string;
 }
@@ -225,10 +309,30 @@ export interface AgentRunAdmissionWaitingCounts {
   globalLimit: number;
   /** Waiting because the agent's own ceiling is full. */
   agentCeiling: number;
+  /** Waiting because the runner's own limit is full. */
+  runnerLimit: number;
   /** Waiting until an unconfirmed holder is removed. */
   recovering: number;
   /** Registered; first admission reply still pending. */
   starting: number;
+}
+
+/** Change only one agent’s runner preference. */
+export interface AgentRuntimeUpdate {
+  /** A runner id, a comma-separated list, or an array in preference order. IDs are trimmed, lowercased and deduplicated. */
+  runtime: string | string[];
+}
+
+/** The normalized preference saved for the agent. */
+export interface AgentRuntimeUpdated {
+  success: true;
+  alias: string;
+  runtime: string | string[];
+}
+
+/** The exact advertised revision to apply. */
+export interface ApplyModelCatalog {
+  revision: string;
 }
 
 /** Users that can be assigned to issues and pull requests of a repository. */
@@ -291,10 +395,16 @@ export interface CostExport {
   /** `all` or `owner/repo`. */
   repository: string;
   /** The grouping dimensions, in column order. */
-  group_by: Array<"day" | "repository" | "agent" | "model" | "reasoning_level" | "execution_type" | "outcome">;
+  group_by: Array<"day" | "repository" | "agent" | "model" | "reasoning_level" | "execution_type" | "outcome" | "runner" | "compute_cost_source">;
   /** Ascending by each dimension in column order; unrecorded values last. */
   rows: CostRow[];
   totals: CostFigures;
+  /** Per-runner compute totals, by runner id. */
+  runners?: RunnerCostRow[];
+  /** Idle cost of every runner billed while idle; null in a repository-scoped export or when no such runner has a known hourly rate. */
+  idle_cost_usd?: number | null;
+  /** Compute cost is the list price of the measured usage, not the provider's invoice. */
+  compute_cost_note?: string;
 }
 
 /** Execution, task, token and cost totals. */
@@ -312,6 +422,15 @@ export interface CostFigures {
   cache_read_input_tokens: number;
   /** Recorded cost in USD; null when no execution in the row recorded a cost. */
   cost_usd: number | null;
+  /** Executions whose runtime reported compute usage. */
+  compute_runs?: number;
+  /** Sandbox wall time of those executions. */
+  compute_wall_time_ms?: number;
+  compute_queue_ms?: number | null;
+  /** Null when no execution in the row measured CPU. */
+  compute_cpu_seconds?: number | null;
+  /** Compute cost: the list price of the measured usage, not the provider's invoice. Null when no execution in the row was priced. */
+  compute_cost_usd?: number | null;
 }
 
 /** One group of recorded executions. */
@@ -330,6 +449,10 @@ export interface CostRow {
   execution_type?: string | null;
   /** Present when grouped by outcome. */
   outcome?: "success" | "failed";
+  /** Runner the run was placed on (the runtime kind for built-in runners). Present when grouped by it; null when unrecorded. */
+  runner?: string | null;
+  /** Where the compute cost came from: `runtime`, `provider_price`, `runner_rate` or `rate_table`; null when the run was not priced. Present when grouped by it; null when unrecorded. */
+  compute_cost_source?: string | null;
   /** Agent executions in the row. */
   executions: number;
   /** Distinct tasks with at least one execution in the row. */
@@ -343,6 +466,15 @@ export interface CostRow {
   cache_read_input_tokens: number;
   /** Recorded cost in USD; null when no execution in the row recorded a cost. */
   cost_usd: number | null;
+  /** Executions whose runtime reported compute usage. */
+  compute_runs?: number;
+  /** Sandbox wall time of those executions. */
+  compute_wall_time_ms?: number;
+  compute_queue_ms?: number | null;
+  /** Null when no execution in the row measured CPU. */
+  compute_cpu_seconds?: number | null;
+  /** Compute cost: the list price of the measured usage, not the provider's invoice. Null when no execution in the row was priced. */
+  compute_cost_usd?: number | null;
 }
 
 export interface CreatePlannerDraftRequest {
@@ -479,6 +611,61 @@ export interface DesktopPairingTicket {
   /** Client-chosen generation that identifies this credential. */
   credentialGeneration: string;
 }
+
+/** Private settings for administrators who manage agents. */
+export interface DotWakeEmailSettings {
+  enabled: boolean;
+  /** A single Dot email address, or an empty string when disabled. */
+  recipient: string;
+  /** Enabled monitored repositories. */
+  repositories: string[];
+  /** Explicit pins per repository, including inactive connections. Missing or empty means use all eligible connections. */
+  repoRouting: {
+    [key: string]: {
+      connectionId: string;
+      generation: string;
+    }[];
+  };
+  /** Currently eligible Dot worker connections; names and email addresses do not authorize a worker. */
+  workers: Array<{
+    enabled: boolean;
+    /** A single Dot email address, or an empty string when disabled. */
+    recipient: string;
+    connectionId: string;
+    generation: string;
+    label: string;
+    /** Most recent successful work check on this registration, not a live availability signal. */
+    lastCheckedAt: string | null;
+  }>;
+  /** The server has relay settings; this is not a delivery check. */
+  relayConfigured: boolean;
+  /** The configured sender address, without credentials. */
+  sender: string | null;
+}
+
+/** Set a repository route, name a worker, or change optional email wake-up preferences. */
+export type DotWakeEmailUpdate = {
+  enabled: boolean;
+  /** A single Dot email address, or an empty string when disabled. */
+  recipient: string;
+} | {
+  enabled: boolean;
+  /** A single Dot email address, or an empty string when disabled. */
+  recipient: string;
+  connectionId: string;
+  generation: string;
+  label: string;
+} | {
+  repository: string;
+  connections: {
+    connectionId: string;
+    generation: string;
+  }[];
+  expectedConnections?: {
+    connectionId: string;
+    generation: string;
+  }[];
+};
 
 /** A refused queue action. */
 export interface EpicQueueActionError {
@@ -873,6 +1060,21 @@ export interface ExtensionSelection {
   revision: number;
 }
 
+/** Bounded current local task state for requested, visible repository runs. Missing entries are unverified. */
+export interface FeedTaskStates {
+  states: Array<{
+    anchorId: string;
+    repository: string;
+    headId: string;
+    status: string;
+    prNumber: number | null;
+    issueNumber: number | null;
+    merged: boolean;
+    planIssueStatus: string | null;
+    reviewOutcome: "clean" | "findings" | "reviewer_failed" | null;
+  }>;
+}
+
 /** What a rollback from the running version does to the database. */
 export type FlyRollbackDatabase = {
   kind: "compatible";
@@ -1261,13 +1463,19 @@ export interface InstanceRepositoryInventory {
 
 /** The Sprites this instance created, from the Sprites organization of its token. */
 export interface InstanceSprites {
-  /** A Sprites token (`SPRITES_TOKEN` or `PROPR_SPRITES_TOKEN`) is set on this instance. */
+  /** A Sprites token is configured in Settings or in the environment. */
   configured: boolean;
+  tokenSource?: "settings" | "environment" | "none";
+  /** A previously verified fallback changed or was removed. A new credential needs verification before use. */
+  fallbackChanged?: "changed" | "removed";
   /** Name prefix of this instance's Sprites; null until the agent pool has a marker. */
   prefix: string | null;
   count: number;
   /** Pool Sprites running an agent or being provisioned; these block removal. */
   busy: number;
+  version?: 1 | 2;
+  /** The version could not be read. `version` is omitted; do not assume Sprites 1. */
+  versionUnavailable?: true;
   capacity?: SpriteCapacity;
   sprites: Array<{
     /** Starts with the instance prefix `propr-<marker>-`. */
@@ -1416,6 +1624,36 @@ export interface McpSetup {
   }>;
 }
 
+/** Catalog available to coding-agent model selectors. No account selections are changed. */
+export interface ModelCatalogStatus {
+  installed: {
+    source: "bundled" | "downloaded";
+    revision: string;
+    changedAt: string | null;
+    reconciledWithBundled?: boolean;
+    agents: {
+      [key: string]: Array<{
+        id: string;
+        name: string;
+        shortName: string;
+        shortAlias: string;
+        githubLabel: string;
+        contextWindow: string;
+        maxTokens: number;
+        openRouterId: string;
+        lifecycle: "active" | "legacy";
+        minAgentVersion?: string;
+        cliEffort?: boolean;
+      }>;
+    };
+  };
+  available: {
+    revision: string;
+    changedAt: string;
+  } | null;
+  check: "current" | "available" | "unavailable";
+}
+
 export interface NotificationUnreadCount {
   unreadCount: number;
 }
@@ -1465,12 +1703,14 @@ export interface PlanIssueSpend {
   issueNumber: number;
   repository: string;
   prNumber: number | null;
-  /** Implementation attempts plus the work on the issue's pull request. */
+  /** Implementation attempts plus the work on the issue's pull request, model and compute cost. */
   totalUsd: number;
-  /** Every implementation attempt, retries and provider replacements included. */
+  /** Model cost of every implementation attempt, retries and provider replacements included. */
   implementationUsd: number;
-  /** Follow-ups, `/fix`, reviews, Ultrafix cycles and merge-conflict resolution on the issue's pull request. */
+  /** Model cost of follow-ups, `/fix`, reviews, Ultrafix cycles and merge-conflict resolution on the issue's pull request. */
   pullRequestUsd: number;
+  /** Compute cost of the issue's runs: the list price of their measured sandbox usage, not the provider's invoice. */
+  computeUsd: number;
   taskCount: number;
 }
 
@@ -1558,22 +1798,28 @@ export interface PlanResumeRefusal {
 /** What a plan has cost so far, in USD. */
 export interface PlanSpend {
   draftId: string;
-  /** Planning plus implementation plus pull request work. */
+  /** Planning plus implementation plus pull request work plus the compute cost of the plan's runs. The plan spend ceiling counts this total. */
   totalUsd: number;
   breakdown: {
     /** Plan generation and refinement. */
     planningUsd: number;
+    /** Model cost of implementation attempts. */
     implementationUsd: number;
-    /** Work on the plan issues' pull requests and on the epic pull request. */
+    /** Model cost of work on the plan issues' pull requests and on the epic pull request. */
     pullRequestsUsd: number;
+    /** Compute cost of the plan's runs: the list price of their measured sandbox usage, not the provider's invoice. Runs on a runner with no known rate add nothing; idle runner cost is never included. */
+    computeUsd: number;
   };
   /** Per plan issue, in publication order. */
   issues: PlanIssueSpend[];
-  /** Reviews and fixes of the epic pull request itself; included in `pullRequestsUsd`. */
+  /** Reviews and fixes of the epic pull request itself. */
   epicPullRequest: {
     /** Null when the plan has no epic pull request known to ProPR. */
     prNumber: number | null;
+    /** Model cost; included in `pullRequestsUsd`. */
     totalUsd: number;
+    /** Compute cost; included in `breakdown.computeUsd`. */
+    computeUsd: number;
     taskCount: number;
   };
   /** True when a linked task is still running or has a run whose cost was not recorded: the total is a lower bound. */
@@ -1685,6 +1931,12 @@ export interface PluginActivityResponse {
   deliveries: PluginDelivery[];
 }
 
+export interface PluginChatDestinationCreateRequest {
+  name: string;
+  /** Write-only HTTPS webhook URL on the provider’s documented hosts and path; never returned. */
+  url: string;
+}
+
 export interface PluginCommandWriteRequest {
   /** Allow this command to use write access. */
   allowed: boolean;
@@ -1750,7 +2002,7 @@ export interface PluginDetailResponse {
       category: "messaging" | "issue-tracking" | "observability" | "deployment" | "context" | "other";
       homepage: string;
       permissions: Array<{
-        name: "events.read" | "tasks.read" | "tasks.create" | "issues.read" | "issues.create" | "issues.comment" | "pull_requests.read" | "pull_requests.comment" | "labels.write" | "repositories.read" | "notifications.send";
+        name: "events.read" | "tasks.read" | "tasks.create" | "tasks.followup" | "issues.read" | "issues.create" | "issues.comment" | "pull_requests.read" | "pull_requests.comment" | "labels.write" | "repositories.read" | "notifications.send" | "runners.provision";
         description: string;
       }>;
       connections: Array<{
@@ -1766,6 +2018,8 @@ export interface PluginDetailResponse {
         };
         /** true on a token or signing_secret connection: enabling waits for it. false on an oauth connection: an optional sign-in. Absent: a token is required when a contributed MCP server uses it, an oauth connection is needed when a contributed server signs in with it. */
         required?: boolean;
+        /** A token connection the plugin verifies against its service when it is saved: the name of its check handler. */
+        check?: string;
         /** How the plugin's handlers send a token connection: `Authorization: Bearer <token>` (bearer, the default), `Authorization: <token>` (raw) or `Authorization: Basic <base64 of token>` (basic, with the token entered as `<user>:<secret>`). */
         authorization?: "bearer" | "raw" | "basic";
         [key: string]: unknown;
@@ -1815,7 +2069,33 @@ export interface PluginDetailResponse {
           name: string;
           description: string;
           /** How ProPR verifies the webhook's requests. */
-          scheme: "hmac-sha256" | "slack-v0" | "token-header";
+          scheme: "hmac-sha256" | "slack-v0" | "token-header" | "discord-ed25519";
+        }>;
+        /** Runner providers: machines the plugin can start (billable, and receiving repository and agent credentials) that run the ProPR runner. */
+        runnerProviders: Array<{
+          /** Named by a provider-backed runner definition (kind `plugin`, `settings.provider`). */
+          id: string;
+          name: string;
+          description?: string;
+          /** host: a machine with Docker running the long-lived runner, holding several runs. ephemeral: a container or sandbox from the agent image running one run. */
+          mode: "host" | "ephemeral";
+          /** What an administrator fills in for a runner of this type, saved as `provider.<key>` runner settings. */
+          settings: {
+            type: "object";
+            properties: {
+              [key: string]: {
+                [key: string]: unknown;
+              };
+            };
+            required: string[];
+          };
+          /** Runner capabilities the provider's service adds or removes. */
+          capabilities: {
+            add: Array<"restricted-network" | "runtime-packages" | "catalog-mcp">;
+            remove: Array<"restricted-network" | "runtime-packages" | "catalog-mcp">;
+          };
+          /** Runs on this provider's machines are priced through its price handler. */
+          priced: boolean;
         }>;
       };
     } | null;
@@ -1832,7 +2112,7 @@ export interface PluginDetailResponse {
       };
       /** Repositories (`owner/repo`) the plugin is limited to; null for all repositories. */
       repositories: string[] | null;
-      grantedPermissions: Array<"events.read" | "tasks.read" | "tasks.create" | "issues.read" | "issues.create" | "issues.comment" | "pull_requests.read" | "pull_requests.comment" | "labels.write" | "repositories.read" | "notifications.send">;
+      grantedPermissions: Array<"events.read" | "tasks.read" | "tasks.create" | "tasks.followup" | "issues.read" | "issues.create" | "issues.comment" | "pull_requests.read" | "pull_requests.comment" | "labels.write" | "repositories.read" | "notifications.send" | "runners.provision">;
       /** Per package server: who acknowledged that its secret variables are readable inside the task container, and for which package, version and variable names. */
       acknowledgements: {
         [key: string]: {
@@ -1859,16 +2139,50 @@ export interface PluginDetailResponse {
       /** Who set the value; for an `oauth` connection, who configured its pre-registered client. */
       setBy?: string;
       setAt?: number;
+      /** For a stored token whose connection has a check: whether the service accepted it when it was saved, or why it could not be verified (the service was unreachable, or there was nothing to check it against yet). A token the service rejects is refused, not stored. */
+      check?: {
+        status: "verified" | "unverified";
+        reason?: string;
+        at: number;
+      };
+      /** For the stored token of a plugin with runner providers: the newest refusal (HTTP 401 or 403) of a machine call made after the token was saved. Runs and logins on its runners fail until the token is replaced. */
+      refused?: {
+        /** The provider error, never the token. */
+        reason: string;
+        at: number;
+        /** The provider-backed runner whose machine call was refused. */
+        runner: string;
+      };
     }>;
     /** The current manifest asks for permissions or secret acknowledgements not yet approved; the plugin keeps its old grant. */
     needsApproval: boolean;
-    pendingPermissions: Array<"events.read" | "tasks.read" | "tasks.create" | "issues.read" | "issues.create" | "issues.comment" | "pull_requests.read" | "pull_requests.comment" | "labels.write" | "repositories.read" | "notifications.send">;
+    pendingPermissions: Array<"events.read" | "tasks.read" | "tasks.create" | "tasks.followup" | "issues.read" | "issues.create" | "issues.comment" | "pull_requests.read" | "pull_requests.comment" | "labels.write" | "repositories.read" | "notifications.send" | "runners.provision">;
     pendingAcknowledgements: {
       server: string;
       package: string;
       version: string;
       secretEnv: string[];
     }[];
+    /** Stable IDs and names of additional Slack, Discord or Teams destinations; their URLs are never returned. */
+    chatWebhookDestinations?: {
+      destinations: {
+        id: string;
+        name: string;
+      }[];
+      limit: number;
+    };
+    /** Configured outbound endpoints; signing secrets are never returned. */
+    outboundWebhookEndpoints?: {
+      endpoints: {
+        id: string;
+        url: string;
+        events: string[];
+        repositories: string[];
+        hasSigningSecret: boolean;
+      }[];
+      eventOptions: string[];
+      limit: number;
+    };
     /** Why enabling is refused right now; empty when it can be enabled. */
     enableBlockers: string[];
     /** The managed extension library items and automation templates the plugin contributes; items are null until the plugin is installed. */
@@ -1996,6 +2310,22 @@ export interface PluginOAuthStartResponse {
   server: string;
 }
 
+export interface PluginOutboundEndpointCreateRequest {
+  url: string;
+  events: string[];
+  repositories: string[];
+  /** Write-only signing secret; never returned. */
+  signingSecret: string;
+}
+
+export interface PluginOutboundEndpointEditRequest {
+  url: string;
+  events: string[];
+  repositories: string[];
+  /** Omit to keep the current signing secret. Never returned. */
+  signingSecret?: string;
+}
+
 export interface PluginRepositoriesRequest {
   /** owner/repo names; null or an empty list for all repositories. */
   repositories: string[] | null;
@@ -2048,7 +2378,7 @@ export interface PluginView {
     category: "messaging" | "issue-tracking" | "observability" | "deployment" | "context" | "other";
     homepage: string;
     permissions: Array<{
-      name: "events.read" | "tasks.read" | "tasks.create" | "issues.read" | "issues.create" | "issues.comment" | "pull_requests.read" | "pull_requests.comment" | "labels.write" | "repositories.read" | "notifications.send";
+      name: "events.read" | "tasks.read" | "tasks.create" | "tasks.followup" | "issues.read" | "issues.create" | "issues.comment" | "pull_requests.read" | "pull_requests.comment" | "labels.write" | "repositories.read" | "notifications.send" | "runners.provision";
       description: string;
     }>;
     connections: Array<{
@@ -2064,6 +2394,8 @@ export interface PluginView {
       };
       /** true on a token or signing_secret connection: enabling waits for it. false on an oauth connection: an optional sign-in. Absent: a token is required when a contributed MCP server uses it, an oauth connection is needed when a contributed server signs in with it. */
       required?: boolean;
+      /** A token connection the plugin verifies against its service when it is saved: the name of its check handler. */
+      check?: string;
       /** How the plugin's handlers send a token connection: `Authorization: Bearer <token>` (bearer, the default), `Authorization: <token>` (raw) or `Authorization: Basic <base64 of token>` (basic, with the token entered as `<user>:<secret>`). */
       authorization?: "bearer" | "raw" | "basic";
       [key: string]: unknown;
@@ -2113,7 +2445,33 @@ export interface PluginView {
         name: string;
         description: string;
         /** How ProPR verifies the webhook's requests. */
-        scheme: "hmac-sha256" | "slack-v0" | "token-header";
+        scheme: "hmac-sha256" | "slack-v0" | "token-header" | "discord-ed25519";
+      }>;
+      /** Runner providers: machines the plugin can start (billable, and receiving repository and agent credentials) that run the ProPR runner. */
+      runnerProviders: Array<{
+        /** Named by a provider-backed runner definition (kind `plugin`, `settings.provider`). */
+        id: string;
+        name: string;
+        description?: string;
+        /** host: a machine with Docker running the long-lived runner, holding several runs. ephemeral: a container or sandbox from the agent image running one run. */
+        mode: "host" | "ephemeral";
+        /** What an administrator fills in for a runner of this type, saved as `provider.<key>` runner settings. */
+        settings: {
+          type: "object";
+          properties: {
+            [key: string]: {
+              [key: string]: unknown;
+            };
+          };
+          required: string[];
+        };
+        /** Runner capabilities the provider's service adds or removes. */
+        capabilities: {
+          add: Array<"restricted-network" | "runtime-packages" | "catalog-mcp">;
+          remove: Array<"restricted-network" | "runtime-packages" | "catalog-mcp">;
+        };
+        /** Runs on this provider's machines are priced through its price handler. */
+        priced: boolean;
       }>;
     };
   } | null;
@@ -2130,7 +2488,7 @@ export interface PluginView {
     };
     /** Repositories (`owner/repo`) the plugin is limited to; null for all repositories. */
     repositories: string[] | null;
-    grantedPermissions: Array<"events.read" | "tasks.read" | "tasks.create" | "issues.read" | "issues.create" | "issues.comment" | "pull_requests.read" | "pull_requests.comment" | "labels.write" | "repositories.read" | "notifications.send">;
+    grantedPermissions: Array<"events.read" | "tasks.read" | "tasks.create" | "tasks.followup" | "issues.read" | "issues.create" | "issues.comment" | "pull_requests.read" | "pull_requests.comment" | "labels.write" | "repositories.read" | "notifications.send" | "runners.provision">;
     /** Per package server: who acknowledged that its secret variables are readable inside the task container, and for which package, version and variable names. */
     acknowledgements: {
       [key: string]: {
@@ -2157,16 +2515,50 @@ export interface PluginView {
     /** Who set the value; for an `oauth` connection, who configured its pre-registered client. */
     setBy?: string;
     setAt?: number;
+    /** For a stored token whose connection has a check: whether the service accepted it when it was saved, or why it could not be verified (the service was unreachable, or there was nothing to check it against yet). A token the service rejects is refused, not stored. */
+    check?: {
+      status: "verified" | "unverified";
+      reason?: string;
+      at: number;
+    };
+    /** For the stored token of a plugin with runner providers: the newest refusal (HTTP 401 or 403) of a machine call made after the token was saved. Runs and logins on its runners fail until the token is replaced. */
+    refused?: {
+      /** The provider error, never the token. */
+      reason: string;
+      at: number;
+      /** The provider-backed runner whose machine call was refused. */
+      runner: string;
+    };
   }>;
   /** The current manifest asks for permissions or secret acknowledgements not yet approved; the plugin keeps its old grant. */
   needsApproval: boolean;
-  pendingPermissions: Array<"events.read" | "tasks.read" | "tasks.create" | "issues.read" | "issues.create" | "issues.comment" | "pull_requests.read" | "pull_requests.comment" | "labels.write" | "repositories.read" | "notifications.send">;
+  pendingPermissions: Array<"events.read" | "tasks.read" | "tasks.create" | "tasks.followup" | "issues.read" | "issues.create" | "issues.comment" | "pull_requests.read" | "pull_requests.comment" | "labels.write" | "repositories.read" | "notifications.send" | "runners.provision">;
   pendingAcknowledgements: {
     server: string;
     package: string;
     version: string;
     secretEnv: string[];
   }[];
+  /** Stable IDs and names of additional Slack, Discord or Teams destinations; their URLs are never returned. */
+  chatWebhookDestinations?: {
+    destinations: {
+      id: string;
+      name: string;
+    }[];
+    limit: number;
+  };
+  /** Configured outbound endpoints; signing secrets are never returned. */
+  outboundWebhookEndpoints?: {
+    endpoints: {
+      id: string;
+      url: string;
+      events: string[];
+      repositories: string[];
+      hasSigningSecret: boolean;
+    }[];
+    eventOptions: string[];
+    limit: number;
+  };
   /** Why enabling is refused right now; empty when it can be enabled. */
   enableBlockers: string[];
   /** The managed extension library items and automation templates the plugin contributes; items are null until the plugin is installed. */
@@ -2239,7 +2631,7 @@ export interface PluginWebhooksResponse {
   webhooks: Array<{
     name: string;
     description: string;
-    scheme: "hmac-sha256" | "slack-v0" | "token-header";
+    scheme: "hmac-sha256" | "slack-v0" | "token-header" | "discord-ed25519";
     /** `/api/plugins/<installation key>/hooks/<name>`. The key is unguessable: treat the URL as a secret. */
     path: string;
     /** The full URL; null when the instance has no public base URL. */
@@ -2365,6 +2757,84 @@ export interface ProprUpdateStatus {
   } | null;
 }
 
+/** Opt in or out for this provider only. */
+export interface ProviderAccountGroupToggle {
+  enabled: boolean;
+}
+
+/** Enabled native groups and structural model coverage, not live quota. */
+export interface ProviderAccountGroups {
+  providers: Array<"codex" | "claude" | "antigravity" | "grok" | "opencode" | "vibe" | "pi">;
+  coverage: {
+    codex?: {
+      accountIds: string[];
+      models: {
+        [key: string]: number;
+      };
+    };
+    claude?: {
+      accountIds: string[];
+      models: {
+        [key: string]: number;
+      };
+    };
+    antigravity?: {
+      accountIds: string[];
+      models: {
+        [key: string]: number;
+      };
+    };
+    grok?: {
+      accountIds: string[];
+      models: {
+        [key: string]: number;
+      };
+    };
+    opencode?: {
+      accountIds: string[];
+      models: {
+        [key: string]: number;
+      };
+    };
+    vibe?: {
+      accountIds: string[];
+      models: {
+        [key: string]: number;
+      };
+    };
+    pi?: {
+      accountIds: string[];
+      models: {
+        [key: string]: number;
+      };
+    };
+  };
+}
+
+/** The full settings of a provider-backed runner, replacing its current ones; validated as on creation. */
+export interface ProviderRunnerSettingsRequest {
+  /** Must be the runner's plugin when given: the plugin and provider cannot be changed. */
+  plugin?: string;
+  /** Must be the runner's provider when given. */
+  provider?: string;
+  /** The provider's settings, keys as in its manifest. Settings left out are cleared. */
+  settings?: {
+    [key: string]: string | number | boolean;
+  };
+  maxMachines: number;
+  minWarm?: number;
+  runsPerMachine?: number;
+  idleSeconds?: number;
+  joinTimeoutSeconds?: number;
+}
+
+/** The runner after its settings were replaced. */
+export interface ProviderRunnerSettingsResult {
+  runner: RunnerStatus | null;
+  /** False when the settings were already these (nothing was saved or audited). */
+  changed: boolean;
+}
+
 /** Read-only readiness verdict of one pull request. Evaluating it never writes to GitHub or Redis, never updates the branch or merges, and never changes auto-merge state. */
 export interface PullRequestReadiness {
   repository: string;
@@ -2426,11 +2896,120 @@ export interface QueueRemainingRequest {
   [key: string]: unknown;
 }
 
+/** A remote runner. Never carries its enrolment token or token hash. */
+export interface RemoteRunner {
+  /** Runner id; shares the runner id syntax of `agent_runners`. */
+  id: string;
+  name: string;
+  kind: string;
+  /** `pending` until the runner enrols, `active` after, `revoked` for good. */
+  state: "pending" | "active" | "revoked";
+  /** `SHA256:<base64>` of the enrolled public key; null until enrolment. */
+  publicKeyFingerprint: string | null;
+  /** Expiry of the outstanding enrolment token; null when none is outstanding. */
+  enrolmentTokenExpiresAt: string | null;
+  lastSeenAt: string | null;
+  /** When the runner's current dial-out session was established; null while it has none. */
+  connectedAt: string | null;
+  /** When the runner's last session ended; null before the first. */
+  disconnectedAt: string | null;
+  /** What the runner last reported about its capacity. */
+  reportedCapacity: {
+    [key: string]: unknown;
+  } | null;
+  labels: string[];
+  /** Plugin that provisioned this runner, if a provider plugin did. */
+  providerPlugin: string | null;
+  providerMachineId: string | null;
+  createdByUserId: string | null;
+  enrolledAt: string | null;
+  revokedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+  [key: string]: unknown;
+}
+
+/** Create a runner. */
+export interface RemoteRunnerCreateRequest {
+  name: string;
+  /** Runner id (lowercase letters, digits and hyphens, starting with a letter); generated when omitted. Built-in runner ids are refused. */
+  id?: string;
+  /** Runner kind; default `remote`. */
+  kind?: string;
+  labels?: string[];
+  /** Enrolment token lifetime in seconds; default 3600 (one hour), at most one day. */
+  expiresInSeconds?: number;
+}
+
+/** A runner's enrolment exchange. */
+export interface RemoteRunnerEnrolRequest {
+  /** The one-time enrolment token. */
+  token: string;
+  /** Required for a runner of kind ephemeral. */
+  ephemeral?: boolean;
+  /** The runner's Ed25519 public key, as SPKI PEM or base64 SPKI DER. */
+  publicKey: string;
+}
+
+/** The result of a runner's enrolment. */
+export interface RemoteRunnerEnrolment {
+  runnerId: string;
+  ephemeral?: boolean;
+  /** The instance host key (Ed25519, SPKI PEM) the runner pins. */
+  hostKey: string;
+  /** `SHA256:<base64>` of the host key. */
+  hostKeyFingerprint: string;
+}
+
+/** A one-time enrolment token. */
+export interface RemoteRunnerEnrolmentToken {
+  /** One-time enrolment token (`prre_<runner id>.<secret>`). Shown only in this response. */
+  token: string;
+  expiresAt: string;
+}
+
+/** Every runner of this instance. */
+export interface RemoteRunnerList {
+  runners: RemoteRunner[];
+}
+
+/** Result of revoking a runner. */
+export interface RemoteRunnerRevocation {
+  runner: RemoteRunner;
+  /** Live connections of the runner this API process closed. */
+  closedConnections: number;
+  /** Admission ledger holders on this runner that were fenced. */
+  fencedHolders: number;
+}
+
+/** Result of releasing a revoked runner's run slots. */
+export interface RemoteRunnerRunsRelease {
+  runner: RemoteRunner;
+  /** Admission ledger holders of the revoked runner released on this confirmation. */
+  releasedHolders: number;
+}
+
+/** Issue a new enrolment token. */
+export interface RemoteRunnerTokenRequest {
+  /** Enrolment token lifetime in seconds; default 3600 (one hour), at most one day. */
+  expiresInSeconds?: number;
+  /** `user@host` filled into the SSH form of the join command. */
+  sshTarget?: string;
+  /** The URL the runner dials; default PROPR_RUNNER_INSTANCE_URL, else API_PUBLIC_URL. */
+  instanceUrl?: string;
+}
+
+/** A pending runner and its one-time enrolment token. */
+export interface RemoteRunnerWithToken {
+  runner: RemoteRunner;
+  enrolment: RemoteRunnerEnrolmentToken;
+}
+
 /** One durable repository change event. */
 export interface RepositoryEvent {
   /** Resumes immediately after this event. */
   cursor: string;
-  domain: "pull_request" | "epic_queue" | "plan_issue" | "plan" | "task";
+  domain: "pull_request" | "epic_queue" | "plan_issue" | "plan" | "task" | "runner";
   /** Event type within the domain, for example `head_changed`, `review_scored`, `merged`, `advanced`, `status_changed` or `queued`. */
   type: string;
   repository: string;
@@ -2470,6 +3049,472 @@ export interface RepositoryEventWait {
   truncated: boolean;
   waitedMs: number;
   timeoutSeconds: number;
+}
+
+export interface RepositoryImageArtifactDecision {
+  generation: number;
+  lastDecision: "accept" | "revoke" | null;
+  actorId: string | null;
+  decidedAt: string | null;
+  authorizesBuildOrLaunch: false;
+  sourceGeneration: number | null;
+}
+
+export type RepositoryImageArtifactDecisionInput = {
+  action: "accept";
+  expectedGeneration: number;
+  outputManifestDigest: string;
+  outputImageId: string;
+  /** Required for a monitored entry with any controller handoff history. */
+  buildId?: string;
+  receipt: {
+    payload: {
+      version: 1;
+      instanceScope: string;
+      runner: "docker";
+      platform: "linux/amd64" | "linux/arm64";
+      baseManifestDigest: string;
+      baseImageId: string;
+      builderPolicyDigest: string;
+      monitoredRepositoryId: string;
+      repositoryId: string;
+      repositoryNodeId: string;
+      installationId: string;
+      baseBranch: string;
+      sourceGeneration: number;
+      artifactGenerationFence: number;
+      sourceKey: string;
+      sourceDigest: string;
+      approvedCommit: string;
+      approvedTree: string;
+      approvedBlob: string;
+      context: "dockerfile-only";
+      contextDigest: string;
+      artifactManifestDigest: string;
+      artifactImageId: string;
+    };
+    signature: string;
+  };
+  proof: {
+    base: {
+      manifestBase64: string;
+      configBase64: string;
+    };
+    output: {
+      manifestBase64: string;
+      configBase64: string;
+    };
+  };
+} | {
+  action: "revoke";
+  expectedGeneration: number;
+};
+
+export interface RepositoryImageBuildReceipt {
+  receipt: {
+    payload: {
+      version: 1;
+      instanceScope: string;
+      runner: "docker";
+      platform: "linux/amd64" | "linux/arm64";
+      baseManifestDigest: string;
+      baseImageId: string;
+      builderPolicyDigest: string;
+      monitoredRepositoryId: string;
+      repositoryId: string;
+      repositoryNodeId: string;
+      installationId: string;
+      baseBranch: string;
+      sourceGeneration: number;
+      artifactGenerationFence: number;
+      sourceKey: string;
+      sourceDigest: string;
+      approvedCommit: string;
+      approvedTree: string;
+      approvedBlob: string;
+      context: "dockerfile-only";
+      contextDigest: string;
+      artifactManifestDigest: string;
+      artifactImageId: string;
+    };
+    signature: string;
+  };
+  authorizesBuildOrLaunch: false;
+}
+
+export type RepositoryImageBuildRequestInput = {
+  action: "queue";
+  sourceGeneration: number;
+  sourceKey: string;
+  artifactGeneration: number;
+} | {
+  action: "cancel";
+  buildId: string;
+};
+
+export interface RepositoryImageBuildRequestStatus {
+  build: {
+    buildId: string;
+    state: "queued" | "claimed" | "acked" | "completed" | "failed" | "cancelled" | "expired";
+    createdAtMs: number;
+    deadlineAtMs: number;
+    authorizesBuildOrLaunch: false;
+  } | null;
+}
+
+export interface RepositoryImageControllerInput {
+  instanceScope: string;
+  nonce: string;
+  sentAtMs: number;
+  command: {
+    action: "claim";
+  } | {
+    action: "ack";
+    buildId: string;
+    leaseId: string;
+  } | {
+    action: "fail";
+    buildId: string;
+    leaseId: string;
+  } | {
+    action: "complete";
+    buildId: string;
+    leaseId: string;
+    receipt: {
+      payload: {
+        version: 1;
+        instanceScope: string;
+        runner: "docker";
+        platform: "linux/amd64" | "linux/arm64";
+        baseManifestDigest: string;
+        baseImageId: string;
+        builderPolicyDigest: string;
+        monitoredRepositoryId: string;
+        repositoryId: string;
+        repositoryNodeId: string;
+        installationId: string;
+        baseBranch: string;
+        sourceGeneration: number;
+        artifactGenerationFence: number;
+        sourceKey: string;
+        sourceDigest: string;
+        approvedCommit: string;
+        approvedTree: string;
+        approvedBlob: string;
+        context: "dockerfile-only";
+        contextDigest: string;
+        artifactManifestDigest: string;
+        artifactImageId: string;
+      };
+      signature: string;
+    };
+    proof: {
+      base: {
+        manifestBase64: string;
+        configBase64: string;
+      };
+      output: {
+        manifestBase64: string;
+        configBase64: string;
+      };
+    };
+  };
+  signature: string;
+}
+
+export type RepositoryImageControllerOutput = {
+  build: {
+    buildId: string;
+    leaseId: string;
+    ackDeadlineMs: number;
+    recipeBase64: string;
+    binding: {
+      approved: {
+        repositoryId: string;
+        repositoryNodeId: string;
+        installationId: string;
+        baseBranch: string;
+        monitoredRepositoryId: string;
+        repository: string;
+        path: ".propr/Dockerfile";
+        commit: string;
+        tree: string;
+        blob: string;
+        sourceDigest: string;
+        sourceKey: string;
+        reviewUrl: string;
+      };
+      monitorName: string;
+      configuredBranch: string | null;
+      sourceGeneration: number;
+      artifactGeneration: number;
+      trust: {
+        instanceScope: string;
+        runner: "docker";
+        platform: "linux/amd64" | "linux/arm64";
+        baseManifestDigest: string;
+        baseImageId: string;
+        builderPolicyDigest: string;
+      };
+      fingerprint: string;
+    };
+  } | null;
+} | {
+  buildId: string;
+  state: "acked";
+  deadlineAtMs: number;
+} | {
+  buildId: string;
+  state: "queued" | "claimed" | "acked" | "completed" | "failed" | "cancelled" | "expired";
+  createdAtMs: number;
+  deadlineAtMs: number;
+  authorizesBuildOrLaunch: false;
+};
+
+export interface RepositoryImageSourceDecision {
+  generation: number;
+  lastDecision: "approve" | "revoke" | null;
+  actorId: string | null;
+  decidedAt: string | null;
+  authorizesBuildOrLaunch: false;
+}
+
+export type RepositoryImageSourceDecisionInput = {
+  action: "approve";
+  expectedGeneration: number;
+  sourceKey: string;
+} | {
+  action: "revoke";
+  expectedGeneration: number;
+};
+
+export interface RepositoryImageSourceInspection {
+  generation: number;
+  lastDecision: "approve" | "revoke" | null;
+  actorId: string | null;
+  decidedAt: string | null;
+  authorizesBuildOrLaunch: false;
+  matchesLastSourceApproval: boolean;
+  source: {
+    repositoryId: string;
+    repositoryNodeId: string;
+    installationId: string;
+    baseBranch: string;
+    monitoredRepositoryId: string;
+    repository: string;
+    path: ".propr/Dockerfile";
+    commit: string;
+    tree: string;
+    blob: string;
+    sourceDigest: string;
+    sourceKey: string;
+    reviewUrl: string;
+  };
+}
+
+/** A pending runner, its new one-time enrolment token and how its machine joins with it. */
+export interface RotatedRunnerEnrolmentToken {
+  runner: RemoteRunner;
+  enrolment: RemoteRunnerEnrolmentToken;
+  /** The join command and its SSH form with the new token; absent when no instance URL is configured. */
+  join?: {
+    /** The one-time enrolment token. Shown only in this response. */
+    token: string;
+    expiresAt: string;
+    instanceUrl: string;
+    /** `propr runner join <url> --token <token> --no-connect && propr runner install`, run on the machine. */
+    command: string;
+    /** The same over SSH, with the token in the remote command's environment. */
+    sshCommand: string;
+  };
+}
+
+/** The enrolment token a bootstrap code hands off. */
+export interface RunnerBootstrap {
+  /** The machine runner's one-time enrolment token, for `propr runner join`. Answered once. */
+  token: string;
+}
+
+/** A provisioned machine's bootstrap handoff. */
+export interface RunnerBootstrapRequest {
+  /** The machine's one-time bootstrap code (`prbc_…`), from its boot script. */
+  code: string;
+}
+
+/** The outcome of a runner connection test. */
+export interface RunnerConnectionTest {
+  runner: string;
+  ok: boolean;
+  detail: string;
+  testedAt: string;
+}
+
+/** Compute totals and idle cost of one runner. */
+export interface RunnerCostRow {
+  runner: string;
+  compute_runs: number;
+  compute_wall_time_ms: number;
+  /** What runs on the runner were charged; null when none was priced. */
+  compute_cost_usd: number | null;
+  /** The runner is billed while no run is on it (a monthly cost, or a rate marked `billedWhileIdle`). */
+  billed_while_idle: boolean;
+  /** Uptime counted in the period for a runner billed while idle; null otherwise. */
+  uptime_ms: number | null;
+  /** Hourly rate the uptime is priced at; null when unknown. */
+  hourly_usd: number | null;
+  /** `runner_rate`, `provider_price` or `rate_table`. */
+  rate_source: string | null;
+  /** Uptime priced at the hourly rate minus what runs were charged, per day; null when not billed while idle, the rate is unknown, or the export is repository-scoped. Never attributed to a task. */
+  idle_cost_usd: number | null;
+}
+
+/** Set (or clear, with null) the operator limit. */
+export interface RunnerLimitRequest {
+  limit: number | null;
+}
+
+/** A machine a provider plugin provisioned for a provider-backed runner. */
+export interface RunnerMachine {
+  provisioningId: string;
+  machineId: string | null;
+  /** The enrolled runner on the machine, once it joined. */
+  runnerId: string | null;
+  mode: "host" | "ephemeral";
+  state: "provisioning" | "starting" | "ready" | "destroying" | "destroyed";
+  requestedAt: string;
+  joinedAt: string | null;
+  destroyedAt: string | null;
+  ageSeconds: number;
+  /** List-price cost so far at the runner's hourly rate; null when no rate is known. */
+  costUsd: number | null;
+  lastError: string | null;
+  /** A live machine started with provider settings the runner no longer has: it takes no new runs and is retired once its runs end. */
+  outdated?: boolean;
+}
+
+/** An installed plugin's runner provider an administrator can add a runner of. */
+export interface RunnerProviderType {
+  plugin: string;
+  pluginName: string;
+  provider: string;
+  name: string;
+  description?: string;
+  mode: "host" | "ephemeral";
+  /** The manifest's settings schema for a runner of this type. */
+  settings: {
+    [key: string]: unknown;
+  };
+  capabilities: {
+    add: string[];
+    remove: string[];
+  };
+  priced: boolean;
+}
+
+/** A runner's own compute rate. */
+export interface RunnerRate {
+  perHourUsd?: number;
+  perCpuSecondUsd?: number;
+  perGiBHourUsd?: number;
+  monthlyUsd?: number;
+  billedWhileIdle?: boolean;
+}
+
+/** Set (or clear, with null) the runner's own rate. */
+export interface RunnerRateRequest {
+  rate: RunnerRate | null;
+}
+
+/** The runner after the change. */
+export interface RunnerResult {
+  runner: RunnerStatus | null;
+}
+
+/** A runner with its state, limits, admission counts, rate, packages, load and (provider-backed) machines. */
+export interface RunnerStatus {
+  /** The runner id agents name. */
+  id: string;
+  kind: string;
+  builtIn: boolean;
+  enabled: boolean;
+  name: string | null;
+  os: string | null;
+  arch: string | null;
+  /** Runs execute the amd64 agent image under emulation; null when unknown. */
+  emulated: boolean | null;
+  connection: "connected" | "disconnected" | "pending" | "revoked" | "not_applicable";
+  lastSeenAt: string | null;
+  capabilities: string[];
+  limits: {
+    inferred: number | null;
+    inferredSource: string | null;
+    operator: number | null;
+    effective: number | null;
+  };
+  running: number;
+  /** Admission time of the oldest slot this revoked runner definition still holds; null if unknown. */
+  oldestHeldSince?: string | null;
+  waiting: number;
+  waitReasons: {
+    globalLimit: number;
+    agentCeiling: number;
+    runnerLimit: number;
+    recovering: number;
+    starting: number;
+  };
+  rate: RunnerRate | null;
+  rateSource: "operator" | "provider" | "rate_table" | "none";
+  hourlyUsd: number | null;
+  packages: {
+    status: "disabled" | "pending" | "building" | "ready" | "failed";
+    activePackages: string[];
+    error?: string;
+  } | null;
+  load: {
+    cpuCores: number | null;
+    cpuTotal: number | null;
+    memoryBytes: number | null;
+    memoryTotalBytes: number | null;
+    sampledAt: string;
+  } | null;
+  enrolment: {
+    runnerId: string;
+    name: string;
+    state: "pending" | "active" | "revoked";
+    publicKeyFingerprint: string | null;
+    enrolmentTokenExpiresAt: string | null;
+    enrolledAt: string | null;
+    /** When the enrolled machine was revoked; not a heartbeat or slot acquisition time. */
+    revokedAt?: string | null;
+    labels: string[];
+  } | null;
+  provider: {
+    plugin: string;
+    provider: string;
+    mode: "host" | "ephemeral" | null;
+    maxMachines: number;
+    minWarm: number;
+    runsPerMachine: number;
+    idleSeconds: number;
+    joinTimeoutSeconds: number;
+    settings: {
+      [key: string]: string | number | boolean;
+    };
+  } | null;
+  machines: RunnerMachine[];
+  /** Aliases of the enabled agents that list this runner. */
+  usedBy: string[];
+  health: "ok" | "disabled" | "disconnected" | "at_limit";
+  atLimitSince: string | null;
+}
+
+/** Every runner and the provider types an administrator can add. */
+export interface RunnersStatus {
+  asOf: string;
+  runners: RunnerStatus[];
+  providerTypes: RunnerProviderType[];
+  /** Seconds a runner must stay full before it reports `at_limit` (PROPR_RUNNER_AT_LIMIT_ALERT_SECONDS). */
+  atLimitAlertSeconds: number;
 }
 
 export interface ScopedTokenPreflightReport {
@@ -2524,6 +3569,22 @@ export interface SpriteCapacity {
 /** New maximum number of task Sprites. */
 export interface SpriteCapacityRequest {
   poolSize: number;
+}
+
+export interface SpriteTokenRequest {
+  /** A Sprites token, or null to clear the saved token or verify a changed environment fallback. */
+  token: string | null;
+}
+
+export interface SpriteTokenStatus {
+  source: "settings" | "environment" | "none";
+  organization?: string;
+  free?: number;
+}
+
+/** Protocol for new Sprite tasks and logins. Defaults to Sprites 1. */
+export interface SpriteVersion {
+  version: 1 | 2;
 }
 
 /** The assignees of a task's GitHub issue or pull request. */
@@ -2654,6 +3715,8 @@ export interface TaskInfo {
   subtitle?: string | null;
   modelName?: string | null;
   agentAlias?: string | null;
+  /** Current stage of this task’s active Dot implementation, from a fixed set of display labels; never raw worker output. */
+  dotImplementationStatus?: string;
   /** Automation task kind, for automation report and action tasks. */
   taskKind?: string;
   commandMode?: string;
@@ -2894,8 +3957,16 @@ export interface CostExportQuery {
   period?: "24h" | "7d" | "30d" | "90d" | "1y" | "all";
   /** `owner/repo` of a configured repository (any capitalization; the response echoes its configured name), or `all` (default). */
   repository?: string;
-  /** Comma-separated list of `day`, `repository`, `agent`, `model`, `reasoning_level`, `execution_type`, `outcome`; defaults to `day`. */
+  /** Comma-separated list of `day`, `repository`, `agent`, `model`, `reasoning_level`, `execution_type`, `outcome`, `runner`, `compute_cost_source`; defaults to `day`. */
   group_by?: string;
+}
+
+/** Query parameters of `getFeedTaskStates`. */
+export interface FeedTaskStatesQuery {
+  /** One configured, accessible repository; all is not accepted. */
+  repository: string;
+  /** Comma-separated run IDs; one to twenty. */
+  ids: string;
 }
 
 /** Query parameters of `getInstanceDatabaseExport`. */
@@ -2956,9 +4027,9 @@ export interface RepositoryEventsQuery {
   afterCursor?: string;
   /** Without `afterCursor`: `true` starts at the oldest retained event. By default a call without a cursor starts at the current end of the journal and returns no history. */
   fromStart?: "true" | "false";
-  /** Comma-separated domains: `pull_request`, `epic_queue`, `plan_issue`, `plan`, `task`. */
+  /** Comma-separated domains: `pull_request`, `epic_queue`, `plan_issue`, `plan`, `task`, `runner`. */
   domains?: string;
-  /** Comma-separated event types: `opened`, `head_changed`, `review_scored`, `ultrafix_started`, `ultrafix_ended`, `auto_merge_decision`, `merged`, `closed`, `started`, `advanced`, `blocked`, `completed`, `finalization_failed`, `finalized`, `status_changed`, `preflight_acknowledged`, `paused`, `landed`, `waiting`, `start_refused`, `generation_started`, `generated`, `generation_failed`, `queued`, `failed`, `cancelled`. */
+  /** Comma-separated event types: `opened`, `head_changed`, `review_scored`, `ultrafix_started`, `ultrafix_ended`, `auto_merge_decision`, `merged`, `closed`, `started`, `advanced`, `blocked`, `completed`, `finalization_failed`, `finalized`, `status_changed`, `preflight_acknowledged`, `paused`, `landed`, `waiting`, `start_refused`, `generation_started`, `generated`, `generation_failed`, `queued`, `failed`, `cancelled`, `connected`, `disconnected`, `at_limit`, `provision_failed`. */
   types?: string;
   /** Only events of this pull request number. */
   pullRequest?: number;
@@ -2999,9 +4070,9 @@ export interface RepositoryEventsWaitQuery {
   afterCursor?: string;
   /** Without `afterCursor`: `true` starts at the oldest retained event. By default a call without a cursor starts at the current end of the journal and returns no history. */
   fromStart?: "true" | "false";
-  /** Comma-separated domains: `pull_request`, `epic_queue`, `plan_issue`, `plan`, `task`. */
+  /** Comma-separated domains: `pull_request`, `epic_queue`, `plan_issue`, `plan`, `task`, `runner`. */
   domains?: string;
-  /** Comma-separated event types: `opened`, `head_changed`, `review_scored`, `ultrafix_started`, `ultrafix_ended`, `auto_merge_decision`, `merged`, `closed`, `started`, `advanced`, `blocked`, `completed`, `finalization_failed`, `finalized`, `status_changed`, `preflight_acknowledged`, `paused`, `landed`, `waiting`, `start_refused`, `generation_started`, `generated`, `generation_failed`, `queued`, `failed`, `cancelled`. */
+  /** Comma-separated event types: `opened`, `head_changed`, `review_scored`, `ultrafix_started`, `ultrafix_ended`, `auto_merge_decision`, `merged`, `closed`, `started`, `advanced`, `blocked`, `completed`, `finalization_failed`, `finalized`, `status_changed`, `preflight_acknowledged`, `paused`, `landed`, `waiting`, `start_refused`, `generation_started`, `generated`, `generation_failed`, `queued`, `failed`, `cancelled`, `connected`, `disconnected`, `at_limit`, `provision_failed`. */
   types?: string;
   /** Only events of this pull request number. */
   pullRequest?: number;

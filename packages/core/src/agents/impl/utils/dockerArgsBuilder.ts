@@ -6,12 +6,13 @@ import { agentOwnsGit, buildAgentGitCredentialArgs, buildAgentGitMountArgs } fro
  * it to the `docker run` arguments.
  */
 
-import { currentClaudeModel } from '@propr/shared';
+import { claudeCodeConnectorEnvironment, CLAUDE_CODE_CONNECTOR_SETTINGS_ARGS, currentClaudeModel } from '@propr/shared';
 import logger from '../../../utils/logger.js';
 import type { AgentConfig, AgentToolPolicy } from '../../types.js';
 import { claudeToolPolicyArgs } from '../../agentToolPolicy.js';
 import { agentContainerNetwork } from '../../agentContainerNetwork.js';
-import { resolveConfigPath, type ClaudeRuntimeReasoningLevel } from '../../../config/configManager.js';
+import { resolveAgentLaunchConfigPath } from '../../../config/agentConfigPaths.js';
+import type { ClaudeRuntimeReasoningLevel } from '../../../config/configManager.js';
 import { applyAgentRunLaunchWrapper } from '../../../claude/docker/repoSetupWrapper.js';
 import { addClaudeConfigSeed } from '../../../claude/docker/claudeConfigSeed.js';
 import { AgentRunSpecBuilder, agentRunMcpGrant, agentRunNetwork } from '../../runtime/agentRunSpec.js';
@@ -189,10 +190,11 @@ function buildBaseRunSpec(options: {
     addEnvironmentVariables(builder, options.environmentSources, true);
     for (const name of options.policyEnvNames) builder.env(name);
     builder.dockerOptions(buildAgentGitCredentialArgs(), 'credential');
+    Object.entries(claudeCodeConnectorEnvironment('claude')).forEach(([name, value]) => builder.env(name, value));
     // Goal sessions keep stdin open as a stream-json control channel, so
     // `/goal` and later steering arrive as real user messages.
     return builder.command(
-        'claude', '-p', ...(goal ? ['--input-format', 'stream-json'] : ['-']),
+        'claude', ...CLAUDE_CODE_CONNECTOR_SETTINGS_ARGS, '-p', ...(goal ? ['--input-format', 'stream-json'] : ['-']),
         ...(goal ? [] : ['--no-session-persistence']),
         ...(goal && resumeSessionId ? ['--resume', resumeSessionId] : []),
         ...(goal && !resumeSessionId && sessionId ? ['--session-id', sessionId] : []),
@@ -252,7 +254,7 @@ export function buildClaudeRunSpec(
         taskId, executionType, reasoningLevel, readOnlyWorkspace = false, repositoryInspection = false,
         executionMode = 'task', resumeSessionId, sessionId, toolPolicy, remoteGoalSession,
     } = params;
-    const configPath = resolveConfigPath(config.configPath);
+    const configPath = resolveAgentLaunchConfigPath(config);
     const goalSessionId = resumeSessionId ?? sessionId;
     if (remoteGoalSession && !goalSessionId) throw new Error('A remote Claude goal step needs its session ID');
     if (repositoryInspection && !readOnlyWorkspace) {

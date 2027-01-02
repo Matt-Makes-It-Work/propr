@@ -9,7 +9,7 @@ import type { DetailedUsageStats, ClaudeResult as TokenCalcClaudeResult } from '
 import { formatSubscriptionUsage } from './formatSubscriptionUsage.js';
 import type { SubscriptionUsageMetrics } from './formatSubscriptionUsage.js';
 import { describeAgentTermination, resolveAgentTerminationReason } from '../../agents/termination.js';
-import { committedFilesList, isUnfinishedRun, rewriteWorkspaceLinks, unfinishedRunWarning } from '@propr/shared';
+import { committedFilesList, githubTaskNavigation, withGithubTaskBadge, isUnfinishedRun, rewriteWorkspaceLinks, unfinishedRunWarning } from '@propr/shared';
 import { sanitizeAgentReport } from '../../agents/agentReportSanitizer.js';
 import { redactVisualPreviewPaths } from '../../services/visualPreviewPaths.js';
 import { redactSecrets } from '../secretRedaction.js';
@@ -36,7 +36,12 @@ interface CompletionCommentOptions {
     /** The task page; linked in place of log locations, which are internal to the worker. */
     taskUrl?: string;
     /** The run's diff; with changes, the parts include a review digest. */
-    review?: { changes: readonly ReviewDigestChange[]; config?: ReviewConfig; acceptanceCriteria?: readonly AcceptanceCriterion[] };
+    review?: {
+        changes: readonly ReviewDigestChange[];
+        config?: ReviewConfig;
+        acceptanceCriteria?: readonly AcceptanceCriterion[];
+        acceptanceCriteriaIncomplete?: boolean;
+    };
     /** The run committed nothing; the report must not refer to committed work. */
     noCodeChanges?: boolean;
     headSha?: string;
@@ -381,7 +386,8 @@ function buildUnfinishedSummarySection(claudeResult: ClaudeResult, noCodeChanges
  * excerpts are internal to the worker and stay on the task page.
  */
 function buildTaskLinkSection(taskUrl: string | undefined): string {
-    return taskUrl ? `[View task](${taskUrl}) for the run's logs and conversation.\n\n` : '';
+    const navigation = githubTaskNavigation(taskUrl, 'View task');
+    return navigation ? `${navigation.text} for the run's logs and conversation.\n\n` : '';
 }
 
 export interface CompletionCommentParts {
@@ -411,7 +417,7 @@ export async function generateCompletionCommentParts(
     const timestamp = new Date().toISOString();
     const result: ClaudeResult = (claudeResultInput as ClaudeResult) || { success: false };
     const execution = await buildExecutionDetails(result, issueRef, timestamp);
-    const logs = buildTaskLinkSection(options.taskUrl);
+    const isComment = options.publishedAs === 'issue_comment';
     try {
         await createLogFiles(result, issueRef);
     } catch (logError) {
@@ -420,17 +426,21 @@ export async function generateCompletionCommentParts(
     }
     const reviewDigest = options.review
         ? buildReviewDigest(options.review.changes, result.repositoryValidationResult, options.review.config,
-            options.review.acceptanceCriteria && { criteria: options.review.acceptanceCriteria, agentReport: result.summary })
+            options.review.acceptanceCriteria || options.review.acceptanceCriteriaIncomplete ? {
+                criteria: options.review.acceptanceCriteria ?? [],
+                checklistIncomplete: options.review.acceptanceCriteriaIncomplete,
+                agentReport: result.summary,
+            } : undefined)
         : null;
     const links = { repoOwner: issueRef.repoOwner, repoName: issueRef.repoName, headSha: options.headSha, workspacePath: options.workspacePath };
     return {
-        run: execution.text,
+        run: isComment ? withGithubTaskBadge(execution.text, options.taskUrl) : execution.text,
         summary: rewriteWorkspaceLinks(buildSummarySection(result, options.noCodeChanges === true), links),
         digest: renderReviewDigest(reviewDigest, links),
         reviewDigest,
         validation: (result.extensionNotice ? `${result.extensionNotice}\n\n` : '')
             + (result.repositoryValidation ? `${redactSecrets(result.repositoryValidation)}\n\n` : ''),
-        logs,
+        logs: isComment ? '' : buildTaskLinkSection(options.taskUrl),
         trailer: options.publishedAs === 'issue_comment'
             ? `*This processing report was generated automatically by [ProPR](https://propr.dev) for issue #${issueRef.number}.*`
             : `*This PR was created automatically by [ProPR](https://propr.dev) after processing issue #${issueRef.number}.*`,

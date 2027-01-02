@@ -148,7 +148,7 @@ export async function prepareIntakeDispatch(job: Job<IssueJobData>, isCurrent?: 
 export async function handleDispatch(job: Job<IssueJobData>, persistMatrix?: PersistMatrix): Promise<JobResult> {
     if (!persistMatrix && !await prepareIntakeDispatch(job)) return { status: 'skipped', reason: 'intake_not_ready' };
     // Read through the issue queue's own connection, and only when a request is deferred.
-    const retryOutcomes = redisRetryOutcomeEvidence(() => issueQueue.client);
+    const retryOutcomes = redisRetryOutcomeEvidence(() => issueQueue.getBackend().client);
     const retryRuns = queueRetryRunEvidence(() => issueQueue);
     return handleDispatchWithDeps(job, {
         persistMatrix,

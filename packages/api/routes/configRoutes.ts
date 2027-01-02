@@ -1,21 +1,24 @@
 import { getIntegerSettingOrDefault, storedUltrafixValidation } from './configSettings.js';
 import { DEFAULT_GOAL_QUESTION_MAX_WAIT_MS, DEFAULT_MAX_PROVIDER_REPLACEMENTS, GOAL_QUESTION_MAX_WAIT_SETTING, MIN_GOAL_QUESTION_MAX_WAIT_MS, parseMaxProviderReplacements, parseUsageTipsSettings, DEFAULT_ULTRAFIX_VALIDATION_MODE } from '@propr/shared';
-import { assertConfigRevision, configRevision } from './configRevision.js';
+import { assertConfigRevision } from './configRevision.js';
 import { Request, Response } from 'express';
 import { RedisClientType } from 'redis';
 import * as configManager from '@propr/core';
 import { DEFAULT_INSTRUCTIONS, DEFAULT_ULTRAFIX_STALL_LIMIT, invalidateConfigReadCache, RepoToMonitor } from '@propr/core';
 import { ConfigRouteError, withConfigLock, SETTINGS_CONFIG_LOCK_KEY, resolveConfigStore, loadPersistedSettingsRecord } from './configHelpers.js';
 import { createIndexingRoutes } from './configRoutesIndexing.js';
+import { createModelCatalogRoutes } from './configModelCatalog.js';
+import { createDotWakeEmailRoutes } from './configDotWakeEmail.js';
 import { createAgentTankRoutes } from './configRoutesAgentTank.js';
 import { createAgentsRoutes, validateDefaultAgentSetting } from './configRoutesAgents.js';
+import { createProviderAccountGroupRoutes } from './configProviderAccountGroups.js';
 import { createSyntheticAgentConfigRoutes } from './configRoutesSyntheticAgents.js';
 import { agentNetworkSettingsResponse, agentWatchdogSettingsResponse, followupRequiresAssignmentResponse, reviewContextBudgetSettingsResponse, saveSettingsWithRollback, tokenOutlierSettingsResponse } from './configRoutesSettings.js';
-import { saveThenPublishConfigUpdate } from './configRoutesPersistence.js';
+import { publishCommittedConfigUpdate, saveThenPublishConfigUpdate } from './configRoutesPersistence.js';
 import type { AgentPreparationDeps } from './configRoutesAgentsTypes.js';
 import type { Knex } from 'knex';
 import { normalizeRepoConfig, preserveRepoSettings } from './configRepoValidation.js';
-import { appendMissingRepos, loadReposWithAttachmentCapacity } from './configRoutesRepos.js';
+import { appendMissingRepos, loadReposWithAttachmentCapacity, setRepositoryRevision } from './configRoutesRepos.js';
 interface ConfigRoutesDeps { redisClient: RedisClientType; configStore?: Partial<typeof configManager>; database?: Pick<Knex, 'transaction'>; agentPreparationDeps?: Partial<AgentPreparationDeps>; }
 interface JsonPostHandlerConfig<T> {
   lockKey: string;
@@ -53,12 +56,8 @@ function normalizeStringEntries(values: string[]): string[] {
   return normalized;
 }
 
-function success<T>(value: T): ValidationResult<T> {
-  return { ok: true, value };
-}
-function failure<T>(error: string): ValidationResult<T> {
-  return { ok: false, error };
-}
+function success<T>(value: T): ValidationResult<T> { return { ok: true, value }; }
+function failure<T>(error: string): ValidationResult<T> { return { ok: false, error }; }
 function parseNormalizedStringArrayResult(value: unknown, fieldName: string): ValidationResult<string[]> {
   const validated = validateStringArray(value, fieldName);
   return typeof validated === 'string' ? failure(validated) : success(normalizeStringEntries(validated));
@@ -157,7 +156,7 @@ export function createConfigRoutes(deps: ConfigRoutesDeps) {
   async function getRepos(_req: Request, res: Response): Promise<void> {
     try {
       const { stored, decorated } = await loadReposWithAttachmentCapacity(configStore);
-      res.setHeader('X-ProPR-Config-Revision', configRevision(stored));
+      setRepositoryRevision(res, stored);
       res.json({ repos_to_monitor: decorated });
     } catch (error) {
       console.error('Error in /api/config/repos GET:', error);
@@ -192,36 +191,42 @@ export function createConfigRoutes(deps: ConfigRoutesDeps) {
       validatedRepos.push(normalized.value);
     }
     const result = await withConfigLock(redisClient, 'config:repos:lock', async lock => {
-      const previousRepos = await configStore.loadMonitoredReposRaw({ fresh: true });
-      assertConfigRevision(expectedRevision, previousRepos);
-      let processedRepos: RepoToMonitor[];
-      if (addOnly) {
-        processedRepos = appendMissingRepos(previousRepos, validatedRepos, repos_to_monitor);
-        if (processedRepos === previousRepos) return { status: 200, body: { success: true, repos_to_monitor: previousRepos } };
-      } else {
-        processedRepos = preserveRepoSettings(previousRepos, validatedRepos, repos_to_monitor);
-      }
-      return saveThenPublishConfigUpdate({
-        save: async () => {
-          await database.transaction(async trx => {
-            const saved = await configStore.saveMonitoredRepos(processedRepos, trx);
-            if (saved === false) {
-              throw new ConfigRouteError(500, {
-                error: 'Repository configuration was not persisted. No update notification was published.'
-              });
-            }
-            await configStore.clearRemovedRepositoryIndexData(previousRepos, processedRepos, trx);
-            await lock.assertLockHeld();
+      // The persisted revision check, list normalization, write and index
+      // cleanup share one SQLite writer transaction. The Redis lock still
+      // fences other API processes and keeps publication ordered.
+      const mutation = await database.transaction(async trx => {
+        const previousRepos = await configStore.loadMonitoredReposRaw({ fresh: true }, trx);
+        assertConfigRevision(expectedRevision, previousRepos);
+        const processedRepos = addOnly
+          ? appendMissingRepos(previousRepos, validatedRepos, repos_to_monitor)
+          : preserveRepoSettings(previousRepos, validatedRepos, repos_to_monitor);
+        if (processedRepos === previousRepos) return { repos: previousRepos, changed: false };
+        await lock.assertLockHeld();
+        const saved = await configStore.saveMonitoredRepos(processedRepos, trx);
+        if (saved === false) {
+          throw new ConfigRouteError(500, {
+            error: 'Repository configuration was not persisted. No update notification was published.'
           });
-        },
+        }
+        await configStore.clearRemovedRepositoryIndexData(previousRepos, processedRepos, trx);
+        await lock.assertLockHeld();
+        // saveMonitoredRepos serializes this complete list verbatim; retain
+        // it as the response snapshot rather than reading another writer's
+        // list after committing.
+        return { repos: processedRepos, changed: true };
+      });
+      const successBody = { success: true, repos_to_monitor: mutation.repos };
+      if (!mutation.changed) return { status: 200, body: successBody };
+      return publishCommittedConfigUpdate({
         publish: () => publishConfigUpdate('repos_update'),
         lock,
         publicationContext: 'repos_update',
         committedErrorMessage: 'Repository configuration was saved, but publishing the config update notification failed. Persisted config may require a follow-up check.',
-        successBody: { success: true, repos_to_monitor: processedRepos }
+        successBody
       });
     });
     if (result.status === 200) {
+      setRepositoryRevision(res, result.body.repos_to_monitor);
       try {
         await logActivityHelper(`Updated monitored repositories list (${validatedRepos.length} repos)`, 'config-update', 'config_updated', req.user?.username);
       } catch (error) { console.error('Failed to log monitored repositories update activity:', error); }
@@ -236,7 +241,7 @@ export function createConfigRoutes(deps: ConfigRoutesDeps) {
         configStore.loadAutoFollowupScoreThreshold(),
         configStore.loadAutoResolveMergeConflicts(),
         configStore.loadModelReasoningLevel(),
-        configStore.loadPrReviewModel(),
+        configStore.loadPrReviewModel({ includeUnavailable: true }),
         configStore.loadUltrafixRatingGoal(),
         configStore.loadUltrafixMaxCycles(),
         configStore.loadUltrafixPauseSeconds(),
@@ -273,6 +278,9 @@ export function createConfigRoutes(deps: ConfigRoutesDeps) {
         pr_review_prompt: typeof settings.pr_review_prompt === 'string' ? settings.pr_review_prompt : '',
         pr_review_context_enabled: typeof settings.pr_review_context_enabled === 'boolean' ? settings.pr_review_context_enabled : true,
         pr_review_context_model: typeof settings.pr_review_context_model === 'string' ? settings.pr_review_context_model : '',
+        // Preserve the absence of an override; clients and admission use the same schema defaults.
+        ...(Object.hasOwn(settings, 'plugin_outbound_endpoint_limit') && { plugin_outbound_endpoint_limit: settings.plugin_outbound_endpoint_limit }),
+        ...(Object.hasOwn(settings, 'plugin_chat_destination_limit') && { plugin_chat_destination_limit: settings.plugin_chat_destination_limit }),
         ...reviewContextBudgetSettingsResponse(settings),
         auto_followup_score_threshold: autoFollowup.value,
         deprecated_settings: {
@@ -405,8 +413,11 @@ export function createConfigRoutes(deps: ConfigRoutesDeps) {
   return {
     getFollowupKeywords, postFollowupKeywords, getFollowupIgnoreKeywords, postFollowupIgnoreKeywords, getRepos, postRepos, getSettings, postSettings,
     getPrLabel, postPrLabel, getAiPrimaryTag, postAiPrimaryTag, getPrimaryProcessingLabels, postPrimaryProcessingLabels,
-    getAgents: agentsRoutes.getAgents, postAgents: agentsRoutes.postAgents, getSyntheticAgents: syntheticAgentRoutes.getSyntheticAgents,
+    ...createProviderAccountGroupRoutes(redisClient, database, publishConfigUpdate),
+    getAgents: agentsRoutes.getAgents, postAgents: agentsRoutes.postAgents, patchAgentRuntime: agentsRoutes.patchAgentRuntime, getSyntheticAgents: syntheticAgentRoutes.getSyntheticAgents,
     postSyntheticAgents: syntheticAgentRoutes.postSyntheticAgents,
+    ...createDotWakeEmailRoutes(),
+    ...createModelCatalogRoutes(),
     getSummarizationSettings,
     postSummarizationSettings: indexingRoutes.postSummarizationSettings, getRepositoriesIndexingStatus: indexingRoutes.getRepositoriesIndexingStatus,
     triggerIndexing: indexingRoutes.triggerIndexing, triggerReindexAll: indexingRoutes.triggerReindexAll, stopIndexing: indexingRoutes.stopIndexing,

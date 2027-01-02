@@ -5,15 +5,17 @@
  * These functions provide a typed interface to list, add, and delete agents.
  */
 
+import { encodeId, requireNonBlankId } from "../utils/identifiers.js";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { ApiClient, createApiClient } from "./index.js";
-import type { ReasoningLevel } from "@propr/shared";
+import type { DotSubagentDefaults, ReasoningLevel } from "@propr/shared";
 
 /**
  * Agent type identifier.
  */
-export type AgentType = "claude" | "codex" | "antigravity" | "opencode" | "vibe" | "pi" | "grok";
+export type { AgentType } from "@propr/shared";
+import type { AgentType } from "@propr/shared";
 
 export const AGENT_TYPES: readonly AgentType[] = ["claude", "codex", "antigravity", "opencode", "vibe", "pi", "grok"] as const;
 
@@ -64,6 +66,9 @@ export interface AgentConfig {
    */
   defaultModel?: string;
 
+  /** Optional advisory subagent defaults for Dot; not its root model. */
+  dotSubagentDefaults?: DotSubagentDefaults;
+
   /**
    * Environment variables to inject into container. API responses return each
    * value as the `[REDACTED]` marker; sending the marker back keeps the stored value.
@@ -79,6 +84,9 @@ export interface AgentConfig {
    * Per-model reasoning levels that override the system setting.
    */
   modelReasoningLevels?: Record<string, ReasoningLevel>;
+
+  /** Runner ID or ordered runner IDs; omitted uses the instance's default placement. */
+  runtime?: string | string[];
 }
 
 /**
@@ -129,6 +137,9 @@ export interface AddAgentOptions {
    * Whether the agent is enabled.
    */
   enabled?: boolean;
+
+  /** Explicit runner ID or ordered fallback IDs. */
+  runtime?: string | string[];
 }
 
 /**
@@ -191,6 +202,7 @@ export async function addAgent(
   options: AddAgentOptions,
   client?: ApiClient
 ): Promise<SaveAgentsResponse> {
+  requireNonBlankId(options.alias, "Agent alias");
   const apiClient = client ?? (await createApiClient());
 
   // Fetch existing agents
@@ -217,6 +229,7 @@ export async function addAgent(
     configPath,
     supportedModels: options.models,
     defaultModel: options.defaultModel || options.models[0],
+    ...(options.runtime !== undefined && { runtime: options.runtime }),
   };
 
   // Add new agent to the list
@@ -224,10 +237,28 @@ export async function addAgent(
 
   // Save the updated list
   const response = await apiClient.post<SaveAgentsResponse>("/api/config/agents", {
-    body: { agents: updatedAgents },
+    body: { agents: updatedAgents, ...(options.runtime !== undefined && { requireKnownRunners: true }) },
   });
 
   return response.data;
+}
+
+export interface SetAgentRuntimeResponse {
+  success: true;
+  alias: string;
+  runtime: string | string[];
+}
+
+/** Patch only this agent's runner preference; never read or resend the agent list. */
+export async function setAgentRuntime(
+  alias: string,
+  runtime: string | string[],
+  client?: ApiClient,
+): Promise<SetAgentRuntimeResponse> {
+  const apiClient = client ?? (await createApiClient());
+  return (await apiClient.patch<SetAgentRuntimeResponse>(`/api/config/agents/${encodeId(alias, "Agent alias")}/runtime`, {
+    body: { runtime },
+  })).data;
 }
 
 /**
@@ -247,6 +278,7 @@ export async function deleteAgent(
   alias: string,
   client?: ApiClient
 ): Promise<SaveAgentsResponse> {
+  requireNonBlankId(alias, "Agent alias");
   const apiClient = client ?? (await createApiClient());
 
   // Fetch existing agents
@@ -292,6 +324,7 @@ export async function setAgentEnabled(
   enabled: boolean,
   client?: ApiClient
 ): Promise<SaveAgentsResponse> {
+  requireNonBlankId(alias, "Agent alias");
   const apiClient = client ?? (await createApiClient());
 
   const existingResponse = await apiClient.get<GetAgentsResponse>("/api/config/agents");
@@ -399,7 +432,7 @@ export async function checkAgentHealth(
 ): Promise<AgentHealthResponse> {
   const apiClient = client ?? (await createApiClient());
   // fresh: a login since the last check changes credentials, not config.
-  const response = await apiClient.post<AgentHealthResponse>(`/api/agents/${encodeURIComponent(agentId)}/health`, {
+  const response = await apiClient.post<AgentHealthResponse>(`/api/agents/${encodeId(agentId, "Agent ID")}/health`, {
     params: { fresh: true },
     ...(options.timeoutMs ? { timeout: options.timeoutMs } : {}),
     ...(options.signal ? { signal: options.signal } : {}),

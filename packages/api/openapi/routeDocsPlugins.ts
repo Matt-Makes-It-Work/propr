@@ -3,7 +3,7 @@ import {
   PluginAcknowledgementRequest, PluginConnectionRequest, PluginDetailResponse, PluginEnabledRequest, PluginList, PluginRepositoriesRequest, PluginResponse,
   PluginSettingsRequest, PluginUninstallRequest, PluginEmptyRequest, PluginOAuthClientRequest, PluginOAuthCompleteRequest, PluginOAuthStartResponse,
   PluginActivityResponse, PluginDeliveryResponse, PluginHealthResponse, PluginWebhooksResponse, PluginCommandWriteRequest, PluginSharedCommandOwnerRequest,
-  PluginSettingOptionsResponse,
+  PluginSettingOptionsResponse, PluginChatDestinationCreateRequest, PluginOutboundEndpointCreateRequest, PluginOutboundEndpointEditRequest,
 } from './schemasPlugins.js';
 import { JsonObject } from './schemas.js';
 import type { RouteDoc } from './types.js';
@@ -39,6 +39,17 @@ export const PLUGIN_ROUTE_DOCS: Record<string, RouteDoc> = {
   [`PUT ${BASE}/:pluginId/connections/:connectionName`]: mutation('setPluginConnection', 'Set or clear a `token` or `signing_secret` connection. The secret is sealed and write-only.', PluginConnectionRequest, {
     pathParams: { ...pluginId, connectionName: 'Connection name from the manifest.' },
   }),
+  [`POST ${BASE}/:pluginId/chat-destinations`]: mutation('createPluginChatDestination', 'Add a named Slack, Discord or Teams webhook URL. Its URL is write-only; select the new ID in Repository destinations.', PluginChatDestinationCreateRequest),
+  [`DELETE ${BASE}/:pluginId/chat-destinations/:destinationId`]: mutation('removePluginChatDestination', 'Remove an added chat destination and its sealed URL. Existing mappings do not fall back to Default.', PluginEmptyRequest, {
+    pathParams: { ...pluginId, destinationId: 'Stable named chat destination ID.' },
+  }),
+  [`POST ${BASE}/:pluginId/outbound-endpoints`]: mutation('createPluginOutboundEndpoint', 'Add an independently signed HTTPS endpoint to Outbound webhooks. New endpoints do not receive earlier events.', PluginOutboundEndpointCreateRequest),
+  [`PUT ${BASE}/:pluginId/outbound-endpoints/:endpointId`]: mutation('editPluginOutboundEndpoint', 'Edit the HTTPS URL, event selection or repository filter. Omit the signing secret to keep it. The delivery identity does not change.', PluginOutboundEndpointEditRequest, {
+    pathParams: { ...pluginId, endpointId: 'Stable outbound webhook endpoint ID.' },
+  }),
+  [`DELETE ${BASE}/:pluginId/outbound-endpoints/:endpointId`]: mutation('removePluginOutboundEndpoint', 'Remove the endpoint and delete its sealed signing secret, without transferring its previous deliveries.', PluginEmptyRequest, {
+    pathParams: { ...pluginId, endpointId: 'Stable outbound webhook endpoint ID.' },
+  }),
   [`PUT ${BASE}/:pluginId/enabled`]: mutation('setPluginEnabled', 'Enable or disable. Enabling is refused (409, with the reasons) while a required setting, a required token connection or a secret acknowledgement is missing. Enabling activates the plugin\'s managed extension library items and lists its automation templates; disabling deactivates and hides them and keeps settings and connections.', PluginEnabledRequest),
   [`POST ${BASE}/:pluginId/approve`]: mutation('approvePlugin', 'Approve the permission set of the current manifest after an upgrade, with the secret acknowledgements it needs again.', PluginAcknowledgementRequest),
   [`POST ${BASE}/:pluginId/uninstall`]: mutation('uninstallPlugin', 'Uninstall: deletes the installation, its settings, its connections and its managed extension library items. Refused (409, naming them) while an automation adds a managed item explicitly. The audit trail stays.', PluginUninstallRequest),
@@ -57,7 +68,7 @@ export const PLUGIN_ROUTE_DOCS: Record<string, RouteDoc> = {
     operationId: 'getPluginActivity', summary: 'Read the plugin\'s event delivery health (healthy, degraded or paused, with the last error) and its newest delivery records (events, webhooks and handler commands): time, event id and type, handler, outcome, duration, attempt, redacted error and log lines. Records are kept for 14 days.', description, tags: ['Configuration'],
     pathParams: pluginId, responses: { 200: { description: 'Health and delivery records, newest first.', schema: PluginActivityResponse } },
   },
-  [`POST ${BASE}/:pluginId/activity/:deliveryId/retry`]: mutation('retryPluginDelivery', 'Retry a failed event delivery: it gets one more attempt, with the same delivery id, the next time the dispatcher runs (after Resume while deliveries are paused). Refused (409) for a delivery that has not failed.', PluginEmptyRequest, {
+  [`POST ${BASE}/:pluginId/activity/:deliveryId/retry`]: mutation('retryPluginDelivery', 'Retry a failed event delivery: it gets one more attempt, with the same delivery id, the next time the dispatcher runs (after Resume while deliveries are paused). Refused (409) if the plugin is disabled or the delivery is not a failed event.', PluginEmptyRequest, {
     pathParams: { ...pluginId, deliveryId: 'The activity record id (`id` of a delivery).' }, responses: { 200: { description: 'The delivery, pending again.', schema: PluginDeliveryResponse } },
   }),
   [`POST ${BASE}/:pluginId/resume`]: mutation('resumePluginDeliveries', 'Resume event deliveries paused after repeated failures: the failure count starts over, Degraded clears and waiting retries are due at once. Refused (409) when deliveries are not paused.', PluginEmptyRequest, {
@@ -73,7 +84,7 @@ export const PLUGIN_ROUTE_DOCS: Record<string, RouteDoc> = {
   'POST /api/plugins/:installationKey/hooks/:webhookName': {
     operationId: 'receivePluginWebhook',
     summary: 'Receive an inbound webhook request for a plugin',
-    description: 'Public. ProPR verifies the request with the webhook\'s scheme (`hmac-sha256`, `slack-v0` or `token-header`) and the plugin\'s signing secret before any plugin code runs, then queues the plugin\'s handler as a delivery of kind `webhook`. The body is read raw, exactly as transmitted, up to 256 KiB, and verified over those bytes; a `Content-Encoding` of gzip, deflate or br is decoded only after verification, to at most 256 KiB. The webhook rate limiter applies. Bodies and signature headers are never stored or logged.',
+    description: 'Public. ProPR verifies the request with the webhook\'s scheme (`hmac-sha256`, `slack-v0`, `token-header` or `discord-ed25519`) and the plugin\'s signing secret before any plugin code runs, then queues the plugin\'s handler as a delivery of kind `webhook`. The body is read raw, exactly as transmitted, up to 256 KiB, and verified over those bytes; a `Content-Encoding` of gzip, deflate or br is decoded only after verification, to at most 256 KiB. The webhook rate limiter applies. Raw bodies and signature headers are never stored or logged. For verified Discord interactions, a minimal authorized command, not the interaction token, is saved for durable dispatch before answering.',
     tags: ['Webhooks'],
     pathParams: { installationKey: 'The unguessable installation key from the Plugins page.', webhookName: 'A webhook name from the plugin manifest.' },
     requestBody: { schema: JsonObject, description: 'Any body, read raw: JSON, form-encoded or text, as the sending service signs it.' },

@@ -27,12 +27,25 @@ async function postJson<T>(path: string, body: Record<string, unknown>): Promise
   return response.json();
 }
 
-export interface RepoConfigUpdateResponse extends RepoConfigResponse {
+export interface RepoConfigSnapshot extends RepoConfigResponse {
+  /** Opaque revision of the raw persisted list, not the decorated response. */
+  revision: string | null;
+}
+
+export interface RepoConfigUpdateResponse extends RepoConfigSnapshot {
   success: boolean;
+}
+
+export class StaleRepositoryConfigError extends Error {
+  constructor() {
+    super('Repository configuration changed. Review the current list and repeat your change.');
+    this.name = 'StaleRepositoryConfigError';
+  }
 }
 
 export interface GithubReposResponse {
   repos: string[];
+  suggestionScope?: 'installation' | 'unverified';
 }
 
 export interface FollowupKeywordsResponse {
@@ -57,10 +70,37 @@ export interface PrimaryProcessingLabelsResponse {
 
 type ConfigWriteResponse<T> = T & { success: boolean };
 
-export const getRepoConfig = (): Promise<RepoConfigResponse> => getJson('/api/config/repos');
-export const updateRepoConfig = (repos: MonitoredRepo[]): Promise<RepoConfigUpdateResponse> =>
-  postJson('/api/config/repos', { repos_to_monitor: repos });
-export const getAvailableGithubRepos = (): Promise<GithubReposResponse> => getJson('/api/github/repos');
+const repositoryRevision = (response: Response): string | null =>
+  response.headers.get('X-ProPR-Config-Revision')?.trim() || null;
+
+export const getRepoConfig = async (): Promise<RepoConfigSnapshot> => {
+  const response = await apiFetch(`${API_BASE_URL}/api/config/repos`, { credentials: 'include', cache: 'no-store' });
+  await handleApiResponse(response);
+  const data = await response.json() as RepoConfigResponse;
+  return { ...data, revision: repositoryRevision(response) };
+};
+
+export const updateRepoConfig = async (
+  repos: MonitoredRepo[], expectedRevision: string,
+): Promise<RepoConfigUpdateResponse> => {
+  // A whole-list write without the snapshot revision can delete another
+  // administrator's repositories. Never downgrade this client to that path.
+  if (!expectedRevision?.trim()) throw new Error('Cannot save without a repository revision. Reload this page and repeat the change.');
+  const response = await apiFetch(`${API_BASE_URL}/api/config/repos`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, credentials: 'include',
+    body: JSON.stringify({ repos_to_monitor: repos, expectedRevision }),
+  });
+  if (response.status === 409) {
+    const body = await response.clone().json().catch(() => null);
+    if (body?.code === 'STALE_REVISION' && body.committed !== true) throw new StaleRepositoryConfigError();
+  }
+  await handleApiResponse(response);
+  const data = await response.json() as RepoConfigResponse & { success: boolean };
+  return { ...data, revision: repositoryRevision(response) };
+};
+/** The Add Repository picker opts in to installation suggestions; other consumers retain account visibility. */
+export const getAvailableGithubRepos = (scope?: 'installation'): Promise<GithubReposResponse> =>
+  getJson(scope === 'installation' ? '/api/github/repos?scope=installation' : '/api/github/repos');
 export const getRepoBranches = (owner: string, repo: string): Promise<RepoBranchesResponse> =>
   getJson(`/api/github/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/branches`);
 export const getRepoWorkflows = (owner: string, repo: string): Promise<RepoWorkflowsResponse> =>
@@ -110,6 +150,10 @@ export interface AgentCliVersionState {
   configuredVersion: string | null;
   /** The CLI version runs use right now; null when no image is in use yet. */
   effectiveVersion: string | null;
+  /** Verified CLI for catalog compatibility on this agent's local Docker runtime. */
+  localCatalogVersion?: string;
+  /** Version proof usable for Claude review sizing, absent for operator-mutable image tags. */
+  reviewCliVersion?: string;
   status: 'ready' | 'preparing' | 'failed';
   error?: string;
   /** The next automatic attempt: a backoff retry or the end of a circuit cooldown. */

@@ -7,6 +7,7 @@ import type {
     PullRequestEvent, CheckRunEvent, CheckSuiteEvent, PushEvent,
 } from '@octokit/webhooks-types';
 import type { StatusEventPayload } from './checkRunHandler.js';
+import type { ClosedPullRequestBranch } from '../git/closedPullRequestBranch.js';
 
 export function getRepositoryFullName(payload: unknown): string | null {
     if (typeof payload !== 'object' || payload === null || !('repository' in payload)) return null;
@@ -38,6 +39,21 @@ export const isPullRequestReviewCommentCreatedEvent = (payload: PullRequestRevie
 export const isPullRequestReviewCommentDeletedEvent = (payload: PullRequestReviewCommentEvent): payload is PullRequestReviewCommentDeletedEvent => payload.action === 'deleted';
 export const isPullRequestReviewCommentEditedEvent = (payload: PullRequestReviewCommentEvent): payload is PullRequestReviewCommentEditedEvent => payload.action === 'edited';
 
+/** GitHub's webhook schemas allow a null comment author, even though the
+ * installed webhook TypeScript definitions still require a User. Never use
+ * the delivery sender in place of the comment's own identifiable author. */
+export function hasCommentAuthor(comment: { user?: { login?: unknown } | null } | null | undefined): boolean {
+    const login = comment?.user?.login;
+    return typeof login === 'string' && login.trim().length > 0;
+}
+
+export function isUnattributableCommentEvent(eventType: string, payload: unknown): boolean {
+    const event = eventType === 'issue_comment' && isIssueCommentEvent(payload) ? payload
+        : eventType === 'pull_request_review_comment' && isPullRequestReviewCommentEvent(payload) ? payload : null;
+    // Deletion by comment ID withdraws previous work; it does not authorize a new request.
+    return !!event && (event.action === 'created' || event.action === 'edited') && !hasCommentAuthor(event.comment);
+}
+
 export function isPullRequestEvent(payload: unknown): payload is PullRequestEvent {
     return typeof payload === 'object' && payload !== null && 'pull_request' in payload && 'action' in payload && !('comment' in payload);
 }
@@ -62,11 +78,15 @@ export function isStatusEvent(payload: unknown): payload is StatusEventPayload {
 export function getClosedSameRepoPullRequestHead(
     eventType: string,
     payload: unknown,
-): { owner: string; repoName: string; ref: string; sha: string } | null {
+): ClosedPullRequestBranch | null {
     if (eventType !== 'pull_request' || !isPullRequestEvent(payload) || payload.action !== 'closed') return null;
-    const { head } = payload.pull_request;
-    const base = payload.repository;
-    if (!head?.repo?.full_name || head.repo.full_name.toLowerCase() !== base.full_name.toLowerCase()) return null;
-    const [owner, repoName] = base.full_name.split('/');
-    return { owner, repoName, ref: head.ref, sha: head.sha };
+    const repository = getRepositoryFullName(payload);
+    const pr = payload.pull_request;
+    if (!pr || !repository || typeof pr.head?.repo?.full_name !== 'string'
+        || pr.head.repo.full_name.toLowerCase() !== repository.toLowerCase()
+        || typeof pr.head.ref !== 'string' || typeof pr.head.sha !== 'string'
+        || !Number.isSafeInteger(pr.number) || typeof pr.closed_at !== 'string') return null;
+    const [owner, repoName, extra] = repository.split('/');
+    if (!owner || !repoName || extra !== undefined) return null;
+    return { owner, repoName, ref: pr.head.ref, sha: pr.head.sha, number: pr.number, closedAt: pr.closed_at };
 }

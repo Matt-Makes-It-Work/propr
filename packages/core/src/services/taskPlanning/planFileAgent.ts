@@ -13,14 +13,17 @@ import { constants } from 'node:fs';
 import { lstat, mkdir, mkdtemp, open, readdir, realpath, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import type { AgentExecutionResult } from '../../agents/types.js';
 import type { PlanItem } from '../../claude/prompts/plannerPrompts.js';
 import type { ExecutionType } from '../../utils/llmMetrics.types.js';
 import logger from '../../utils/logger.js';
 import { PlanningFailedError } from '../planning/index.js';
-import { PlanImportInputError } from '../planning/planningErrors.js';
+import { AGENT_RUN_REFUSED_CODE, PlanImportInputError, PlanRunRefusedError } from '../planning/planningErrors.js';
+import { withHostWorkspace } from '../../agents/runtime/hostWorkspaceRequirement.js';
 import type { SyntheticRoutingSession } from '../syntheticRoutingService.js';
-import { isNonRetryableSyntheticFailure } from '../syntheticRoutingTypes.js';
-import { PLAN_FILE, PLAN_TASKS_DIR, PLAN_VALIDATOR_FILE, PLAN_VALIDATOR_SCRIPT, validatePlanTaskFiles, validatePlanText } from './planValidation.js';
+import { isNonRetryableSyntheticFailure, usageLimitRetry } from '../syntheticRoutingTypes.js';
+import { validateDotPlanOutput, type DotPlanInput } from './dotPlanWorkspace.js';
+import { PLAN_FILE, PLAN_ORIGINAL_FILE, PLAN_TASKS_DIR, PLAN_VALIDATOR_FILE, PLAN_VALIDATOR_SCRIPT, validatePlanTaskFiles, validatePlanText } from './planValidation.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -177,6 +180,21 @@ async function resolveAgent(model: string, routingSession?: SyntheticRoutingSess
   return { runner: agent, model: resolveModelAlias(modelName) };
 }
 
+/** Model selection cannot widen the set of scratch files eligible for a Dot handoff. */
+function dotInputForPlan(options: PlanFileAgentOptions): DotPlanInput | undefined {
+  const sources = options.files || {};
+  const count = Object.keys(sources).length;
+  if (options.importing) return undefined;
+  if (options.purpose === 'generation' && options.taskFiles && !count && options.original === undefined) {
+    return { kind: 'generate' };
+  }
+  if (options.purpose === 'repair' && !options.taskFiles && count === 2 && options.original !== undefined &&
+      sources[PLAN_FILE] === options.original && sources[PLAN_ORIGINAL_FILE] === options.original) {
+    return { kind: 'repair', original: options.original, document: options.document, salvage: options.salvage };
+  }
+  return undefined;
+}
+
 /** Track every attempt until cleanup, including one whose preparation fails. */
 async function preparePlanWorkspace(options: PlanFileAgentOptions, workspaces: string[]): Promise<string> {
   const root = planWorkspaceRoot();
@@ -197,9 +215,26 @@ async function preparePlanWorkspace(options: PlanFileAgentOptions, workspaces: s
   return workspace;
 }
 
+async function acceptDotPlan<T>(input: DotPlanInput | undefined, result: AgentExecutionResult, options: PlanFileAgentOptions): Promise<T> {
+  const payload = result.dotPlanResult;
+  if (!input || !payload || !result.success) throw new PlanningFailedError('Dot returned files for a different planning mode.');
+  try {
+    const accepted = await validateDotPlanOutput(input, options.prompt, payload.inputDigest, payload.files);
+    if (accepted.kind !== 'plan') throw new Error('Dot returned no plan.');
+    return JSON.parse(accepted.planText) as T;
+  } catch (error) {
+    throw new PlanningFailedError(`Dot plan ${options.purpose} failed validation: ${(error as Error).message}`);
+  }
+}
+
+function planLogger(correlationId?: string) {
+  return correlationId ? logger.withCorrelation(correlationId) : logger;
+}
+
 export async function runPlanFileAgent<T = PlanItem[]>(options: PlanFileAgentOptions): Promise<T> {
   const { purpose, prompt, original, taskFiles = false, importing = false, document = false, salvage = false, model, draftId, repository, githubToken, executionType, correlationId, metadata, routingSession } = options;
-  const log = correlationId ? logger.withCorrelation(correlationId) : logger;
+  const log = planLogger(correlationId);
+  const dotPlanInput = dotInputForPlan(options);
   const workspaces: string[] = [];
   try {
     let workspace = await preparePlanWorkspace(options, workspaces);
@@ -216,7 +251,9 @@ export async function runPlanFileAgent<T = PlanItem[]>(options: PlanFileAgentOpt
     const { buildAnalysisWorkRef, withTaskLogAttribution } = await import('../../utils/llmLogger.js');
     const [repoOwner = 'unknown', repoName = 'unknown'] = repository.split('/');
     log.info({ purpose, model, workspace, taskFiles }, 'Running plan file agent');
-    const result = await runner.executeTask({
+    // The plan is read back from this local workspace, so the run needs it bind-mounted: placement
+    // refuses runners that cannot (remote, provider-backed) before any machine is started.
+    const result = await withHostWorkspace(`plan ${purpose}`, () => runner.executeTask({
       worktreePath: workspace,
       issueRef: { number: 0, repoOwner, repoName },
       prompt,
@@ -225,15 +262,18 @@ export async function runPlanFileAgent<T = PlanItem[]>(options: PlanFileAgentOpt
       model: resolvedModel,
       taskId: draftId,
       maxTurns: PLAN_AGENT_MAX_TURNS,
+      dotPlanInput,
       metadata: withTaskLogAttribution({ ...metadata, planFileAgent: purpose }, {
         executionType,
         workRef: buildAnalysisWorkRef(executionType, draftId, repository),
       }),
-    }, prepareAttemptWorkspace).catch(async error => {
+    }, prepareAttemptWorkspace)).catch(async error => {
       // Preserve terminal failures before inspecting output: an empty workspace
       // does not authorize retrying explicit cancellation or other terminal errors.
       // Usage limits also keep their identity for upstream requeueing.
-      if ((error as Error)?.name === 'UsageLimitError' || isNonRetryableSyntheticFailure(error)) throw error;
+      if (usageLimitRetry(error) || isNonRetryableSyntheticFailure(error)) throw error;
+      // Refused before launch: no other attempt or the reply fallback can run where this one could not.
+      if ((error as { code?: unknown })?.code === AGENT_RUN_REFUSED_CODE) throw new PlanRunRefusedError(`Plan ${purpose} could not run: ${(error as Error).message}`);
       let producedOutput: boolean;
       try {
         // A later empty attempt must not erase evidence that an earlier one ran.
@@ -252,8 +292,12 @@ export async function runPlanFileAgent<T = PlanItem[]>(options: PlanFileAgentOpt
       throw new PlanFileAgentUnavailableError(`Plan ${purpose} agent could not run: ${(error as Error).message}`);
     });
 
+    if (!result.success && result.errorCode === AGENT_RUN_REFUSED_CODE) throw new PlanRunRefusedError(`Plan ${purpose} could not run: ${result.error}`);
     const agentFailure = result.success ? '' : ` The agent reported: ${(result.error || 'execution failed').slice(0, 300)}`;
     if (purpose === 'generation' && !result.success) throw new PlanningFailedError(`Plan generation did not finish.${agentFailure}`);
+    // Dot returns only data. Do not copy it into the worker's scratch worktree;
+    // validate it with ProPR's own script and exact in-memory original instead.
+    if (result.dotPlanResult !== undefined) return await acceptDotPlan<T>(dotPlanInput, result, options);
     // Never trust the workspace copy of the validator or of the original.
     let planText: string | null;
     let report;

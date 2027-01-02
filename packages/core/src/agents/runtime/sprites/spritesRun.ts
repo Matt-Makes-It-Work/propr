@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import type { Sprite } from '@fly/sprites';
+import { claudeCodeConnectorEnvironment } from '@propr/shared';
 import { SCRATCH_WORKSPACE_SCRIPT, WORKSPACE_DIRECT_AGENT_LAUNCH, WORKSPACE_TRANSPORT_SCRIPT, WORKSPACE_TRANSPORT_RESULT_DIR, WORKSPACE_TRANSPORT_ENVIRONMENT as E, WORKSPACE_TRANSPORT_TOKEN_ENV } from '../../../git/workspaceTransportScript.js';
 import { CredentialBroker, MAX_RETURNED_CREDENTIAL_BYTES, readRegularFileInside } from '../../credentials/broker.js';
 import { credentialRunRoot, envFileValues } from '../../credentials/hostCredentialStaging.js';
@@ -139,7 +140,7 @@ export function validateSpriteRun(launch: SpriteLaunch, defaults: EnvDefaults = 
     const credentials = binds.filter(m => m.credentialStore).map(m => {
         const { store } = m.credentialStore!;
         if (m.credentialStore!.provider !== provider) throw new Error('Mismatched Sprite credential store');
-        return { id: store, provider, store, canonicalRoot: m.source, readOnly: provider === 'pi' && m.readOnly };
+        return { id: store, provider, store, canonicalRoot: m.source, readOnly: m.readOnly && (provider === 'pi' || provider === 'opencode') };
     });
     if (new Set(credentials.map(c => c.id)).size !== credentials.length) throw new Error('Mismatched Sprite credential store');
     const prompts = binds.filter(isRemotePromptMount);
@@ -188,7 +189,7 @@ export function prepareSpriteRun(launch: SpriteLaunch,
         if (content.includes(token)) throw new Error('Sprites org credential found in a prompt file');
         return [mount.target, content.toString('base64')];
     });
-    const environment = { ...Object.fromEntries(env), ...bundle.secretEnv };
+    const environment = { ...Object.fromEntries(env), ...bundle.secretEnv, ...claudeCodeConnectorEnvironment(provider) };
     // Redacted from the run's output: store credentials (JSON, JSONC or dotenv), Vibe's `.env` key and credential variables.
     const secrets = redactableSecrets([transportToken, ...Object.values(bundle.secretEnv), ...credentialStoreSecrets(bundle.stores),
         ...credentialEnvNames(provider, env).map(name => env.get(name))]);

@@ -71,6 +71,8 @@ export interface ProcessTaskResult {
   success: boolean;
   issue?: CreatedIssue;
   error?: string;
+  /** The create request was definitively rejected, not a lost/uncertain response. */
+  creationRejected?: boolean;
 }
 
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
@@ -102,6 +104,8 @@ export async function createGitHubIssue(options: CreateIssueOptions): Promise<Cr
     labels: ['propr-planned']
   };
 
+  // Issue creation is not idempotent. A lost response must not trigger another POST;
+  // only GitHub's definite rejection of the issue type is followed by a second request.
   let response;
   try {
     response = await withRetry(
@@ -109,7 +113,7 @@ export async function createGitHubIssue(options: CreateIssueOptions): Promise<Cr
         ...basePayload,
         type: issueType,
       }),
-      { ...retryConfigs.githubApi, correlationId },
+      { ...retryConfigs.githubApi, maxAttempts: 1, correlationId },
       `create_issue_${owner}/${repoName}`
     );
   } catch (error) {
@@ -124,7 +128,7 @@ export async function createGitHubIssue(options: CreateIssueOptions): Promise<Cr
     }, 'GitHub rejected native issue type; retrying issue creation without type');
     response = await withRetry(
       () => octokit.request('POST /repos/{owner}/{repo}/issues', basePayload),
-      { ...retryConfigs.githubApi, correlationId },
+      { ...retryConfigs.githubApi, maxAttempts: 1, correlationId },
       `create_issue_${owner}/${repoName}`
     );
   }
@@ -244,7 +248,9 @@ export async function processTaskAndCreateIssue(options: ProcessTaskOptions): Pr
       taskTitle: task.title,
       error: (issueError as Error).message
     }, 'Failed to create GitHub issue after retries');
-    return { success: false, error: `Failed to create issue: ${(issueError as Error).message}` };
+    const status = (issueError as { status?: unknown })?.status;
+    const creationRejected = typeof status === 'number' && [400, 401, 403, 404, 422, 429].includes(status);
+    return { success: false, error: `Failed to create issue: ${(issueError as Error).message}`, creationRejected };
   }
 
   // Create plan_issue record to track this issue

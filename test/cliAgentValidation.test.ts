@@ -145,12 +145,41 @@ test("Claude validation cannot change ownership on the host credential bind", as
   mkdirSync(hostDir);
   const restore = installFakeDocker(logFile);
   try {
-    await validateAgents(fakeOrchestrator(), fakeConfig({ hostClaudeDir: hostDir }), { agents: ["claude"] });
+    await validateAgents(fakeOrchestrator(), fakeConfig({ hostClaudeDir: hostDir }), { agents: ["claude"], skipHost: true });
     const logged = readFileSync(logFile, "utf8");
     assert.match(logged, /run .*--cap-drop CHOWN .*--user 1000:1000/);
+    assert.match(logged, /run .*ENABLE_CLAUDEAI_MCP_SERVERS=false .*claude --settings \{"disableClaudeAiConnectors":true\}/);
   } finally {
     restore();
   }
+});
+
+test("Claude host validation applies the same denial without changing the host environment", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "propr-cli-claude-connectors-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  // Restore keys in place: replacing process.env detaches it from the real
+  // environment, so later tests' PATH fixtures would not reach subprocesses.
+  const changedKeys = ["PATH", "PROPR_FIXTURE_LOG", "ENABLE_CLAUDEAI_MCP_SERVERS"] as const;
+  const saved = Object.fromEntries(changedKeys.map(key => [key, process.env[key]]));
+  t.after(() => {
+    for (const key of changedKeys) {
+      if (saved[key] === undefined) delete process.env[key];
+      else process.env[key] = saved[key];
+    }
+  });
+  const log = join(dir, "invocations");
+  writeFileSync(join(dir, "claude"), `#!/bin/sh
+if [ "$1" = "--version" ]; then echo fixture; exit; fi
+printf '%s\n' "$ENABLE_CLAUDEAI_MCP_SERVERS" "$@" > "$PROPR_FIXTURE_LOG"
+printf 'mock response\n'
+`, { mode: 0o700 });
+  process.env.PATH = `${dir}${delimiter}${process.env.PATH ?? ""}`;
+  process.env.PROPR_FIXTURE_LOG = log;
+  process.env.ENABLE_CLAUDEAI_MCP_SERVERS = "true";
+  const rows = await validateAgents(fakeOrchestrator(), fakeConfig(), { agents: ["claude"] });
+  assert.equal(rows[0]?.host?.status, "ok");
+  assert.deepEqual(readFileSync(log, "utf8").split("\n").slice(0, 3), ["false", "--settings", '{"disableClaudeAiConnectors":true}']);
+  assert.equal(process.env.ENABLE_CLAUDEAI_MCP_SERVERS, "true");
 });
 
 test("Antigravity image validation leaves the prompt on stdin", async () => {
@@ -322,6 +351,8 @@ test("Claude login starts unprivileged and drops CHOWN even with an older entryp
   assert.ok(plan);
   assert.equal(plan.dockerArgs[plan.dockerArgs.indexOf("--user") + 1], "1000:1000");
   assert.equal(plan.dockerArgs[plan.dockerArgs.indexOf("--cap-drop") + 1], "CHOWN");
+  assert.ok(plan.dockerArgs.includes("ENABLE_CLAUDEAI_MCP_SERVERS=false"));
+  assert.deepEqual(plan.dockerArgs.slice(-5), ["claude", "--settings", '{"disableClaudeAiConnectors":true}', "auth", "login"]);
 });
 
 test("planAgentLogin runs a headless Pi login for one provider on the mounted agent dir", () => {

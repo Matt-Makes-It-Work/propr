@@ -5,9 +5,10 @@ import path from 'path';
 import { promisify } from 'util';
 import {
   getAgentRegistry,
+  AgentConfigPathUnavailableError,
+  OpenCodeModelProbeError,
   agentDockerImageExists,
-  checkRemoteRuntimeReadiness,
-  effectiveAgentRuntimeName,
+  checkAgentRunnerReadiness,
   enqueueAgentImagePreparation,
   loadAgents,
   resolveConfigPath,
@@ -18,10 +19,13 @@ import {
   type AgentRegistry,
   SyntheticAgent,
 } from '@propr/core';
-import { AGENT_DEFAULTS, isManagedAgentConfigPath } from '@propr/shared';
+import { AGENT_DEFAULTS, DOT_PLAYGROUND_REFUSAL, isManagedAgentConfigPath } from '@propr/shared';
 import { refuseDemoViewer, requireManageAgents } from '../permissionGuards.js';
 import { createAgentHealthCheck } from '../services/agentHealthCheck.js';
+import { readDotSetupChecklist } from '../services/dotSetupChecklist.js';
+import type { DotPollRedis } from '../mcp/dotWorkerPolling.js';
 import { remoteCredentialProblem } from '../services/agentCredentialStore.js';
+import { createOpenCodeModelDiscovery } from '../services/openCodeModelDiscovery.js';
 import { registerPiModelDiscoveryRoutes } from './piModelDiscoveryRoutes.js';
 
 const execFileAsync = promisify(execFile);
@@ -92,9 +96,7 @@ function inferOpenCodeDataPath(configPath: string, managedCredentials = false): 
   return path.join(os.homedir(), '.local', 'share', 'opencode');
 }
 
-async function discoverOpenCodeModels(agentId?: string): Promise<string[]> {
-  const agents = await loadAgents();
-  const savedAgent = agents.find(agent => agent.type === 'opencode' && (agentId ? agent.id === agentId : true));
+async function discoverLocalOpenCodeModels(savedAgent?: AgentConfig): Promise<string[]> {
   const managedCredentials = Boolean(
     savedAgent && isManagedAgentConfigPath(savedAgent.configPath),
   );
@@ -126,6 +128,8 @@ async function discoverOpenCodeModels(agentId?: string): Promise<string[]> {
     .filter(line => line && !line.includes(' ') && line.includes('/'))
     .map(toProprOpenCodeExternalModelId);
 }
+
+const discoverOpenCodeModels = createOpenCodeModelDiscovery({ localModels: discoverLocalOpenCodeModels });
 
 export async function hasLocalDockerImage(image: string): Promise<boolean> {
   try {
@@ -185,9 +189,20 @@ async function executeChatQuery(
     };
   }
 
+  if (agent.config.type === 'dot') {
+    return {
+      agentId: requestedAgentId,
+      ...(query.syntheticConfigId ? { syntheticConfigId: query.syntheticConfigId } : {}),
+      agentAlias: agent.config.alias,
+      model: canonicalChatModel(agent, query.model),
+      error: DOT_PLAYGROUND_REFUSAL,
+      durationMs: 0,
+    };
+  }
+
   const start = Date.now();
   const routingSession = agent instanceof SyntheticAgent
-    ? agent.beginRoutingSession(query.model)
+    ? agent.beginRoutingSession(query.model, 'playground')
     : undefined;
 
   try {
@@ -244,15 +259,16 @@ export async function resolveHealthCheckImage(
   return { error: 'Agent is not registered yet. Check again shortly.' };
 }
 
-export function createAgentRoutes() {
+export function createAgentRoutes(redis?: DotPollRedis) {
   const router = Router();
   const checkAgentHealth = createAgentHealthCheck({
     loadAgents,
+    readDotSetup: includePending => readDotSetupChecklist(redis, { includePending }),
     imageExists: agentDockerImageExists,
     prepareImage: enqueueAgentImagePreparation,
     createAgent: config => getAgentRegistry().createAgentFromConfig(config),
     resolveExecutionImage: resolveHealthCheckImage,
-    remoteReadiness: async config => checkRemoteRuntimeReadiness(config, await effectiveAgentRuntimeName(config)),
+    remoteReadiness: config => checkAgentRunnerReadiness(config),
     remoteCredentialProblem,
   });
 
@@ -263,6 +279,7 @@ export function createAgentRoutes() {
         res.status(404).json({ error: 'Agent not found' });
         return;
       }
+      if (result.dotPendingWork) res.setHeader('Cache-Control', 'no-store');
       res.json(result);
     } catch {
       res.status(500).json({ error: 'Could not check agent health' });
@@ -274,12 +291,21 @@ export function createAgentRoutes() {
   router.get('/opencode/models', requireManageAgents, refuseDemoViewer, async (req: Request, res: Response): Promise<void> => {
     try {
       const agentId = typeof req.query.agentId === 'string' ? req.query.agentId : undefined;
-      const models = await discoverOpenCodeModels(agentId);
+      const agents = await loadAgents();
+      const saved = agents.find(agent => agent.type === 'opencode' && (!agentId || agent.id === agentId));
+      const models = await discoverOpenCodeModels(saved, Boolean(agentId));
       res.json({ models });
     } catch (error) {
-      const err = error as Error;
-      console.error('Error in /api/agents/opencode/models:', err);
-      res.status(502).json({ error: 'Failed to discover OpenCode models', details: err.message });
+      if (error instanceof OpenCodeModelProbeError) {
+        res.status(error.status).json({ error: error.message, code: 'OPENCODE_MODEL_DISCOVERY_UNAVAILABLE' });
+        return;
+      }
+      if (error instanceof AgentConfigPathUnavailableError) {
+        res.status(502).json({ error: 'The OpenCode credential store is not available here. Check the agent credential settings.',
+          code: 'OPENCODE_MODEL_DISCOVERY_UNAVAILABLE', details: error.message });
+        return;
+      }
+      res.status(502).json({ error: 'OpenCode could not list models. Check the agent login and runtime, then try again.', code: 'OPENCODE_MODEL_DISCOVERY_UNAVAILABLE' });
     }
   });
 
@@ -287,7 +313,7 @@ export function createAgentRoutes() {
   // agent configuration, so authenticated members may use it.
   router.post('/chat', async (req: Request, res: Response): Promise<void> => {
     try {
-      const { queries, prompt, context } = req.body as AgentChatRequest;
+      const { queries, prompt, context } = (req.body ?? {}) as AgentChatRequest;
 
       // Validate input
       if (!queries || !Array.isArray(queries) || queries.length === 0) {

@@ -13,7 +13,7 @@ const { sanitizeErrorMessage } = await import('../src/jobs/errorSanitizer.js');
 const { describeFailureCause } = await import('../src/jobs/failureCause.js');
 const { stripUpstreamPageTitles } = await import('../src/jobs/upstreamPageTitle.js');
 const { releasedTriggerLabels } = await import('../src/jobs/issueJobCompletionLabels.js');
-const { taskPageUrl } = await import('../src/jobs/taskPageUrl.js');
+const { issueTaskPageUrl, taskPageUrl } = await import('../src/jobs/taskPageUrl.js');
 const { generateCompletionComment, generateCompletionCommentParts } = await import('../packages/core/src/utils/github/logFiles.js');
 const { buildCiFailureFollowupComment } = await import('../packages/core/src/webhook/ciFailureFollowup.js');
 const { getCommentRevisionIdentity } = await import('../packages/core/src/webhook/commentEventHandler.js');
@@ -41,7 +41,7 @@ after(async () => {
 
 describe('failed or invalid review comments (PR #3573, PR #3454)', () => {
     test('"Review failed:" with an empty message says why and carries the error marker', () => {
-        const comment = buildReviewErrorComment('Claude Sonnet', 'claude-sonnet', '');
+        const comment = buildReviewErrorComment(assignment, '');
 
         assert.ok(comment.includes('❌ **Review failed.** The provider call failed without an error message.'));
         assert.doesNotMatch(comment, /\*\*Review failed:\*\* *\n/);
@@ -50,7 +50,7 @@ describe('failed or invalid review comments (PR #3573, PR #3454)', () => {
     });
 
     test('a provider error becomes one sentence without the upstream page title', () => {
-        const comment = buildReviewErrorComment('Claude Sonnet', 'claude-sonnet', 'API Error: 403 Attention Required! | Cloudflare');
+        const comment = buildReviewErrorComment(assignment, 'API Error: 403 Attention Required! | Cloudflare');
 
         assert.ok(comment.includes('❌ **Review failed.** The provider call failed: API Error: HTTP 403.'));
         assert.ok(!comment.includes('Cloudflare'));
@@ -72,7 +72,11 @@ describe('failed or invalid review comments (PR #3573, PR #3454)', () => {
             assert.ok(!comment.includes('/fix all'));
             assert.match(comment, ERROR_MARKER);
         }
-        assert.ok(unparsable.includes('[View Task](https://propr.example/tasks/t-1)'));
+        assert.equal(unparsable.split('https://propr.example/tasks/t-1').length - 1, 1);
+        assert.match(unparsable, /<a href="https:\/\/propr\.example\/tasks\/t-1"><picture>/);
+        assert.match(unparsable, /alt="View in ProPR"/);
+        assert.ok(!empty.includes('<picture>'));
+        assert.ok(unparsable.indexOf('<picture>') < unparsable.indexOf('<!-- propr:ai-review'));
         assert.match(unparsable, /error="true" task="t-1"/);
     });
 
@@ -94,6 +98,10 @@ describe('failed or invalid review comments (PR #3573, PR #3454)', () => {
         assert.ok(body.includes('Posted 1 review, 1 failed:'));
         assert.ok(!body.includes('Posted 2 reviews'));
         assert.match(body, /issuecomment-2\) \(failed\)/);
+        assert.equal(body.split('https://propr.example/tasks/t-1').length - 1, 1);
+        assert.match(body, /alt="View in ProPR"/);
+        assert.ok(body.indexOf('<picture>') < body.indexOf('Posted 1 review'));
+        assert.match(body.split('\n')[0], /href="https:\/\/propr\.example\/tasks\/t-1"/);
     });
 
     test('every review failing reads "Posted 0 reviews"', () => {
@@ -121,7 +129,9 @@ describe('failure comments (#3523, #3529, #3479)', () => {
         assert.ok(!body.includes('Comment ID'));
         assert.ok(!body.includes('0✓'));
         assert.ok(!body.includes('Please check the logs'));
-        assert.match(body, /\[View task\]\(https?:\/\/[^)]+\/tasks\?task=pr-comments-batch-1\)/);
+        assert.match(body.split('\n')[0], /href="https?:\/\/[^"]+\/tasks\?task=pr-comments-batch-1"/);
+        assert.equal(body.split('task=pr-comments-batch-1').length - 1, 1);
+        assert.match(body, /alt="View task"/);
         assert.ok(!body.includes('propr:work-evidence'));
     });
 
@@ -132,6 +142,23 @@ describe('failure comments (#3523, #3529, #3479)', () => {
         });
         assert.ok(body.includes('Comment IDs: 6935101767✓, 6935101768✓\n<!-- propr:work-evidence phase=failed'));
         assert.ok(!body.includes('0✓,'));
+    });
+
+    test('a fork follow-up failure presents one action before the destination without changing handoff or failure receipts', async () => {
+        const { normalFailureHandoffMarkers } = await import('../src/jobs/followupHandoffMarker.js');
+        const handoffMarkers = normalFailureHandoffMarkers({ repository: 'acme/widgets', pull_request: 7, incarnation: 'failure-fixture' });
+        const publicationStatus = 'Implementation destination: [continuation PR #38](https://github.com/acme/widgets/pull/38). Original discussion: https://github.com/acme/widgets/pull/7.';
+        const body = buildFollowupFailureCommentBody({
+            handoffMarkers, publicationStatus, authorsText: '@octo', errorMessage: 'boom',
+            comments: [{ id: 11, author: 'octo' }], taskId: 'continued-failure',
+        });
+        assert.ok(body.startsWith(handoffMarkers + '\n\n'));
+        const paragraphs = body.slice(handoffMarkers.length + 2).split('\n\n');
+        assert.match(paragraphs[0], /Failed to apply follow-up changes.*alt="View task"/);
+        assert.equal(paragraphs[1], publicationStatus);
+        assert.equal(body.split('task=continued-failure').length - 1, 1);
+        assert.equal(body.split(publicationStatus).length - 1, 1);
+        assert.match(body, /Comment ID: 11✓\n<!-- propr:work-evidence phase=failed trigger-comment-ids=11 -->/);
     });
 
     test('a crashed agent process is named in plain words', () => {
@@ -150,7 +177,7 @@ describe('failure comments (#3523, #3529, #3479)', () => {
         assert.ok(buildFollowupFailureCommentBody({
             authorsText: '@octocat', errorMessage: message, comments: [],
         }).includes(sentence));
-        const review = buildReviewErrorComment('Claude Sonnet', 'claude-sonnet', message);
+        const review = buildReviewErrorComment(assignment, message);
         assert.ok(review.includes(`❌ **Review failed.** ${sentence}`));
         assert.ok(!review.includes('The provider call failed'));
         // Other provider failures keep their generic wording.
@@ -181,7 +208,10 @@ describe('failure comments (#3523, #3529, #3479)', () => {
         assert.ok(!comment.includes('API cost: $0.00'));
         assert.ok(!comment.includes('/logs/executions'));
         assert.ok(!comment.includes('Log files stored at'));
-        assert.ok(comment.includes('[View task](https://propr.example/tasks/issue-3529)'));
+        assert.equal(comment.split('https://propr.example/tasks/issue-3529').length - 1, 1);
+        assert.match(comment.split('\n')[0], /<picture>/);
+        assert.match(comment, /<a href="https:\/\/propr\.example\/tasks\/issue-3529"><picture>/);
+        assert.match(comment, /alt="View task"/);
     });
 
     test('a run that used tokens still reports them and their cost', async () => {
@@ -221,6 +251,22 @@ describe('PR bodies (66 of 77 bodies carried a debug block)', () => {
     test('without a task URL the logs part is empty', async () => {
         const parts = await generateCompletionCommentParts({ success: true, rawOutput: 'raw' }, { number: 1, repoOwner: 'o', repoName: 'r' });
         assert.strictEqual(parts.logs, '');
+    });
+
+    test('issue start and replacement preserve their frontend origin while using the dotted task query route', (t) => {
+        const original = process.env;
+        process.env = { ...original };
+        t.after(() => { process.env = original; });
+        delete process.env.FRONTEND_URL;
+        delete process.env.WEB_UI_URL;
+        assert.equal(issueTaskPageUrl('issue.1'), 'http://localhost:5173/tasks?task=issue.1');
+        assert.equal(taskPageUrl('issue.1'), 'https://gitfix.dev/tasks?task=issue.1');
+        process.env.WEB_UI_URL = 'https://other.example';
+        assert.equal(issueTaskPageUrl('issue.1'), 'http://localhost:5173/tasks?task=issue.1');
+        process.env.FRONTEND_URL = 'https://self-hosted.example/base/';
+        assert.equal(issueTaskPageUrl('issue.1'), 'https://self-hosted.example/base/tasks?task=issue.1');
+        assert.equal(issueTaskPageUrl('replacement.2/slash'), 'https://self-hosted.example/base/tasks?task=replacement.2%2Fslash');
+        assert.equal(taskPageUrl('issue.1'), 'https://other.example/tasks?task=issue.1');
     });
 
     test('the View task link uses the dashboard route on a single-origin Fly instance', async (t) => {

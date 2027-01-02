@@ -1,6 +1,10 @@
+import { reservedAccountAlias } from '@propr/shared';
+import { refreshInstalledCatalog } from '../config/modelCatalogStore.js';
 import logger from '../utils/logger.js';
 import { Agent, AgentConfig } from './types.js';
 import { ClaudeAgent } from './impl/ClaudeAgent.js';
+import { applyRegisteredAgentRuntimePreferences } from './agentRegistryRuntimePreferences.js';
+import { AgentRegistryRefreshQueue } from './agentRegistryRefreshQueue.js';
 import * as configManager from '../config/configManager.js';
 import { closeConnection } from '../db/connection.js';
 import { shutdownQueue } from '../queue/taskQueue.js';
@@ -10,6 +14,8 @@ import { SyntheticAgentRegistry, type BeginSyntheticRoutingOptions, type Synthet
 import { createAgentFromConfig } from './createAgentFromConfig.js';
 import { isAwaitingWorkerImagePreparation } from './agentCliVersionState.js';
 import { instrumentAgentRuntimeEvents } from './agentRuntimeEvent.js';
+import { isProjectedStockDotAgent } from '../config/stockDotAgent.js';
+import { createConfiguredAgent, refreshDotAgentsAfterImageRefusal } from './dot/dotAgentRegistration.js';
 import { resolveDefaultAgentConfig, resolveUnifiedAgentImage } from './agentImagePreparation.js';
 import { dockerAgentRuntimeInUse } from './runtime/runtimeSelection.js';
 import { closeAgentImagePreparationQueue, enqueueAgentImagePreparation } from './agentImagePreparationQueue.js';
@@ -41,8 +47,9 @@ export class AgentRegistry {
     private runtimePackagesUpdatedAt: string | undefined;
     private runtimePackageStateCheckAfter = 0;
     private runtimePackageStateUnavailable = false;
-    private pendingRefresh: Promise<void> | null = null;
-    private pendingRefreshPreparesImages = false;
+    private refreshQueue = new AgentRegistryRefreshQueue(mode =>
+        mode === 'runtime' ? this.refreshRuntimePreferences() : this.refreshRegistry(mode === 'prepare'));
+    private configuredDirectAgents = new WeakSet<Agent>();
     private pendingBackgroundRefresh: Promise<void> | null = null;
     private unavailableUnifiedAgentImage: UnavailableUnifiedAgentImage | null = null;
     private unifiedBaseImage = new UnifiedBaseImageState();
@@ -74,13 +81,8 @@ export class AgentRegistry {
      * work; first-use initialization and missing-image recovery use the
      * preparation path below so execution cannot remain permanently degraded.
      */
-    refresh({ afterConfigWrite = false }: { afterConfigWrite?: boolean } = {}): Promise<void> {
-        if (afterConfigWrite && this.pendingRefresh) {
-            // A refresh already in flight may have read the config before the commit.
-            const refreshCommittedConfig = () => this.requestRefresh(false);
-            return this.pendingRefresh.then(refreshCommittedConfig, refreshCommittedConfig);
-        }
-        return this.requestRefresh(false);
+    refresh({ afterConfigWrite = false, runtimeOnly = false }: { afterConfigWrite?: boolean; runtimeOnly?: boolean } = {}): Promise<void> {
+        return this.refreshQueue.request(runtimeOnly ? 'runtime' : 'inspect', afterConfigWrite);
     }
 
     /**
@@ -89,7 +91,7 @@ export class AgentRegistry {
      * API and analysis processes use the worker-owned preparation queue when an
      * image is missing. Ordinary configuration reloads use refresh().
      */
-    prepareImagesAndRefresh(): Promise<void> { return this.requestRefresh(true); }
+    prepareImagesAndRefresh(): Promise<void> { return this.refreshQueue.request('prepare'); }
 
     /** Runs automatic preparation through this registry's backoff and circuit. */
     async recoverImagesAndRefresh(): Promise<void> {
@@ -104,27 +106,19 @@ export class AgentRegistry {
      */
     setImagePreparationOwner(owner = true): void { this.imagePreparationOwner = owner; }
 
-    private requestRefresh(prepareImages: boolean): Promise<void> {
-        if (this.pendingRefresh) {
-            if (!prepareImages || this.pendingRefreshPreparesImages) return this.pendingRefresh;
-            return this.pendingRefresh.then(() => this.requestRefresh(true));
-        }
-
-        this.pendingRefreshPreparesImages = prepareImages;
-        const refresh = this.refreshRegistry(prepareImages)
-            .finally(() => {
-                this.pendingRefresh = null;
-                this.pendingRefreshPreparesImages = false;
-            });
-        this.pendingRefresh = refresh;
-        return refresh;
+    private async refreshRuntimePreferences(): Promise<void> {
+        const persisted = await configManager.loadAgents({ fresh: true });
+        const changed = applyRegisteredAgentRuntimePreferences(persisted, {
+            agents: this.agents, aliases: this.agentsByAlias, configuredDirectAgents: this.configuredDirectAgents,
+        }, config => instrumentAgentRuntimeEvents(this.createAgentFromConfig(config)));
+        if (changed) this.goalCapabilityProbe.clear();
     }
 
     private async refreshRegistry(prepareImages: boolean): Promise<void> {
+        await refreshInstalledCatalog(true);
         logger.info('Refreshing agent registry...');
 
         try {
-            // Run migration to ensure all agents have version config
             await configManager.migrateAgentConfigs();
 
             const configs = await configManager.loadAgents({ fresh: true });
@@ -137,39 +131,30 @@ export class AgentRegistry {
                 this.defaultAgentAlias = null;
             }
 
-            if (configs.length === 0) {
+            if (configs.every(isProjectedStockDotAgent)) {
                 // Fallback: Create default Claude agent from ENV vars if no config exists
                 logger.info('No agents configured, creating default Claude agent from environment');
                 await this.registerDefaultAgent(prepareImages);
+                if (configs.length > 0) {
+                    refreshDotAgentsAfterImageRefusal(configs, this.agents, this.agentsByAlias, config => this.createAgentFromConfig(config));
+                    await this.syntheticAgents.register();
+                }
                 await this.captureRuntimePackageStateVersion();
                 this.initialized = true;
                 return;
             }
 
-            if (!configs.some(config => config.enabled)) {
-                // A non-empty, explicitly disabled configuration is different
-                // from an unconfigured installation: there is no execution
-                // runtime to prepare. This keeps no-work installations alive
-                // without weakening the empty-config default-agent fallback or
-                // any startup that has an enabled direct agent.
+            // Unlike an empty configuration, a disabled or Dot-only configuration needs no local image.
+            const local = configs.filter(config => config.type !== 'dot');
+            const localEnabled = local.some(config => config.enabled);
+            const bundleImage = localEnabled ? await this.ensureUnifiedAgentImage(local, prepareImages) : '';
+            if (!localEnabled) {
                 this.unifiedBaseImage.track(undefined, undefined);
                 this.markUnifiedAgentImageReady('');
-                this.agents.clear();
-                this.agentsByAlias.clear();
-                this.goalCapabilityProbe.clear();
-                this.syntheticAgents.clear();
-                await this.syntheticAgents.register();
-                await this.captureRuntimePackageStateVersion();
-                this.initialized = true;
-                logger.info(
-                    { configuredAgentCount: configs.length },
-                    'Agent registry initialized without an execution image because every configured direct agent is disabled',
-                );
-                return;
             }
-
-            const bundleImage = await this.ensureUnifiedAgentImage(configs, prepareImages);
-            if (!bundleImage) {
+            if (bundleImage === null) {
+                refreshDotAgentsAfterImageRefusal(configs, this.agents, this.agentsByAlias, config => this.createAgentFromConfig(config));
+                await this.syntheticAgents.register();
                 await this.captureRuntimePackageStateVersion();
                 this.initialized = true;
                 logger.warn(
@@ -203,11 +188,10 @@ export class AgentRegistry {
                         continue;
                     }
 
-                    config.dockerImage = bundleImage;
-
-                    const agent = instrumentAgentRuntimeEvents(this.createAgentFromConfig(config));
+                    const agent = createConfiguredAgent(config, bundleImage, config => this.createAgentFromConfig(config));
                     this.agents.set(config.id, agent);
                     this.agentsByAlias.set(config.alias, agent);
+                    this.configuredDirectAgents.add(agent);
 
                     logger.info({
                         agentId: config.id,
@@ -270,6 +254,7 @@ export class AgentRegistry {
         if (this.defaultAgentAlias) {
             const configuredAgent = this.agentsByAlias.get(this.defaultAgentAlias);
             if (configuredAgent) return configuredAgent;
+            if (reservedAccountAlias(this.defaultAgentAlias)) throw new Error(`Default account group "${this.defaultAgentAlias}" is unavailable. Select another default to run work.`);
         }
 
         // Then try to get agent with 'default' alias
@@ -329,6 +314,7 @@ export class AgentRegistry {
     }
 
     async ensureInitialized(): Promise<void> {
+        await refreshInstalledCatalog();
         if (!this.initialized) {
             if (this.imagePreparationOwner) {
                 await this.prepareImagesAndRefresh();

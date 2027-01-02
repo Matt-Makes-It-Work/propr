@@ -56,6 +56,7 @@ const perMillion = (price: number): number => price / 1_000_000;
  * Google: https://openrouter.ai/google/gemini-4-hydrogen,
  *         https://openrouter.ai/google/gemini-4-neon,
  *         https://openrouter.ai/google/gemini-4-carbon
+ * Gemini Helium estimate: https://cloud.google.com/model-garden/pricing
  */
 const OFFICIAL_MODEL_PRICING: Readonly<Record<string, ModelPricing>> = {
     // Fable 5.2 cached reads cost 2.5% of input, like Fable 5.1.
@@ -70,6 +71,11 @@ const OFFICIAL_MODEL_PRICING: Readonly<Record<string, ModelPricing>> = {
     'anthropic/claude-fable-5': {
         prompt: perMillion(10), completion: perMillion(50),
         cacheCreation: perMillion(12.5), cacheRead: perMillion(1)
+    },
+    // Opus/Sonnet 5.6 keep the 5.5 prices; on all four, cached reads cost 5% of input.
+    'anthropic/claude-opus-5.6': {
+        prompt: perMillion(4), completion: perMillion(20),
+        cacheCreation: perMillion(5), cacheRead: perMillion(0.2)
     },
     'anthropic/claude-opus-5.5': {
         prompt: perMillion(4), completion: perMillion(20),
@@ -99,9 +105,13 @@ const OFFICIAL_MODEL_PRICING: Readonly<Record<string, ModelPricing>> = {
         prompt: perMillion(2), completion: perMillion(10),
         cacheCreation: perMillion(2.5), cacheRead: perMillion(0.2)
     },
+    'anthropic/claude-sonnet-5.6': {
+        prompt: perMillion(2), completion: perMillion(10),
+        cacheCreation: perMillion(2.5), cacheRead: perMillion(0.1)
+    },
     'anthropic/claude-sonnet-5.5': {
         prompt: perMillion(2), completion: perMillion(10),
-        cacheCreation: perMillion(2.5), cacheRead: perMillion(0.2)
+        cacheCreation: perMillion(2.5), cacheRead: perMillion(0.1)
     },
     'anthropic/claude-sonnet-4.6': {
         prompt: perMillion(3), completion: perMillion(15),
@@ -229,6 +239,12 @@ const OFFICIAL_MODEL_PRICING: Readonly<Record<string, ModelPricing>> = {
     'google/gemini-4-carbon': {
         prompt: perMillion(2), completion: perMillion(10),
         cacheRead: perMillion(0.1)
+    },
+    // Gemini Helium, Google's standard global API rates for cost estimates only:
+    // $1.50/M input, $7.50/M output, $0.075/M cached reads. Not Antigravity plan billing.
+    'google/gemini-helium': {
+        prompt: perMillion(1.5), completion: perMillion(7.5),
+        cacheRead: perMillion(0.075)
     }
 };
 

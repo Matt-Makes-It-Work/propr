@@ -3,10 +3,14 @@ import { API_BASE_URL, apiFetch, handleApiResponse } from './apiClient';
 /** `GET /api/admin/sprites`: the Sprites this instance created (`propr-<marker>-*`). */
 export interface InstanceSprites {
   configured: boolean;
+  tokenSource?: 'settings' | 'environment' | 'none';
+  fallbackChanged?: 'changed' | 'removed';
   prefix: string | null;
   count: number;
   busy: number;
   capacity?: SpriteCapacity;
+  version?: 1 | 2;
+  versionUnavailable?: true;
   sprites: Array<{ name: string; status: string | null; createdAt: string | null }>;
 }
 
@@ -57,6 +61,25 @@ export async function updateSpriteCapacity(poolSize: number): Promise<SpriteCapa
     credentials: 'include',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ poolSize }),
+  });
+  await handle(response);
+  return response.json();
+}
+
+export async function updateSpriteVersion(version: 1 | 2): Promise<{ version: 1 | 2 }> {
+  const response = await apiFetch(`${API_BASE_URL}/api/admin/sprites/version`, {
+    method: 'PUT',
+    credentials: 'include',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ version }),
+  });
+  await handle(response);
+  return response.json();
+}
+
+export async function saveSpriteToken(token: string | null): Promise<{ source: 'settings' | 'environment' | 'none'; organization?: string; free?: number }> {
+  const response = await apiFetch(`${API_BASE_URL}/api/admin/sprites/token`, {
+    method: 'PUT', credentials: 'include', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token }),
   });
   await handle(response);
   return response.json();

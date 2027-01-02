@@ -1,6 +1,7 @@
-import { AGENT_EXECUTION_RUNTIME_LABELS, AGENT_TYPES, GOAL_RUNTIME_REQUIREMENT, isBetaAgentRuntime, type AgentExecutionCapabilities, type AgentExecutionRuntimeCapability, type ResolvedExtensionSet, type TaskExtensionsPreview } from '@propr/shared';
+import { AGENT_EXECUTION_RUNTIME_LABELS, LOCAL_AGENT_TYPES as AGENT_TYPES, GOAL_RUNTIME_REQUIREMENT, isBetaAgentRuntime, type AgentExecutionCapabilities, type AgentExecutionRuntimeCapability, type ResolvedExtensionSet, type TaskExtensionsPreview } from '@propr/shared';
 import type { OperatorCatalog } from '../../extensions/operatorCatalog.js';
 import { applyRuntimeSupport, extensionRuntimeSupport, serverExtensionClass } from '../../extensions/extensionRuntimeSupport.js';
+import { DEFAULT_CONFIG_PATHS, remoteExistingConfigRefusal } from '../../config/agentConfigPaths.js';
 import { runtimeWorkspaceTransports } from '../../git/workspaceTransportMode.js';
 import type { AgentNetworkMode } from '../../network/networkPolicy.js';
 import type { AgentConfig } from '../types.js';
@@ -9,6 +10,7 @@ import { runtimeExtensionCapabilities } from './extensionCapabilities.js';
 import { flyCliVersionRefusal } from './fly/flyCliVersions.js';
 import { getAgentRuntime, goalRuntimeAgentTypes, isRemoteGoalRuntime, nativeGoalRuntimeRefusal, registeredAgentRuntimes, restrictedNetworkRefusal, runtimePackagesRefusal, runtimeSupportsMcpReachableUrl } from './registry.js';
 import { REMOTE_AGENT_TYPES } from './remoteRunMounts.js';
+import { REMOTE_AGENT_RUNTIME } from './remoteRunnerRuntime.js';
 import { AGENT_RUNTIME_ENV, FLY_MACHINES_AGENT_RUNTIME, SPRITES_AGENT_RUNTIME, selectedAgentRuntimeName } from './runtimeSelection.js';
 import { SPRITES_AGENT_TYPES, spritesCliVersionRefusal, spritesProvidedCliVersion } from './sprites/spritesCliVersions.js';
 import { spritesMcpForwardEnabled, spritesMcpForwardTarget, spritesMcpTransportPreference } from './sprites/spritesMcpForwardConfig.js';
@@ -20,6 +22,7 @@ function agentRunMcpSetup(
     if (runtime.kind === FLY_MACHINES_AGENT_RUNTIME) {
         return 'Set PROPR_FLY_MCP_URL to an MCP URL the Machines can reach.';
     }
+    if (runtime.kind === REMOTE_AGENT_RUNTIME) return 'Set API_PUBLIC_URL to a public MCP URL, or PROPR_INTERNAL_API_URL to the worker’s internal plain-HTTP API URL for the runner forward.';
     if (runtime.kind !== SPRITES_AGENT_RUNTIME) return 'Configure an MCP URL the runtime can reach.';
 
     const preference = spritesMcpTransportPreference(environment);
@@ -50,7 +53,13 @@ export function describeAgentExecutionRuntime(
         : enforcement === 'egress-proxy-socket' ? 'proxy' : 'supported';
     const sprites = kind === SPRITES_AGENT_RUNTIME;
     const fly = kind === FLY_MACHINES_AGENT_RUNTIME;
+    const remote = runtime.kind === REMOTE_AGENT_RUNTIME;
     const goalAgentTypes = goalRuntimeAgentTypes(kind, environment);
+    const agentTypes = sprites ? SPRITES_AGENT_TYPES : fly || remote ? REMOTE_AGENT_TYPES : AGENT_TYPES;
+    const existingConfigRefusals = bindMounts ? [] : agentTypes.flatMap(type => {
+        const reason = remoteExistingConfigRefusal(DEFAULT_CONFIG_PATHS[type], kind, environment);
+        return reason ? [[type, reason] as const] : [];
+    });
     return {
         runtime: kind,
         bindMounts,
@@ -63,11 +72,13 @@ export function describeAgentExecutionRuntime(
         mcpPrivateNetwork: capabilities.supportsMcpPrivateNetwork,
         mcpReachableUrl: runtimeSupportsMcpReachableUrl(capabilities),
         mcpReverseForward: capabilities.supportsMcpReverseForward === true,
+        mcpRunnerForward: capabilities.supportsMcpRunnerForward === true,
         mcpUnavailable: agentRunMcpSetup(runtime, environment, networkMode),
         reattach: capabilities.reattach,
         workspaceTransports,
         extensions: runtimeExtensionCapabilities(runtime),
-        agentTypes: sprites ? SPRITES_AGENT_TYPES : fly ? REMOTE_AGENT_TYPES : AGENT_TYPES,
+        agentTypes,
+        ...(existingConfigRefusals.length && { existingConfigRefusals: Object.fromEntries(existingConfigRefusals) }),
         cliVersion: sprites ? 'pinned' : fly ? 'image' : 'selectable',
     };
 }
@@ -92,7 +103,8 @@ export function buildAgentExecutionCapabilities(
 ): Omit<AgentExecutionCapabilities, 'flyBetaDismissed'> {
     const runtimes = registeredAgentRuntimes().map(kind => describeAgentExecutionRuntime(kind, environment, networkMode));
     const runtimeEnvironment = { [AGENT_RUNTIME_ENV]: defaultRuntime };
-    const agents = configs.map(config => {
+    const localConfigs = configs.filter(config => config.type !== 'dot');
+    const agents = localConfigs.map(config => {
         const runtime = selectedAgentRuntimeName(config, runtimeEnvironment);
         const descriptor = runtimes.find(item => item.runtime === runtime);
         const typeSupported = descriptor?.agentTypes.includes(config.type);
@@ -108,7 +120,7 @@ export function buildAgentExecutionCapabilities(
         if (typeSupported && descriptor?.cliVersion === 'image') result.cliVersionRefusal = flyCliVersionRefusal(config);
         return result;
     });
-    const activeRuntimes = [...new Set(agents.filter((_, index) => configs[index].enabled !== false).map(agent => agent.runtime))];
+    const activeRuntimes = [...new Set(agents.filter((_, index) => localConfigs[index].enabled !== false).map(agent => agent.runtime))];
     return {
         defaultRuntime,
         activeRuntimes: activeRuntimes.length ? activeRuntimes : [defaultRuntime],

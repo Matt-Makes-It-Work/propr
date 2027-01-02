@@ -6,6 +6,7 @@
  * persistence are stubbed.
  */
 import assert from 'node:assert/strict';
+import { createReviewTaskStateFixture } from './fixtures/reviewTaskState.js';
 import { after, mock, test } from 'node:test';
 
 process.env.PROPR_DEMO_MODE = 'true';
@@ -117,7 +118,7 @@ test('a one-click review prompt amends the original objective with the completed
         context: { pullRequestNumber: 15, repoOwner: 'propr-ultrafix', repoName: 'propr-desktop-acceptance-20260909',
             correlationId: 'correlation', correlatedLogger: logger },
         llm: null, taskId: 'review-task', redisClient: {},
-        stateManager: { updateTaskState: async () => undefined, updateHistoryMetadata: async () => undefined, getTaskState: async () => null },
+        stateManager: createReviewTaskStateFixture('review-task'),
         state: {},
         validatePRAndComments: async () => ({
             skip: false, prData, llm: null,
@@ -129,7 +130,11 @@ test('a one-click review prompt amends the original objective with the completed
     } as never);
 
     assert.equal(result.status, 'complete');
-    assert.ok(postedComments.some(body => body.includes('Starting AI Code Review** requested by @integry, [github-actions](https://github.com/apps/github-actions)')));
+    const start = postedComments.find(body => body.includes('Starting AI Code Review** requested by @integry, [github-actions](https://github.com/apps/github-actions)'));
+    assert.ok(start);
+    assert.match(start.split('\n')[0], /href="[^"]+task=review-task"/);
+    assert.equal(start.split('task=review-task').length - 1, 1);
+    assert.doesNotMatch(start, /\[View Task(?: Details| Progress| Execution)?\]\(/i);
     assert.equal(prompts.length, 1);
     const [prompt] = prompts;
     const objectiveStart = prompt.indexOf('**ORIGINAL PR OBJECTIVE');

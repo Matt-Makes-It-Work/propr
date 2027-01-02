@@ -18,16 +18,25 @@
 # include amd64 binNMU suffixes, so do not build this Dockerfile for arm64
 # until those pins are split per architecture.
 ARG AGENT_PLATFORM=linux/amd64
-ARG UV_VERSION=0.8.17
+# Explicit version overrides keep selecting that tag; default builds use the
+# literal manifest-list pins below. Full UV_IMAGE / AGENT_NODE_IMAGE overrides
+# can also name an explicitly pinned custom image.
+ARG UV_VERSION
+ARG UV_IMAGE=${UV_VERSION:+ghcr.io/astral-sh/uv:${UV_VERSION}}
 # The node base is pinned to an exact release because `final` re-declares that
 # image's ENV (NODE_VERSION, YARN_VERSION) after flattening. Bump both
 # together; agent-base fails if they disagree with the base image.
-ARG AGENT_NODE_VERSION=22.23.4
-ARG AGENT_YARN_VERSION=1.22.22
-FROM --platform=${AGENT_PLATFORM} ghcr.io/astral-sh/uv:${UV_VERSION} AS uv-bin
-
-FROM --platform=${AGENT_PLATFORM} node:${AGENT_NODE_VERSION}-bookworm-slim AS agent-base
+ARG AGENT_NODE_DEFAULT_VERSION=22.23.4
 ARG AGENT_NODE_VERSION
+ARG AGENT_NODE_IMAGE=${AGENT_NODE_VERSION:+node:${AGENT_NODE_VERSION}-bookworm-slim}
+ARG AGENT_YARN_VERSION=1.22.22
+FROM --platform=${AGENT_PLATFORM} ghcr.io/astral-sh/uv:0.8.17@sha256:e4644cb5bd56fdc2c5ea3ee0525d9d21eed1603bccd6a21f887a938be7e85be1 AS uv-pinned
+FROM --platform=${AGENT_PLATFORM} ${UV_IMAGE:-uv-pinned} AS uv-bin
+
+FROM --platform=${AGENT_PLATFORM} node:22.23.4-bookworm-slim@sha256:5ec23b7c622b00547753bc6ffd78085dd868a68aeb41c8e0a1418f033e13d96d AS node-pinned
+FROM --platform=${AGENT_PLATFORM} ${AGENT_NODE_IMAGE:-node-pinned} AS agent-base
+ARG AGENT_NODE_DEFAULT_VERSION
+ARG AGENT_NODE_VERSION=${AGENT_NODE_DEFAULT_VERSION}
 ARG AGENT_YARN_VERSION
 
 # These package prefixes intentionally constrain the apt install set while
@@ -165,7 +174,7 @@ WORKDIR /home/node/workspace
 
 
 FROM agent-base AS claude-cli
-ARG CLAUDE_CLI_VERSION=2.1.345
+ARG CLAUDE_CLI_VERSION=2.1.357
 USER root
 RUN npm install -g "@anthropic-ai/claude-code@${CLAUDE_CLI_VERSION}" \
     && npm cache clean --force \
@@ -174,7 +183,7 @@ RUN npm install -g "@anthropic-ai/claude-code@${CLAUDE_CLI_VERSION}" \
 
 
 FROM agent-base AS codex-cli
-ARG CODEX_CLI_VERSION=0.178.0
+ARG CODEX_CLI_VERSION=0.180.0
 USER root
 RUN npm install -g "@openai/codex@${CODEX_CLI_VERSION}" \
     && npm cache clean --force \
@@ -183,7 +192,7 @@ RUN npm install -g "@openai/codex@${CODEX_CLI_VERSION}" \
 
 
 FROM agent-base AS opencode-cli
-ARG OPENCODE_CLI_VERSION=2.5.1
+ARG OPENCODE_CLI_VERSION=2.7.0
 USER root
 # Series 1 pins remain available for installations that selected an exact version.
 RUN case "$OPENCODE_CLI_VERSION" in 1.*) package=opencode-ai ;; *) package=@opencode/cli ;; esac \
@@ -207,9 +216,9 @@ USER node
 # hash cannot be pinned. Fetch the immutable versioned binary from the same
 # feed instead and check it against the feed's published .sha256 and, for the
 # default version, against the digest pinned here as well.
-ARG GROK_CLI_VERSION=2.0.21
-ARG GROK_CLI_PINNED_VERSION=2.0.21
-ARG GROK_CLI_PINNED_SHA256=c2e1e0e9b2fdc73e22ca750b739661e937f235ae5813dd2c4549c350f55bc08a
+ARG GROK_CLI_VERSION=2.0.31
+ARG GROK_CLI_PINNED_VERSION=2.0.31
+ARG GROK_CLI_PINNED_SHA256=096dcc26c625c745dc045761b5ca3025c2c95b954f049af1de4b4af6ec6287fc
 RUN set -eu; \
     test "$(uname -m)" = x86_64; \
     fetch() { \
@@ -241,7 +250,7 @@ RUN set -eu; \
 
 FROM agent-base AS pi-cli
 # Pi needs Node >= 22.19.0; agent-base pins AGENT_NODE_VERSION (22.23.x).
-ARG PI_CLI_VERSION=1.10.0
+ARG PI_CLI_VERSION=1.12.0
 USER root
 RUN npm install -g "@earendil-works/pi-coding-agent@${PI_CLI_VERSION}" \
     && npm cache clean --force \
@@ -257,7 +266,7 @@ RUN npm install -g "@earendil-works/pi-coding-agent@${PI_CLI_VERSION}" \
 
 
 FROM agent-base AS vibe-cli
-ARG VIBE_CLI_VERSION=3.2.4
+ARG VIBE_CLI_VERSION=3.2.10
 # mistral-vibe only publishes cp312 wheels; Debian bookworm's system python3 is 3.11,
 # so have uv fetch a managed interpreter into UV_PYTHON_INSTALL_DIR (/opt/uv/python).
 ARG VIBE_PYTHON_VERSION=3.12
@@ -280,12 +289,12 @@ RUN case "${VIBE_CLI_VERSION}" in \
 
 FROM agent-base AS agent-tank-cli
 # Local upstream fixes until the next Agent Tank release includes them.
-COPY patches/agent-tank-0.10.0.patch /tmp/agent-tank.patch
+COPY patches/agent-tank-0.11.0.patch /tmp/agent-tank.patch
 # Pinned here, not in CI: this literal is part of the Dockerfile content that
 # feeds the agent bundle content hash, so bumping it produces a new image tag.
 # An env-only override in CI would NOT change the tag and would silently ship a
 # different binary under an existing tag - do not do that.
-ARG AGENT_TANK_CLI_VERSION=0.10.0
+ARG AGENT_TANK_CLI_VERSION=0.11.0
 USER root
 # node-pty compiles against the toolchain already present in agent-base
 # (build-essential + python3), which is why this needs no extra apt packages.
@@ -299,9 +308,9 @@ RUN npm install -g "agent-tank@${AGENT_TANK_CLI_VERSION}" \
 
 
 FROM agent-base AS antigravity-cli
-ARG ANTIGRAVITY_CLI_VERSION=1.5.32
-ARG ANTIGRAVITY_CLI_RELEASE_ID=6473668667244544
-ARG ANTIGRAVITY_CLI_SHA512=f6ad9a71eaedf44327e9923336b5997566d2c42a960871b7dc900b38fd6a8087b37f5d2a69d155ef885292c76de655cd70d0c4c29c9e0f5592bb7f6895125545
+ARG ANTIGRAVITY_CLI_VERSION=1.6.7
+ARG ANTIGRAVITY_CLI_RELEASE_ID=6098544143237120
+ARG ANTIGRAVITY_CLI_SHA512=2de21550d8eebf98b21e7c5bbb430dadece3dc66a1ae021cab3feeab2fe42b76fc5729f446f4d7158f645225034b78465dcbdbcda4b7cab20500744de58fba6b
 ENV PATH="/home/node/.local/bin:${PATH}" \
     AGY_CLI_DISABLE_AUTO_UPDATE=true
 # Both download URLs resolve the same pinned public GCS object. The JSON API
@@ -373,8 +382,55 @@ RUN set -eu; \
     rm -f /tmp/propr-ffmpeg-check.mp4
 
 
+# Bundle the runner CLI from the same sources as the instance. ssh2 uses
+# its portable JS implementation without optional native bindings.
+FROM agent-base AS runner-cli
+USER root
+WORKDIR /build
+RUN npm install --ignore-scripts --no-audit --no-fund esbuild@0.27.1 commander@13.1.0 ssh2@1.17.0 ws@8.23.1
+COPY packages/cli/src/commands/runnerCommands.ts \
+    packages/cli/src/commands/runnerDialOutCommands.ts ./packages/cli/src/commands/
+COPY packages/cli/src/runner/attach.ts \
+    packages/cli/src/runner/backend.ts \
+    packages/cli/src/runner/dialOut.ts \
+    packages/cli/src/runner/dockerBackend.ts \
+    packages/cli/src/runner/egress.ts \
+    packages/cli/src/runner/forwardSidecar.ts \
+    packages/cli/src/runner/joinConfig.ts \
+    packages/cli/src/runner/processBackend.ts \
+    packages/cli/src/runner/runner.ts \
+    packages/cli/src/runner/runtimeImages.ts \
+    packages/cli/src/runner/serviceInstall.ts \
+    packages/cli/src/runner/spool.ts \
+    packages/cli/src/runner/stdioChannel.ts \
+    packages/cli/src/runner/transientSpool.ts ./packages/cli/src/runner/
+COPY packages/cli/src/utils/positiveInteger.ts ./packages/cli/src/utils/
+COPY packages/shared/src/agentRunDocker.ts \
+    packages/shared/src/agentRunners.ts \
+    packages/shared/src/claudeCodeConnectors.ts \
+    packages/shared/src/computeUsageParsers.ts \
+    packages/shared/src/egressAllowlist.ts \
+    packages/shared/src/egressBridge.ts \
+    packages/shared/src/egressConnect.ts \
+    packages/shared/src/egressProxy.ts \
+    packages/shared/src/egressStats.ts \
+    packages/shared/src/pluginRunnerProviders.ts \
+    packages/shared/src/remoteRunners.ts \
+    packages/shared/src/runnerEgress.ts \
+    packages/shared/src/runnerExports.ts \
+    packages/shared/src/runnerProtocol.ts \
+    packages/shared/src/runnerTransport.ts \
+    packages/shared/src/tarArchive.ts ./packages/shared/src/
+COPY packages/cli/src/agentRunner.ts ./packages/cli/src/
+RUN node_modules/.bin/esbuild packages/cli/src/agentRunner.ts --bundle --platform=node --target=node22 --format=cjs \
+    --alias:@propr/shared/dist=./packages/shared/src \
+    --alias:@propr/shared=./packages/shared/src/runnerExports.ts '--external:*.node' \
+    --banner:js='#!/usr/local/bin/node' --outfile=/usr/local/bin/propr \
+    && chmod 0755 /usr/local/bin/propr && propr runner run --help | grep -q -- --ephemeral
+
 FROM agent-base AS agent-image-build
 USER root
+COPY --from=runner-cli /usr/local/bin/propr /usr/local/bin/propr
 COPY --from=claude-cli /usr/local/lib/node_modules/@anthropic-ai /usr/local/lib/node_modules/@anthropic-ai
 COPY --from=codex-cli /usr/local/lib/node_modules/@openai /usr/local/lib/node_modules/@openai
 COPY --from=opencode-cli /opt/opencode /opt/opencode
@@ -417,6 +473,7 @@ COPY scripts/pi-credentials.py /opt/propr/pi-credentials.py
 COPY scripts/privileged-post-task.sh /opt/propr/privileged-post-task.sh
 COPY scripts/task-file-transfer.py /opt/propr/task-file-transfer.py
 COPY scripts/oauth_refresh_policy.py /opt/propr/oauth_refresh_policy.py
+COPY scripts/propr-pnpm-seed-consumer.cjs /opt/propr/propr-pnpm-seed-consumer.cjs
 COPY --chown=node:node scripts/opencode-run.sh /usr/local/bin/opencode-run
 COPY --chown=node:node scripts/vibe-prompt-file-runner.py /usr/local/bin/propr-vibe-prompt-file
 RUN set -eu; \
@@ -432,6 +489,7 @@ RUN set -eu; \
     && link_npm_bin @earendil-works/pi-coding-agent pi \
     && ln -s /opt/propr/pi-entrypoint.sh /home/node/pi-entrypoint.sh \
     && chmod 0755 /opt/propr/pi-entrypoint.sh /opt/propr/grok-entrypoint.sh \
+    && chmod 0444 /opt/propr/propr-pnpm-seed-consumer.cjs \
     && chmod 0700 /root \
     && ln -s /opt/uv/tools/mistral-vibe/bin/vibe /usr/local/bin/vibe \
     && link_npm_bin agent-tank agent-tank \
@@ -473,16 +531,17 @@ WORKDIR /home/node/workspace
 # pin keeps a bare `FROM scratch` from labelling the amd64 contents with the
 # build host's architecture.
 FROM --platform=${AGENT_PLATFORM} scratch AS final
-ARG AGENT_NODE_VERSION
+ARG AGENT_NODE_DEFAULT_VERSION
+ARG AGENT_NODE_VERSION=${AGENT_NODE_DEFAULT_VERSION}
 ARG AGENT_YARN_VERSION
-ARG CLAUDE_CLI_VERSION=2.1.345
-ARG CODEX_CLI_VERSION=0.178.0
-ARG ANTIGRAVITY_CLI_VERSION=1.5.32
-ARG OPENCODE_CLI_VERSION=2.5.1
-ARG VIBE_CLI_VERSION=3.2.4
-ARG GROK_CLI_VERSION=2.0.21
-ARG PI_CLI_VERSION=1.10.0
-ARG AGENT_TANK_CLI_VERSION=0.10.0
+ARG CLAUDE_CLI_VERSION=2.1.357
+ARG CODEX_CLI_VERSION=0.180.0
+ARG ANTIGRAVITY_CLI_VERSION=1.6.7
+ARG OPENCODE_CLI_VERSION=2.7.0
+ARG VIBE_CLI_VERSION=3.2.10
+ARG GROK_CLI_VERSION=2.0.31
+ARG PI_CLI_VERSION=1.12.0
+ARG AGENT_TANK_CLI_VERSION=0.11.0
 
 LABEL dev.propr.agent-bundle="true" \
       dev.propr.agent.claude.version="${CLAUDE_CLI_VERSION}" \

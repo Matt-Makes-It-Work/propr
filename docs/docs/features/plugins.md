@@ -66,8 +66,8 @@ own tests and as a reference for plugin authors.
 | [Jira Cloud](../plugins/jira.md) (`jira`) | The same hand-off for Jira Cloud: a label on a ticket of a mapped project creates a GitHub issue that starts a task; ProPR comments on the ticket and transitions it as the work progresses. |
 | [Sentry](../plugins/sentry.md) (`sentry`) | An error reported by Sentry for a mapped project creates one GitHub issue with the stack trace attached. Starting a task is off by default, and limited by event count, environment and a daily cap when switched on. ProPR comments on the Sentry issue when the pull request merges. |
 | [Notion](../plugins/notion.md) (`notion`) | Lets the agent read the Notion pages an issue or pull request links to, such as specifications, through Notion's hosted MCP server with read and search tools only. No handlers or commands: a manifest and a skill. |
-| [Cloudflare](../plugins/cloudflare.md) (`cloudflare`) | `/deploy` (or `/deploy-cloudflare`) on a pull request has the agent deploy the branch as a Cloudflare Pages or Workers preview through Cloudflare's API MCP server and reply with the URL. Previews only: production follows the merge. No handlers. |
-| [Vercel](../plugins/vercel.md) (`vercel`) | `/deploy` (or `/deploy-vercel`) on a pull request has the agent create a Vercel preview deployment of the head commit through Vercel's MCP server and reply with the URL. Production only when allowed. No handlers. |
+| [Cloudflare](../plugins/cloudflare.md) (`cloudflare`) | `/deploy` (or `/deploy-cloudflare`) on a pull request has the agent deploy the branch as a Cloudflare Pages or Workers preview through Cloudflare's API MCP server and reply with the URL. The agent is instructed to request previews; see the plugin's production access limits. No handlers. |
+| [Vercel](../plugins/vercel.md) (`vercel`) | `/deploy` (or `/deploy-vercel`) on a pull request has the agent create a Vercel preview deployment of the head commit through Vercel's MCP server and reply with the URL. Use preview-only provider permissions if production must be unreachable. No handlers. |
 
 ## The manifest
 
@@ -401,7 +401,7 @@ browser.
 ### Catalog
 
 The catalog shows one card per plugin: an icon for its category, its name,
-one-line description, category and a state badge. Filter by **Category** or
+short description, category and a state badge. Filter by **Category** or
 type in **Search by name**.
 
 | Badge | Meaning |
@@ -424,11 +424,10 @@ needed connection is set.
 Open a card to see the plugin's steps, always in this order, each marked
 **Done** or **To do**:
 
-1. **Install.** The step says what the plugin adds in plain words, for example
-   "Adds 1 MCP server the agent can read from", "Runs 1 local server inside
-   the task container" or "Adds the /example-notes command", and lists the
-   permissions it asks for, each with a one-line explanation. When a local
-   package server receives secret variables, the step shows the package, its
+1. **Install.** Review the requested permissions and any command write-access
+   requirements before installing. Expand **What it adds** for the full manifest
+   description and list of contributions. Installing does not enable a plugin.
+   When a local package server receives secret variables, the step shows the package, its
    exact version and the variable names, with a required checkbox confirming
    that those secrets are readable inside the task container. **Install**
    stays unavailable until it is ticked. After an upgrade that needs approval,
@@ -441,7 +440,13 @@ Open a card to see the plugin's steps, always in this order, each marked
    you come back. A `token` or `signing_secret` connection has a write-only
    field: once saved, the page only says who stored it and when, and offers
    **Replace** and **Clear**. A required connection cannot be cleared while
-   the plugin is enabled.
+   the plugin is enabled. When the plugin declares a
+   [connection check](../plugins/authoring.md#connection-checks), saving a
+   token shows **Checking…** while ProPR asks the service: a token the service
+   rejects (HTTP 401 or 403) is not saved and the reason is shown next to the
+   field; one it accepts shows **Verified**; one it cannot verify (the service
+   is unreachable or there is nothing to check it against yet) is saved and
+   shows **Saved, not verified** with the reason.
 3. **Configure.** A settings form ProPR generates from the manifest's
    [settings schema](#settings), then **Limit to repositories**, which picks
    the repositories the plugin applies in (leave every box unchecked for all
@@ -588,8 +593,8 @@ Enabling is refused with HTTP 409 and the reasons (also listed as
   server's connection or a package server's secret variable; any `token` or
   `signing_secret` connection is required when the manifest marks it
   `required`, such as the default webhook URL of Discord and Microsoft Teams,
-  the first target's signing secret of Outbound webhooks, and the API tokens
-  and webhook secrets of Linear, Jira and Sentry), or
+  and the API tokens and webhook secrets of Linear, Jira and Sentry),
+- Outbound webhooks has no configured endpoint with a signing secret, or
 - a package server's secret acknowledgement is missing.
 
 While a plugin is enabled, its required settings and required connections
@@ -648,7 +653,9 @@ names that server in `acknowledgements` again.
 An upgrade that changes neither permissions nor acknowledged packages needs no
 approval; the installed version follows the new manifest on the next change.
 A plugin that an upgrade removed from the registry stays listed as installed
-but unavailable; it can only be disabled or uninstalled.
+but unavailable; it can only be disabled or uninstalled. Its managed MCP
+servers and skills no longer apply to new runs. The saved library revision
+and the plugin's settings and connections are not changed by run resolution.
 
 ## What an enabled plugin adds
 
@@ -797,7 +804,7 @@ export const onTaskEvent = definePluginHandler<PluginEventInput>(async (input, c
 | `ctx.repositories` | The repository limit (`owner/repo` list), or `null` for all repositories. |
 | `ctx.propr` | ProPR, limited to the granted permissions and the repository limit (below). |
 | `ctx.http(connection?)` | `fetch`-like outbound HTTPS to the manifest's `outboundHosts` (and the hosts of its `outboundHostsFromSettings` URLs) only. With a `token` connection name, its credential is injected. With a `signing_secret` connection name, ProPR signs each request. |
-| `ctx.state` | A small JSON key-value store for this installation: `get`, `set`, `delete`, `keys(prefix?)`, and `update(key, change)`, an atomic read-and-replace. |
+| `ctx.state` | A small JSON key-value store for this installation: `get`, `set`, `delete`, `keys(prefix?)`, `update(key, change)` and `updatePair([first, second], change)` for atomic updates. |
 | `ctx.log` | `debug`, `info`, `warn`, `error(message, fields?)`: structured lines returned with the run, redacted. |
 | `ctx.signal` | Aborted when the handler runs past its 30 second limit. |
 
@@ -892,8 +899,12 @@ pull request maps to that chat thread". Handlers can run at the same time, in
 several ProPR processes: a `get` followed by a `set` can overwrite what another
 handler wrote in between. `update(key, current => next)` reads and replaces a
 key atomically; `change` must not await, and returns `undefined` to leave the
-value unchanged. It is kept when the plugin is disabled
-and deleted when it is uninstalled.
+value unchanged. To maintain an invariant spanning two distinct keys,
+`updatePair([first, second], ([a, b]) => [changeA, changeB])` reads both keys
+and commits both changes atomically. Each change is `undefined` (leave as is),
+`{kind: 'delete'}` or `{kind: 'set', value: next}`. The callback is synchronous;
+all changes roll back on error, cancellation or a state limit. State is kept
+when the plugin is disabled and deleted when it is uninstalled.
 
 ### Imports
 
@@ -1046,8 +1057,8 @@ handler or on Resume) and are deleted when the plugin is uninstalled.
 `deliveryId`, outside the repository's order, and with `manual: true` in the
 event input, so a handler can try again what it gave up on (for example a
 destination that refused it) while skipping what already succeeded. While
-deliveries are paused, the
-retry waits for Resume. A retried delivery of a repository now outside the
+deliveries are paused, the retry waits for Resume. A disabled plugin must be
+enabled before Retry is available. A retried delivery of a repository now outside the
 plugin's limit is not delivered; it is marked failed again.
 
 The same records are available to administrators through the API:
@@ -1055,7 +1066,7 @@ The same records are available to administrators through the API:
 | Route | What it does |
 | --- | --- |
 | `GET /api/instance/plugins/v1/:pluginId/activity` | Delivery health and the newest 100 records. |
-| `POST /api/instance/plugins/v1/:pluginId/activity/:id/retry` | Retry a failed delivery (409 otherwise). |
+| `POST /api/instance/plugins/v1/:pluginId/activity/:id/retry` | Retry a failed event delivery on an enabled plugin (409 otherwise). |
 | `POST /api/instance/plugins/v1/:pluginId/resume` | Resume paused deliveries (409 when not paused). |
 
 Mutations need the same `X-ProPR-Plugins: 1` JSON contract as the other plugin

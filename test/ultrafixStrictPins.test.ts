@@ -38,7 +38,8 @@ test('strict startup compares the Pi execution model without changing either pin
         { config: { id: 'q', alias: 'other', type: 'pi', enabled: true, supportedModels: [astra + ':low'] } },
     ];
     t.mock.method(AgentRegistry, 'getInstance', () => ({
-        ensureInitialized: async () => {}, getAllAgents: () => agents, getDefaultAgent: () => agents[0],
+        ensureInitialized: async () => {}, getAllAgents: () => agents,
+        getAllConfigs: async () => agents.map(agent => agent.config), getDefaultAgent: () => agents[0],
         getAgentByAlias: (alias: string) => agents.find(agent => agent.config.alias === alias),
     }));
     const log = { debug() {} } as never;
@@ -82,7 +83,8 @@ test('synthetic reviewer selects exactly one physical member at startup; later l
     const agents = [first, pool, work];
     let selections = 0;
     const registry = {
-        ensureInitialized: async () => {}, getAllAgents: () => agents, getAgentByAlias: (alias: string) => agents.find(agent => agent.config.alias === alias),
+        ensureInitialized: async () => {}, getAllAgents: () => agents,
+        getAllConfigs: async () => agents.map(agent => agent.config), getAgentByAlias: (alias: string) => agents.find(agent => agent.config.alias === alias),
         beginRoutingSession: () => ({ select: async () => { selections++; return { physicalAgentAlias: 'first', physicalModel: 'model-r' }; } }),
     };
     t.mock.method(AgentRegistry, 'getInstance', () => registry);
@@ -99,10 +101,11 @@ test('strict startup only accepts positive reviewer and fixer model matches', as
     const { AgentRegistry, resolveLlmLabel } = await import('@propr/core');
     const agents = [
         { config: { id: 'r', alias: 'read', type: 'codex', enabled: true, defaultModel: 'model-r', supportedModels: ['model-r'] } },
-        { config: { id: 'f', alias: 'work', type: 'claude', enabled: true, defaultModel: 'model-f', supportedModels: ['model-f', 'claude-opus-5-5'] } },
+        { config: { id: 'f', alias: 'work', type: 'claude', enabled: true, defaultModel: 'model-f', supportedModels: ['model-f', 'claude-opus-5-6'] } },
     ];
     t.mock.method(AgentRegistry, 'getInstance', () => ({
-        ensureInitialized: async () => {}, getAllAgents: () => agents, getDefaultAgent: () => agents[0],
+        ensureInitialized: async () => {}, getAllAgents: () => agents,
+        getAllConfigs: async () => agents.map(agent => agent.config), getDefaultAgent: () => agents[0],
         getAgentByAlias: (alias: string) => agents.find(agent => agent.config.alias === alias),
     }));
     agents.push({ config: { id: 'm', alias: 'work-pro', type: 'claude', enabled: true, defaultModel: 'model-p', supportedModels: ['model-p'] } });
@@ -115,7 +118,7 @@ test('strict startup only accepts positive reviewer and fixer model matches', as
     await assert.rejects(resolveLoopPins('read:model-r', 'work:unknown', log), /Pinned agent unavailable/);
     const pins = await resolveLoopPins('read-model-r', 'work-opus', log);
     assert.equal(pins.reviewer.model, 'model-r');
-    assert.equal(pins.fixer.model, 'claude-opus-5-5');
+    assert.equal(pins.fixer.model, 'claude-opus-5-6');
     assert.equal((await resolveLoopPins('read', 'work', log)).fixer.model, 'model-f');
     assert.equal((await resolveLoopPins('read', 'work-pro-model-p', log)).fixer.agentId, 'm');
     await assert.rejects(resolveLoopPins('read-opus', 'work:model-f', log), /Pinned agent unavailable/);
@@ -130,7 +133,8 @@ test('strict explicit pins reject renamed accounts for either role without chang
         { config: { id: 'f', alias: 'work-backup', type: 'claude', enabled: true, supportedModels: ['model-f'] } },
     ];
     t.mock.method(AgentRegistry, 'getInstance', () => ({
-        ensureInitialized: async () => {}, getAllAgents: () => agents, getDefaultAgent: () => agents[0],
+        ensureInitialized: async () => {}, getAllAgents: () => agents,
+        getAllConfigs: async () => agents.map(agent => agent.config), getDefaultAgent: () => agents[0],
         getAgentByAlias: (alias: string) => agents.find(agent => agent.config.alias === alias),
     }));
     const log = { debug() {} } as never;
@@ -150,7 +154,8 @@ test('strict account pins take precedence over a bare OpenCode route on another 
         { config: { id: 'f', alias: 'work', type: 'claude', enabled: true, supportedModels: ['model-f'] } },
     ];
     t.mock.method(AgentRegistry, 'getInstance', () => ({
-        ensureInitialized: async () => {}, getAllAgents: () => agents, getDefaultAgent: () => agents[0],
+        ensureInitialized: async () => {}, getAllAgents: () => agents,
+        getAllConfigs: async () => agents.map(agent => agent.config), getDefaultAgent: () => agents[0],
         getAgentByAlias: (alias: string) => agents.find(agent => agent.config.alias === alias),
     }));
     const log = { debug() {} } as never;

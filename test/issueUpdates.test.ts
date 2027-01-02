@@ -137,10 +137,20 @@ test('an edit while the task is queued is available to the first prompt', async 
     assert.doesNotMatch(initialPrompt, /existing implementation/);
 });
 
+test('an issue comment with no author cannot become an update attributed to the sender', async () => {
+    const { redis, deps } = fixture();
+    const event = comment();
+    Object.assign(event.comment, { user: null });
+    assert.equal(identifyIssueUpdate(event), null);
+    assert.equal(await processIssueUpdate(event, 'no-author', deps), null);
+    assert.deepEqual(await readIssueUpdates(redis, target, since), []);
+});
+
 test('bots, formatting-only edits, ignored markers and users without write rights do not reach the worker', async () => {
     const { redis, deps } = fixture();
     assert.equal(await processIssueUpdate(comment({ login: 'robot[bot]', type: 'Bot' }), 'bot', deps), null);
     assert.equal(identifyIssueUpdate(edit(undefined, 'Keep first\r\nOld scope\r\nKeep last\n')), null);
+    assert.equal((await processIssueUpdate(comment(sender, '/preview image show status'), 'pr-only', deps))?.reason, 'preview_requires_pr');
     assert.equal((await processIssueUpdate(comment(sender, 'NO-RUN ignore this'), 'ignore', deps) as { reason: string }).reason, 'ignore_keyword');
     assert.equal((await processIssueUpdate(comment({ login: 'visitor', type: 'User' }), 'visitor', deps) as { reason: string }).reason, 'filtered_author');
     assert.equal((await readIssueUpdates(redis, target, since)).length, 0);
