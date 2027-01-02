@@ -38,6 +38,10 @@ const executeTask = async (options: AgentTaskOptions) => {
   await writeFile(path.join(options.worktreePath, 'tasks/001.json'), JSON.stringify(item));
   return { success: true };
 };
+const { buildPlanFilePrompt } = await import('../packages/core/src/services/taskPlanning/planFileGeneration.js');
+// The section that instance guidance adds to a prompt, written out. No guidance adds nothing.
+const guidanceSection = (guidance: string) => guidance && '\n\n## Instance planning guidance\nWhere this guidance conflicts with the built-in '
+  + 'writing-style guidance, this guidance takes precedence. It never changes the required output format.\n\n' + guidance;
 const analysisCalls: string[] = [];
 const finding = { severity: 'major', target: item.id, flaw: 'Missing a regression test', fix: 'Add a status endpoint test' };
 let refinementPrompt = '';
@@ -85,9 +89,9 @@ test('normal plan generation sends the uploaded Markdown to the file-writing age
   const plan = await generatePlan({ draftId: id, runId: id, worktreePath: root, githubToken: '' });
   assert.equal(plan[0].title, item.title);
   assert.equal(analysisCalls.length, 0);
-  // No guidance is set and this is not intake, so nothing follows the context in the planner's input.
-  assert.doesNotMatch(deliveredPrompt, /## Instance planning guidance|## Intake readiness/);
   const draft = await db('task_drafts').where({ draft_id: id }).first();
+  // No guidance is set and this is not intake: the planner receives the context and the file contract, nothing between.
+  assert.equal(deliveredPrompt, buildPlanFilePrompt(draft.generated_context));
   for (const prompt of [previewText, draft.generated_context, deliveredPrompt]) {
     assert.ok(prompt.includes(requirement));
     assert.ok(prompt.includes('name="requirements&amp;notes.md"'));
@@ -135,12 +139,12 @@ test('generatePlan reviews before completion, revises the plan and accounts for 
   const { saveSettings } = await import('../packages/core/src/config/configManager.js');
   const { REFINER_SYSTEM_PROMPT } = await import('../packages/core/src/claude/prompts/plannerPrompts.js');
   // The whole refinement prompt the planner model receives, written out. With no guidance it ends at the findings.
-  const refinement = (context: string, guidanceSection: string) => REFINER_SYSTEM_PROMPT
+  const refinement = (context: string, section: string) => REFINER_SYSTEM_PROMPT
     + '\n\nOriginal Context (codebase details from initial plan generation):\n' + context + '\n\n\nCurrent Plan:\n' + JSON.stringify([item], null, 2)
     + '\n\nUser Request:\n"Plan reviewers raised the findings below. Check each one against the brief and the repository context. '
     + 'Apply the findings that are valid and leave the plan unchanged for the ones that are not. '
     + 'In "summary", list each finding you did not apply with a one-line reason, or state that you applied them all.'
-    + '\nBrief: ' + JSON.stringify(requirement) + '\nFindings: ' + JSON.stringify([finding, finding]) + guidanceSection + '"';
+    + '\nBrief: ' + JSON.stringify(requirement) + '\nFindings: ' + JSON.stringify([finding, finding]) + section + '"';
   let plan: Awaited<ReturnType<typeof generatePlan>> = [];
   for (const [id, guidance] of [[randomUUID(), ''], [draftId, 'Prefer the smallest complete change.']]) {
     analysisCalls.length = 0;
@@ -150,12 +154,10 @@ test('generatePlan reviews before completion, revises the plan and accounts for 
     await saveSettings({ planner_guidance: guidance });
     plan = await generatePlan({ draftId: id, runId: id, worktreePath: root, githubToken: '' }).finally(() => saveSettings({ planner_guidance: '' }));
     const context = (await db('task_drafts').where({ draft_id: id }).first()).generated_context;
-    assert.equal(refinementPrompt, refinement(context, guidance && '\n\n## Instance planning guidance\nWhere this guidance conflicts with the built-in '
-      + 'writing-style guidance, this guidance takes precedence. It never changes the required output format.\n\n' + guidance));
-    // The instance guidance reaches the planner's own prompt once, and not at all when there is none.
-    assert.equal(deliveredPrompt.split('## Instance planning guidance').length - 1, guidance ? 1 : 0);
+    assert.equal(refinementPrompt, refinement(context, guidanceSection(guidance)));
+    // The planner's own prompt, whole: the context, the guidance section when there is one, then the file contract.
+    assert.equal(deliveredPrompt, buildPlanFilePrompt(context + guidanceSection(guidance)));
   }
-  assert.match(deliveredPrompt, /Prefer the smallest complete change\./);
   assert.equal(plan[0].title, 'Implement and test status');
   assert.deepEqual(analysisCalls.slice().sort(), ['gpt-5.3-codex', 'model-a', 'model-b']);
   const draft = await db('task_drafts').where({ draft_id: draftId }).first();
@@ -178,9 +180,12 @@ test('issue intake sends the planner the readiness contract, after the guidance 
     // The stub planner ignores the contract, so intake refuses its plan. What it was sent is the subject here.
     await assert.rejects(generatePlan({ draftId, runId: draftId, worktreePath: root, githubToken: '', checkIntakeReadiness: true }), /explicit readiness decision/)
       .finally(() => saveSettings({ planner_guidance: '' }));
-    assert.equal(deliveredPrompt.split('## Intake readiness\nProduce one task.').length - 1, 1);
-    if (guidance) assert.match(deliveredPrompt, /## Instance planning guidance\n[\s\S]*Prefer the smallest complete change\.\n\n## Intake readiness\n/);
-    else assert.doesNotMatch(deliveredPrompt, /## Instance planning guidance/);
+    // After the context come the guidance section when there is one, the readiness contract and the file contract. Nothing else.
+    assert.ok(deliveredPrompt.endsWith('</llm-context>' + guidanceSection(guidance) + '\n\n## Intake readiness\n'
+      + 'Produce one task. Begin its implementation field with a line containing exactly READY or NEEDS_INPUT. '
+      + 'Use READY followed by the implementation steps when the brief is actionable. '
+      + 'Use NEEDS_INPUT followed by concrete blocking questions if a required product or design decision is missing. Do not invent a decision.'
+      + buildPlanFilePrompt('')));
   }
 });
 
